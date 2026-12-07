@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AetherCut – Web-Preview & Review-Inspector v1</title>
+  <link rel="stylesheet" href="/src/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <strong>AetherCut</strong>
+      <span class="badge">Inspector v1</span>
+      <span id="project-name" class="muted">Lade Projekt...</span>
+    </div>
+    <div class="controls-right">
+      <label class="inline-label">Branch:
+        <select id="branch-select"></select>
+      </label>
+      <label class="inline-toggle">
+        <input type="checkbox" id="safezone-toggle" /> Safe-Zones (16:9)
+      </label>
+      <span id="latency-badge" class="pill">-- ms</span>
+      <span id="ws-status" class="pill warn">WS getrennt</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="stage-pane">
+      <div class="canvas-wrapper" id="canvas-wrapper">
+        <canvas id="preview-canvas" width="960" height="540"></canvas>
+        <div id="safezone-overlay" class="safezone-overlay hidden">
+          <div class="action-safe"></div>
+          <div class="title-safe"></div>
+        </div>
+        <div id="pin-layer" class="pin-layer"></div>
+      </div>
+
+      <div class="transport">
+        <button id="btn-prev" title="1 Frame zurück (←)">⏮ -1f</button>
+        <button id="btn-play" title="Play / Pause (Space / K)">▶ Play</button>
+        <button id="btn-next" title="1 Frame vor (→)">+1f ⏭</button>
+        <span id="timecode-display" class="timecode">00:00:00:00</span>
+        <input type="range" id="scrubber" min="0" max="1000" value="0" />
+        <span id="duration-display" class="muted">00:00:00:00</span>
+      </div>
+
+      <div class="timeline-minimap" id="timeline-minimap">
+        <div class="timeline-header">
+          <span>Timeline-Minimap (Klick = Seek | Klick ins Bild = Räumlicher Kommentar)</span>
+          <span id="rev-display" class="muted">Rev 0</span>
+        </div>
+        <div id="tracks-container" class="tracks-container"></div>
+      </div>
+    </section>
+
+    <aside class="review-pane">
+      <div class="review-header">
+        <h2>Review-Kommentare (Agent-Queue)</h2>
+        <button id="btn-refresh">Aktualisieren</button>
+      </div>
+      <div id="comment-composer" class="composer hidden">
+        <div class="composer-meta" id="composer-meta">Pin @ 00:00:00:00</div>
+        <textarea id="comment-input" rows="3" placeholder="Feedback für den KI-Agenten (z. B. 'Bei 00:01 ist der Schnitt zu früh')..."></textarea>
+        <div class="composer-actions">
+          <button id="btn-cancel-comment">Abbrechen</button>
+          <button id="btn-submit-comment" class="primary">Speichern</button>
+        </div>
+      </div>
+      <div id="comments-list" class="comments-list"></div>
+    </aside>
+  </main>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

@@ -186,6 +186,11 @@ pub struct DecoderPool {
     cache: LruCache<String, OpenVideoDecoder>,
 }
 
+// SAFETY: `OpenVideoDecoder` (wrapping FFmpeg's `AVFormatContext`/`AVCodecContext`/`SwsContext`)
+// is only accessed through `&mut self` (typically inside a `Mutex<DecoderPool>`), never
+// concurrently across threads, and FFmpeg contexts have no thread-local affinity once locked.
+unsafe impl Send for DecoderPool {}
+
 impl DecoderPool {
     pub fn new(max_open: usize) -> Self {
         let cap = NonZeroUsize::new(max_open.max(1)).unwrap();
@@ -229,12 +234,17 @@ pub fn decode_audio_pcm_f32(path: impl AsRef<Path>) -> Result<DecodedAudioBuffer
     let mut decoder = ctx.decoder().audio()?;
 
     let in_rate = decoder.rate();
+    let in_layout = if decoder.channel_layout().is_empty() {
+        ffmpeg_next::ChannelLayout::default(decoder.channels().max(1) as i32)
+    } else {
+        decoder.channel_layout()
+    };
     let out_layout = ffmpeg_next::ChannelLayout::STEREO;
     let out_fmt = ffmpeg_next::format::Sample::F32(ffmpeg_next::format::sample::Type::Packed);
 
     let mut resampler = ffmpeg_next::software::resampling::Context::get(
         decoder.format(),
-        decoder.channel_layout(),
+        in_layout,
         in_rate,
         out_fmt,
         out_layout,
@@ -266,13 +276,25 @@ pub fn decode_audio_pcm_f32(path: impl AsRef<Path>) -> Result<DecodedAudioBuffer
             continue;
         }
         while decoder.receive_frame(&mut decoded).is_ok() {
-            let _ = resampler.run(&decoded, &mut converted);
+            if decoded.channel_layout().is_empty() {
+                decoded.set_channel_layout(in_layout);
+            }
+            if decoded.rate() == 0 {
+                decoded.set_rate(in_rate);
+            }
+            resampler.run(&decoded, &mut converted)?;
             drain_converted(&converted, &mut samples);
         }
     }
     let _ = decoder.send_eof();
     while decoder.receive_frame(&mut decoded).is_ok() {
-        let _ = resampler.run(&decoded, &mut converted);
+        if decoded.channel_layout().is_empty() {
+            decoded.set_channel_layout(in_layout);
+        }
+        if decoded.rate() == 0 {
+            decoded.set_rate(in_rate);
+        }
+        resampler.run(&decoded, &mut converted)?;
         drain_converted(&converted, &mut samples);
     }
     while let Ok(Some(_)) = resampler.flush(&mut converted) {

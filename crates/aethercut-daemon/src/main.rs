@@ -1,3 +1,5 @@
+mod web_server;
+
 use aethercut_ir::ProjectDocument;
 use aethercut_mcp::{AetherEngine, run_stdio_server};
 use clap::{Parser, Subcommand};
@@ -22,6 +24,18 @@ enum Commands {
         /// Optional path to persistent SQLite VFR frame-index database
         #[arg(long)]
         index_db: Option<PathBuf>,
+    },
+    /// Start the Origin-protected local Web-Preview & Review-Inspector (Firefox-ready)
+    Serve {
+        /// Project JSON file to inspect
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Loopback port (default 7842)
+        #[arg(long, default_value_t = 7842)]
+        port: u16,
+        /// Path to compiled web-inspector/dist directory
+        #[arg(long, default_value = "web-inspector/dist")]
+        web_dir: PathBuf,
     },
     /// Export a saved AetherCut project JSON directly to MP4
     Export {
@@ -48,6 +62,17 @@ async fn main() -> anyhow::Result<()> {
         Commands::Mcp { index_db } => {
             let engine = Arc::new(AetherEngine::new(index_db.as_deref())?);
             run_stdio_server(engine)?;
+        }
+        Commands::Serve {
+            project,
+            port,
+            web_dir,
+        } => {
+            let engine = Arc::new(AetherEngine::new(None)?);
+            if let Some(p) = project {
+                engine.project_open(p)?;
+            }
+            web_server::run_web_inspector(engine, port, web_dir).await?;
         }
         Commands::Export { project, output } => {
             let engine = AetherEngine::new(None)?;

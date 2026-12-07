@@ -237,6 +237,97 @@ pub fn dispatch_tool(engine: &AetherEngine, name: &str, args: Value) -> anyhow::
                 .ok_or_else(|| anyhow::anyhow!("missing 'job_id'"))?;
             Ok(json!({ "cancelled": engine.job_cancel(jid) }))
         }
+        "media.sync_streams" => {
+            let r = args["ref_asset_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'ref_asset_id'"))?;
+            let t = args["target_asset_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'target_asset_id'"))?;
+            Ok(serde_json::to_value(engine.media_sync_streams(r, t)?)?)
+        }
+        "media.transcribe" => {
+            let a = args["asset_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'asset_id'"))?;
+            let lang = args["language"].as_str().unwrap_or("de");
+            Ok(serde_json::to_value(engine.media_transcribe(a, lang)?)?)
+        }
+        "media.detect_retakes" => {
+            let a = args["asset_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'asset_id'"))?;
+            let th = args["similarity_threshold"].as_f64().unwrap_or(0.55) as f32;
+            Ok(serde_json::to_value(engine.media_detect_retakes(a, th)?)?)
+        }
+        "media.import_slides" => {
+            let pdf = args["pdf_path"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'pdf_path'"))?;
+            let out_dir = args["out_dir"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'out_dir'"))?;
+            let prefix = args["deck_prefix"].as_str().unwrap_or("slide");
+            let tw = args["target_width"].as_u64().unwrap_or(1920) as u32;
+            Ok(serde_json::to_value(engine.media_import_slides(
+                &PathBuf::from(pdf),
+                &PathBuf::from(out_dir),
+                prefix,
+                tw,
+            )?)?)
+        }
+        "timeline.remove_silences" => {
+            let trk = args["track_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'track_id'"))?;
+            let a = args["asset_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'asset_id'"))?;
+            let pad = args["pad_ms"].as_i64().unwrap_or(60);
+            let punch = args["micro_punch_in"].as_bool().unwrap_or(true);
+            engine.timeline_remove_silences(trk, a, pad, punch)
+        }
+        "timeline.cut_by_transcript" => {
+            let trk = args["track_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'track_id'"))?;
+            let a = args["asset_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'asset_id'"))?;
+            let drops: Vec<String> = args["drop_segment_ids"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let pad = args["pad_ms"].as_i64().unwrap_or(50);
+            let punch = args["micro_punch_in"].as_bool().unwrap_or(true);
+            engine.timeline_cut_by_transcript(trk, a, &drops, pad, punch)
+        }
+        "review.add_comment" => {
+            let tick = args["tick"].as_i64().unwrap_or(0) as Tick;
+            let x = args["x_norm"].as_f64().unwrap_or(0.5) as f32;
+            let y = args["y_norm"].as_f64().unwrap_or(0.5) as f32;
+            let text = args["text"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'text'"))?;
+            let author = args["author"].as_str().unwrap_or("human_reviewer");
+            Ok(serde_json::to_value(
+                engine.review_add_comment(tick, x, y, text, author)?,
+            )?)
+        }
+        "review.get_human_comments" => {
+            let only_open = args["only_open"].as_bool().unwrap_or(true);
+            Ok(serde_json::to_value(engine.review_get_comments(only_open)?)?)
+        }
+        "review.resolve_comment" => {
+            let cid = args["comment_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'comment_id'"))?;
+            Ok(json!({ "resolved": engine.review_resolve_comment(cid)? }))
+        }
         other => anyhow::bail!("Unknown AetherCut MCP tool: {other}"),
     }
 }
@@ -258,5 +349,14 @@ pub fn tool_catalog() -> Vec<Value> {
         json!({ "name": "render.export_video", "description": "Export active timeline snapshot to Rec.709 (1-1-1) MP4 with 48 kHz mixed audio.", "inputSchema": { "type": "object", "required": ["out_path"], "properties": { "out_path": { "type": "string" } } } }),
         json!({ "name": "jobs.status", "description": "Poll export job status (fallback for clients without SEP-2663 Tasks).", "inputSchema": { "type": "object", "required": ["job_id"], "properties": { "job_id": { "type": "string" } } } }),
         json!({ "name": "jobs.cancel", "description": "Cancel a running export job.", "inputSchema": { "type": "object", "required": ["job_id"], "properties": { "job_id": { "type": "string" } } } }),
+        json!({ "name": "media.sync_streams", "description": "Auto-sync camera, external mic, or screencast via VAD + Coarse-to-Fine GCC-PHAT + RANSAC drift regression.", "inputSchema": { "type": "object", "required": ["ref_asset_id", "target_asset_id"], "properties": { "ref_asset_id": { "type": "string" }, "target_asset_id": { "type": "string" } } } }),
+        json!({ "name": "media.transcribe", "description": "Transcribe asset with strict VRAM sequencing and filler-word tagging.", "inputSchema": { "type": "object", "required": ["asset_id"], "properties": { "asset_id": { "type": "string" }, "language": { "type": "string" } } } }),
+        json!({ "name": "media.detect_retakes", "description": "Group repeated takes and recommend the cleanest take.", "inputSchema": { "type": "object", "required": ["asset_id"], "properties": { "asset_id": { "type": "string" }, "similarity_threshold": { "type": "number" } } } }),
+        json!({ "name": "media.import_slides", "description": "Render PDF slide deck via pure-Rust hayro into Graphics-branch PNG assets.", "inputSchema": { "type": "object", "required": ["pdf_path", "out_dir"], "properties": { "pdf_path": { "type": "string" }, "out_dir": { "type": "string" }, "deck_prefix": { "type": "string" }, "target_width": { "type": "integer" } } } }),
+        json!({ "name": "timeline.remove_silences", "description": "VAD-based silence removal with optional 108% micro-punch-in on jump cuts.", "inputSchema": { "type": "object", "required": ["track_id", "asset_id"], "properties": { "track_id": { "type": "string" }, "asset_id": { "type": "string" }, "pad_ms": { "type": "integer" }, "micro_punch_in": { "type": "boolean" } } } }),
+        json!({ "name": "timeline.cut_by_transcript", "description": "Assemble timeline keeping non-dropped transcript segments.", "inputSchema": { "type": "object", "required": ["track_id", "asset_id"], "properties": { "track_id": { "type": "string" }, "asset_id": { "type": "string" }, "drop_segment_ids": { "type": "array", "items": { "type": "string" } }, "pad_ms": { "type": "integer" }, "micro_punch_in": { "type": "boolean" } } } }),
+        json!({ "name": "review.add_comment", "description": "Add a spatial timecode comment to the review queue.", "inputSchema": { "type": "object", "required": ["tick", "text"], "properties": { "tick": { "type": "integer" }, "x_norm": { "type": "number" }, "y_norm": { "type": "number" }, "text": { "type": "string" }, "author": { "type": "string" } } } }),
+        json!({ "name": "review.get_human_comments", "description": "Fetch open human review comments placed in the Firefox Web-Inspector.", "inputSchema": { "type": "object", "properties": { "only_open": { "type": "boolean" } } } }),
+        json!({ "name": "review.resolve_comment", "description": "Mark a human review comment as resolved.", "inputSchema": { "type": "object", "required": ["comment_id"], "properties": { "comment_id": { "type": "string" } } } }),
     ]
 }

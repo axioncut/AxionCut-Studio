@@ -1,10 +1,19 @@
 //! Core stateful AetherCut Engine orchestrating IR, VFR I/O, GPU Compositor, Audio Mixer,
 //! Inspection (Frame & Contact Sheet), and Async Export Jobs.
 
-use aethercut_audio::{AudioMixReport, SourceAudio, render_timeline_audio};
+use aethercut_audio::{AudioMixReport, SourceAudio, render_timeline_audio, resample_stereo_f32};
 use aethercut_gpu::{
     BenchmarkResult, GpuAdapterInfo, GpuCompositor, GpuContext, VramArbiter, build_contact_sheet,
     encode_png, encode_qoi, render_timeline_frame,
+};
+use aethercut_inference::{
+    AdaptiveEnergyVad, ModelManager, Transcript, VadEngine, VadSegmentFallbackProvider,
+    run_vram_sequenced_stt, stereo_to_mono,
+};
+use aethercut_ingest::{
+    IngestDb, ImportedSlideDeck, RetakeGroup, ReviewComment, SyncResult,
+    build_cut_by_transcript_ops, build_remove_silences_ops, detect_retakes, import_pdf_slides,
+    sync_audio_files,
 };
 use aethercut_io::{
     DecoderPool, ExportConfig, FrameIndexStore, Mp4Exporter, SelectedEncoders,
@@ -70,6 +79,8 @@ pub struct AetherEngine {
     store: Mutex<IrStore>,
     project_path: Mutex<Option<PathBuf>>,
     index_store: Mutex<FrameIndexStore>,
+    ingest_db: Mutex<IngestDb>,
+    model_manager: ModelManager,
     decoder_pool: Mutex<DecoderPool>,
     video_streams: Mutex<HashMap<String, i32>>,
     compositor: Arc<GpuCompositor>,
@@ -79,19 +90,24 @@ pub struct AetherEngine {
 }
 
 impl AetherEngine {
-    /// Create a new engine backed by a high-performance GPU (`wgpu`) and SQLite VFR index.
+    /// Create a new engine backed by a high-performance GPU (`wgpu`) and SQLite VFR/Ingest DB.
     pub fn new(index_db_path: Option<&Path>) -> anyhow::Result<Self> {
         let gpu_ctx = GpuContext::new_high_performance(VramArbiter::DEFAULT_BUDGET_BYTES)?;
         let compositor = Arc::new(GpuCompositor::new(gpu_ctx));
-        let index_store = match index_db_path {
-            Some(p) => FrameIndexStore::open(p)?,
-            None => FrameIndexStore::open_in_memory()?,
+        let (index_store, ingest_db) = match index_db_path {
+            Some(p) => (
+                FrameIndexStore::open(p)?,
+                IngestDb::open(p.with_extension("ingest.sqlite"))?,
+            ),
+            None => (FrameIndexStore::open_in_memory()?, IngestDb::open_in_memory()?),
         };
         let initial_doc = ProjectDocument::new("Untitled", CanvasSpec::default());
         Ok(Self {
             store: Mutex::new(IrStore::new(initial_doc)),
             project_path: Mutex::new(None),
             index_store: Mutex::new(index_store),
+            ingest_db: Mutex::new(ingest_db),
+            model_manager: ModelManager::new("third_party/models", true),
             decoder_pool: Mutex::new(DecoderPool::new(4)),
             video_streams: Mutex::new(HashMap::new()),
             compositor,
@@ -431,5 +447,187 @@ impl AetherEngine {
             return true;
         }
         false
+    }
+
+    pub fn list_branches(&self) -> (String, Vec<(String, u64)>) {
+        let store = self.store.lock().unwrap();
+        (store.active_branch().to_string(), store.list_branches())
+    }
+
+    /// Render a single frame on GPU directly into lossless QOI bytes (for Web-Inspector WS/HTTP).
+    pub fn render_frame_qoi_bytes(&self, tick: Tick) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let rgba = {
+            let mut pool = self.decoder_pool.lock().unwrap();
+            let idx = self.index_store.lock().unwrap();
+            let vs = self.video_streams.lock().unwrap();
+            render_timeline_frame(&doc, tick, &self.compositor, &mut pool, &idx, &vs)?
+        };
+        let qoi = encode_qoi(doc.canvas.width, doc.canvas.height, &rgba)?;
+        Ok((doc.canvas.width, doc.canvas.height, qoi))
+    }
+
+    /// Phase 2: Multi-stream VAD + GCC-PHAT + RANSAC audio sync between two registered assets.
+    pub fn media_sync_streams(
+        &self,
+        ref_asset_id: &str,
+        target_asset_id: &str,
+    ) -> anyhow::Result<SyncResult> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let ref_asset = doc
+            .assets
+            .get(ref_asset_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown ref_asset_id: {ref_asset_id}"))?;
+        let tgt_asset = doc
+            .assets
+            .get(target_asset_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown target_asset_id: {target_asset_id}"))?;
+        Ok(sync_audio_files(&ref_asset.path, &tgt_asset.path)?)
+    }
+
+    /// Phase 2: VRAM-sequenced STT / VAD-fallback transcription stored in SQLite IngestDb.
+    pub fn media_transcribe(&self, asset_id: &str, language: &str) -> anyhow::Result<Transcript> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let asset = doc
+            .assets
+            .get(asset_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown asset_id: {asset_id}"))?;
+        let audio = decode_audio_pcm_f32(&asset.path)?;
+        let audio_16k = resample_stereo_f32(&audio.samples, audio.sample_rate, 16_000, 0.0)?;
+        let mono_16k = stereo_to_mono(&audio_16k);
+
+        let provider = VadSegmentFallbackProvider;
+        let tr = run_vram_sequenced_stt(
+            &provider,
+            &self.model_manager,
+            &self.compositor.ctx.arbiter,
+            asset_id,
+            language,
+            &mono_16k,
+        )?;
+        self.ingest_db.lock().unwrap().save_transcript(&tr)?;
+        Ok(tr)
+    }
+
+    /// Phase 2: Detect retakes on a stored transcript.
+    pub fn media_detect_retakes(
+        &self,
+        asset_id: &str,
+        similarity_threshold: f32,
+    ) -> anyhow::Result<Vec<RetakeGroup>> {
+        let tr = self
+            .ingest_db
+            .lock()
+            .unwrap()
+            .load_transcript(asset_id)?
+            .ok_or_else(|| anyhow::anyhow!("no transcript stored for '{asset_id}'"))?;
+        Ok(detect_retakes(&tr, similarity_threshold))
+    }
+
+    /// Phase 2: Pure-Rust PDF slide deck ingest (registers every slide page as Graphics asset).
+    pub fn media_import_slides(
+        &self,
+        pdf_path: &Path,
+        out_dir: &Path,
+        deck_prefix: &str,
+        target_width: u32,
+    ) -> anyhow::Result<ImportedSlideDeck> {
+        let deck = import_pdf_slides(pdf_path, out_dir, deck_prefix, target_width)?;
+        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        let ops: Vec<IrOp> = deck
+            .assets
+            .iter()
+            .cloned()
+            .map(|asset| IrOp::UpsertAsset { asset })
+            .collect();
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: rev,
+                reason: format!("media.import_slides {deck_prefix}"),
+                ops,
+            },
+            false,
+        )?;
+        Ok(deck)
+    }
+
+    /// Phase 2: Remove silences from an asset via VAD and place clean clips onto `track_id`.
+    pub fn timeline_remove_silences(
+        &self,
+        track_id: &str,
+        asset_id: &str,
+        pad_ms: i64,
+        micro_punch_in: bool,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let asset = doc
+            .assets
+            .get(asset_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown asset_id: {asset_id}"))?;
+        let audio = decode_audio_pcm_f32(&asset.path)?;
+        let mono = stereo_to_mono(&audio.samples);
+        let active = AdaptiveEnergyVad::default().detect_activity(&mono, audio.sample_rate);
+        let ops = build_remove_silences_ops(track_id, asset_id, &active, pad_ms, micro_punch_in);
+        let rev = doc.revision_id;
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: rev,
+                reason: format!("timeline.remove_silences {asset_id}"),
+                ops,
+            },
+            false,
+        )
+    }
+
+    /// Phase 2: Transcript-driven cut keeping all non-dropped segments.
+    pub fn timeline_cut_by_transcript(
+        &self,
+        track_id: &str,
+        asset_id: &str,
+        drop_segment_ids: &[String],
+        pad_ms: i64,
+        micro_punch_in: bool,
+    ) -> anyhow::Result<serde_json::Value> {
+        let tr = self
+            .ingest_db
+            .lock()
+            .unwrap()
+            .load_transcript(asset_id)?
+            .ok_or_else(|| anyhow::anyhow!("no transcript stored for '{asset_id}'"))?;
+        let drops: std::collections::HashSet<String> = drop_segment_ids.iter().cloned().collect();
+        let ops = build_cut_by_transcript_ops(track_id, asset_id, &tr, &drops, pad_ms, micro_punch_in);
+        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: rev,
+                reason: format!("timeline.cut_by_transcript {asset_id}"),
+                ops,
+            },
+            false,
+        )
+    }
+
+    /// Phase 2: Spatial Human Review Comment Queue (shared with Firefox Web-Inspector v1).
+    pub fn review_add_comment(
+        &self,
+        tick: Tick,
+        x_norm: f32,
+        y_norm: f32,
+        text: &str,
+        author: &str,
+    ) -> anyhow::Result<ReviewComment> {
+        Ok(self
+            .ingest_db
+            .lock()
+            .unwrap()
+            .add_comment(tick, x_norm, y_norm, text, author)?)
+    }
+
+    pub fn review_get_comments(&self, only_open: bool) -> anyhow::Result<Vec<ReviewComment>> {
+        Ok(self.ingest_db.lock().unwrap().list_comments(only_open)?)
+    }
+
+    pub fn review_resolve_comment(&self, comment_id: &str) -> anyhow::Result<bool> {
+        Ok(self.ingest_db.lock().unwrap().resolve_comment(comment_id)?)
     }
 }
