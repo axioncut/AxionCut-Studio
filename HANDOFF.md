@@ -1,0 +1,80 @@
+# AetherCut — Projekt-Übergabe (Session Handoff)
+
+**Stand:** 2026-12-07 · **Repository:** `D:\A_AI_Experi\antigravity\Aethercut` · **Branch:** `master`  
+**Status:** Alle 4 Must-Have-Phasen (**M0–M14 + Gates 1–4**), Live-8-Pass-GPU-Chroma-Keying im Timeline-Renderer, 1080p30-Demo-Renderer (`aethercut demo`) und das **DaVinci Resolve Studio Pro-NLE Web-UI** sind fertig, getestet (**39/39 Tests grün, 0 Warnings**) und sauber committet.
+
+---
+
+## 1. Verbindliche Projekt- & Benutzer-Constraints
+1. **Sprache:** Antworten auf Deutsch, prägnant, mit klickbaren `file:///`-Links (Vorwärts-Slashes).
+2. **Standard-Browser (Global User Rule):** Immer **Mozilla Firefox** verwenden (`C:\Program Files\Mozilla Firefox\firefox.exe`). Kein Chrome/Edge auf diesem System voraussetzen.
+3. **Shell-Umgebung:** Windows 11 Home (`10.0.26300`), **Windows PowerShell 5.1** — **niemals** `&&` oder `||` verwenden; immer `;` und `$LASTEXITCODE` nutzen.
+4. **Kommerzielle & LGPL-Hygiene:**
+   - FFmpeg lokal unter `third_party/ffmpeg-lgpl/current` (**BtbN FFmpeg 9.1 LGPL-Shared**). `scripts/audit-lgpl.ps1` muss stets `PASS` liefern.
+   - `--strict-commercial-licenses` bleibt standardmäßig aktiv (keine GPLv3- oder Non-Commercial-Modelle als Core-Default).
+
+---
+
+## 2. Lokale Hardware- & Toolchain-Realitäten (verifiziert)
+- **CPU / RAM:** Intel i7-9750H (6C/12T), 15,8 GB RAM, >360 GB frei.
+- **GPU:** **NVIDIA GeForce GTX 1660 Ti (6 GB VRAM, ~4,85 GB frei, Treiber 560.94)** — `wgpu 31.0` nutzt Vulkan (`PowerPreference::HighPerformance`); `VramArbiter`-Budget = `3,4 GB`.
+- **Encoder-Hinweis (wichtig!):** Treiber `560.94` exponiert NVENC API `12.2`, während BtbN FFmpeg `9.1` NVENC `13.1` (Treiber ≥ 610) verlangt. Der Runtime-Probe in `aethercut-io` erkennt dies automatisch und nutzt Windows Media Foundation **`h264_mf` + `aac_mf`** (vermeidet zudem Hänger des nativen FFmpeg-9.1-AAC-Encoders bei Stille→Chirp-Übergängen).
+- **Installierte Toolchain:** `rustup 1.29.3`, `rustc/cargo 1.100.1` (Edition 2024), `LLVM/clang 23.1.7`, `CMake 4.4.4`, MSVC VS Build Tools 2019 + Win10 SDK `10.0.19041.0`, Node.js/npm (für `web-inspector/`).
+- **Pflicht-PATH-Präfix für alle Cargo-/Binary-Befehle in PowerShell:**
+  ```powershell
+  $env:PATH = "D:\A_AI_Experi\antigravity\Aethercut\third_party\ffmpeg-lgpl\current\bin;$env:USERPROFILE\.cargo\bin;C:\Program Files\LLVM\bin;C:\Program Files\CMake\bin;" + $env:PATH
+  ```
+
+---
+
+## 3. Abgeschlossene Meilensteine & Git-Historie
+| Commit | Meilenstein | Kern-Inhalt |
+|---|---|---|
+| `d806aa8` | **M0** | Cargo-Workspace, BtbN FFmpeg 9.1 LGPL-Shared, `.cargo/config.toml`, `audit-lgpl.ps1`, synthetische Test-Fixtures (`tests/fixtures/*`) |
+| `1942967` | **Phase 1 (M1–M4 + Gate 1)** | `aethercut-ir`, `aethercut-io` (VFR-SQLite + Rec.709 MP4), `aethercut-gpu` (Linear Rec.709 `Rgba16Float` Compositor, ~50–65 fps @ 1080p), `aethercut-audio` (48 kHz Mixer + J/L-Cuts), `aethercut-mcp`, `aethercut-daemon` |
+| `a4a4f66` | **Phase 2 (M5–M7 + Gate 2)** | `aethercut-inference` (ModelManager, VAD, Filler, VRAM-sequenziertes STT), `aethercut-ingest` (GCC-PHAT+RANSAC Sync `1.37024s`, Retakes, `hayro` PDF-Slides), CSWSH-geschützter Web-Inspector v1 (QOI over WS) |
+| `607304c` | **Phase 3 (M8–M10 + Gate 3)** | `aethercut-keyer` (8-Pass WGSL GPU Chroma Keyer: `bg_noise=0.000%`, `fg_holes=0.018%`, `35–42 fps` @ 1080p Debug), Color Grading + `.cube` 3D-LUT + Scopes + KLT-Tracker, `aethercut-linter`, Chroma-Inspector v1.1 |
+| `8c30495` | **Phase 4 (M11–M14 + Gate 4)** | `aethercut-gfx-native` (`vello_cpu 0.3` + `skrifa 0.49`, 9 Templates, Font-Bundler), `aethercut-gfx-web` (Offline-Isolation + State-Hash-Cache `3 Renders / 297 Hits`), EBU R128 Broadcast Audio (`-16.00 LUFS`, `-14.00 dB` Auto-Duck), Smart-Zoom, PII-Human-Signoff-Gate, i18n/SRT/WebVTT/Kapitel/`aethercut.lock` |
+| `f0fd3d1` | **Live Keyer + Demo** | Live-8-Pass-GPU-Chroma-Keying (`DiagViewMode::KeyedRgba`) direkt in `render_timeline_frame_with_fx` + CLI `aethercut demo` (rendert 10s 1080p30 Beispielvideo in `demo_output/`) |
+| `7b9dad2` | **Studio UI** | Komplettes **DaVinci Resolve Studio Pro-NLE Web-UI** (`web-inspector/`) + Live-API-Endpoints `/api/project` (Media Pool & Marker) und `/api/scopes` (Luma-Histogramm & RGB-Parade) |
+
+---
+
+## 4. Aktueller Projekt-Output & Laufende Dienste
+- **Gerendertes 1080p30-Beispielvideo** (in `.gitignore`, lokal vorhanden):
+  - `demo_output/aethercut_demo_1080p30.mp4` (1920×1080, 30 fps, Rec.709 `1-1-1`, 48 kHz AAC, `-16.00 LUFS`, 4,9 MB)
+  - `demo_output/contact_sheet_4x3.png` & `demo_output/chroma_4up_diag.png`
+  - `demo_output/aethercut_demo.srt`, `.vtt`, `.chapters.txt`, `demo_project.json`
+- **Web-Inspector-Endpunkte (`crates/aethercut-daemon/src/web_server.rs`, Port `7842`):**
+  - `GET /api/bootstrap`, `GET /api/summary`, `GET /api/project`, `GET /api/scopes?tick=`, `GET /api/frame?tick=`, `GET /api/lint`
+  - `GET/POST /api/comments`, `POST /api/comments/{id}/resolve`, `POST /api/branch/checkout`
+  - `POST /api/chroma/prescan`, `POST /api/chroma/preview` (QOI + `X-AetherCut-Chroma-Metrics`), `POST /api/chroma/commit` (1 atomarer OCC-Patch)
+  - `WS /ws` (Origin-Check gegen CSWSH + Session-Token im 1. Frame + 20-Byte Binary Header + lossless QOI)
+- **38 MCP-Tools (`crates/aethercut-mcp/src/server.rs`):** Vollständiger Katalog über `tool_catalog()` (Project/Undo/Branch, Media Import/Sync/Transcribe/Retakes/Slides/Greenscreen, Timeline Cuts/Silences, FX Chroma/Layout/Smart-Zoom, Native & Web Motion Graphics, Broadcast Audio Mastering, Scopes/Chroma-Diag/PII/Lint, Review-Pins, i18n/SRT/Archive, Video Export & Jobs).
+
+---
+
+## 5. Sinnvolle nächste Schritte für die neue Session (Backlog)
+Je nach Benutzerziel kann die neue Session direkt hier ansetzen:
+1. **DaVinci Resolve UI v2 (Interaktive NLE-Bearbeitung im Browser):**
+   - Direktes Verschieben & Trimmen von Clips in der Timeline per Drag & Drop (erzeugt atomare OCC-Patches über neue `/api/timeline/move` / `/api/timeline/trim` Endpoints).
+   - Interaktive **3-Wege Color Wheels** (Lift / Gamma / Gain + Live-GPU-Vorschau über `shaders/vfx/color_grade.wgsl`) auf der *Color & Scopes*-Page.
+   - Visueller **Node-Graph** auf der *Fusion / Keyer*-Page & direkter **Export-Dialog** (*Deliver*-Page mit Live-Fortschrittsbalken).
+2. **Release-Build & echte lokale KI-Modelle:**
+   - `cargo build --release -p aethercut-daemon` (erwartet deutlich > 60 fps auf GTX 1660 Ti im 8-Pass-Keyer & schnelleren 1080p-Export).
+   - Optional Download kommerziell sauberer Modellgewichte (`whisper-large-v3-turbo-q5_0` MIT mit `--features whisper`, `DeepFilterNet 3` MIT/Apache-2.0 ONNX, `chrome-headless-shell` nach `third_party/chromium/`).
+3. **Praxis-Produktion mit echten Rohdaten des Benutzers:**
+   - Echte Greenscreen-Aufnahmen, PowerPoint/PDF-Folien und Screencasts des Benutzers direkt über AetherCut (CLI/MCP + Firefox Studio Inspector) schneiden und rendern.
+
+---
+
+## 6. Kopierfertiger Start-Prompt für eine frische Chat-Session
+```text
+Lies zuerst D:\A_AI_Experi\antigravity\Aethercut\HANDOFF.md und README.md, um den vollständigen Projektstand von AetherCut zu übernehmen.
+Wichtig:
+- Repo-Pfad: D:\A_AI_Experi\antigravity\Aethercut
+- Standard-Browser: immer Mozilla Firefox
+- Windows PowerShell 5.1 (kein && / ||) und immer den FFmpeg-PATH-Präfix aus HANDOFF.md für Cargo-Befehle verwenden.
+
+Nächste Aufgabe: <hier dein nächstes Ziel eintragen, z. B. "Erweitere das DaVinci-Resolve-UI um Drag&Drop-Timeline-Editing, Color Wheels und eine Deliver-Export-Page" oder "Schneide mein echtes Video aus Ordner X">.
+```
