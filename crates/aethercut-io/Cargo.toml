@@ -1,0 +1,21 @@
+[package]
+name = "aethercut-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aethercut-ir = { path = "../aethercut-ir" }
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rusqlite.workspace = true
+lru.workspace = true
+sha2.workspace = true
+hex.workspace = true
+# Enabled once LGPL FFmpeg dev bundle is linked in M2
+ffmpeg-next = { workspace = true, optional = true }
+
+[features]
+default = []
+ffmpeg = ["dep:ffmpeg-next"]

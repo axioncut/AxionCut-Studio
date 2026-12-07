@@ -1,0 +1,26 @@
+# Build artifacts
+/target/
+**/target/
+
+# Local third-party binaries, models & dev bundles (fetched via scripts/)
+/third_party/
+!third_party/.gitkeep
+
+# Local machine-specific Cargo env paths (FFMPEG_DIR, LIBCLANG_PATH)
+/.cargo/config.toml
+
+# Generated test fixtures & temporary test outputs
+/tests/fixtures/*
+!tests/fixtures/.gitkeep
+/tests/out/
+
+# Web Inspector
+/web-inspector/node_modules/
+/web-inspector/dist/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+*.log

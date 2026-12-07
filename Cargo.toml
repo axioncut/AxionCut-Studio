@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aethercut-ir",
+    "crates/aethercut-io",
+    "crates/aethercut-gpu",
+    "crates/aethercut-audio",
+    "crates/aethercut-mcp",
+    "crates/aethercut-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://local/aethercut"
+authors = ["AetherCut Contributors"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+schemars = { version = "1.2", features = ["indexmap2", "uuid1"] }
+indexmap = { version = "2.7", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1.43", features = ["full"] }
+clap = { version = "4.5", features = ["derive"] }
+sha2 = "0.10"
+hex = "0.4"
+lru = "0.12"
+bytemuck = { version = "1.21", features = ["derive"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+wgpu = "31.0"
+naga = { version = "31.0", features = ["wgsl-in"] }
+qoi = "0.4"
+png = "0.17"
+rubato = "5.1"
+ffmpeg-next = "9.1"
+rmcp = { version = "3.12", features = ["server", "transport-io"] }
