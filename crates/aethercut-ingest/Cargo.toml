@@ -16,4 +16,6 @@ rusqlite.workspace = true
 rustfft.workspace = true
 uuid.workspace = true
 png.workspace = true
+regex.workspace = true
+schemars.workspace = true
 hayro.workspace = true

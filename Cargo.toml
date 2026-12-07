@@ -9,6 +9,8 @@ members = [
     "crates/aethercut-inference",
     "crates/aethercut-ingest",
     "crates/aethercut-linter",
+    "crates/aethercut-gfx-native",
+    "crates/aethercut-gfx-web",
     "crates/aethercut-mcp",
     "crates/aethercut-daemon",
 ]
@@ -44,4 +46,7 @@ rustfft = "6.4"
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.7", features = ["fs", "cors"] }
 hayro = "0.9"
+vello_cpu = "0.3"
+skrifa = "0.49"
+regex = "1.13"
 whisper-rs = { version = "0.16", default-features = false }

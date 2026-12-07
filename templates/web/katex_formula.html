@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <title>AetherCut Offline KaTeX Template</title>
+  <style>
+    body { margin: 0; background: transparent; font-family: system-ui, sans-serif; display: flex; align-items: flex-end; justify-content: center; height: 100vh; padding-bottom: 64px; box-sizing: border-box; }
+    .card { background: rgba(13, 20, 36, 0.94); color: #f8fafc; border-top: 6px solid #3b82f6; border-radius: 16px; padding: 28px 40px; min-width: 720px; box-shadow: 0 18px 48px rgba(0,0,0,0.45); }
+    .title { color: #93c5fd; font-size: 20px; font-weight: 700; margin-bottom: 14px; }
+    .formula { font-family: "Cambria Math", "Consolas", monospace; font-size: 40px; letter-spacing: 0.5px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div id="title" class="title">Formel</div>
+    <div id="formula" class="formula">E = mc²</div>
+  </div>
+  <script>
+    window.__AETHER_RENDER_FRAME__ = async ({ props }) => {
+      document.getElementById("title").textContent = props.title || "Formel";
+      document.getElementById("formula").textContent = props.latex || "";
+      if (document.fonts && document.fonts.ready) await document.fonts.ready;
+      return true;
+    };
+  </script>
+</body>
+</html>

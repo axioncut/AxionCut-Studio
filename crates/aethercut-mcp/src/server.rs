@@ -383,6 +383,86 @@ pub fn dispatch_tool(engine: &AetherEngine, name: &str, args: Value) -> anyhow::
             Ok(serde_json::to_value(engine.inspect_get_scopes(tick)?)?)
         }
         "inspect.lint_project" => Ok(serde_json::to_value(engine.inspect_lint_project(None))?),
+        "gfx.render_native_overlay" => {
+            let tpl: aethercut_gfx_native::NativeOverlayTemplate =
+                serde_json::from_value(args["template"].clone())?;
+            let w = args["width"].as_u64().unwrap_or(1920) as u32;
+            let h = args["height"].as_u64().unwrap_or(1080) as u32;
+            let out_p = args["out_path"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'out_path'"))?;
+            let reg_id = args["register_asset_id"].as_str();
+            engine.gfx_render_native_overlay(&tpl, w, h, &PathBuf::from(out_p), reg_id)
+        }
+        "gfx.render_web_template" => {
+            let spec: aethercut_gfx_web::WebTemplateSpec =
+                serde_json::from_value(args["spec"].clone())?;
+            let w = args["width"].as_u64().unwrap_or(1920) as u32;
+            let h = args["height"].as_u64().unwrap_or(1080) as u32;
+            let out_p = args["out_path"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'out_path'"))?;
+            engine.gfx_render_web_template(&spec, w, h, &PathBuf::from(out_p))
+        }
+        "audio.master_broadcast" => {
+            let v_id = args["voice_asset_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'voice_asset_id'"))?;
+            let m_id = args["music_asset_id"].as_str();
+            let cfg: aethercut_audio::BroadcastChainConfig =
+                serde_json::from_value(args["config"].clone()).unwrap_or_default();
+            Ok(serde_json::to_value(
+                engine.audio_master_broadcast(v_id, m_id, &cfg)?,
+            )?)
+        }
+        "fx.smart_zoom_roi" => {
+            let cid = args["clip_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'clip_id'"))?;
+            let rois: Vec<aethercut_ingest::SmartZoomRoi> =
+                serde_json::from_value(args["rois"].clone())?;
+            engine.fx_smart_zoom_roi(cid, &rois)
+        }
+        "inspect.scan_pii" => {
+            let tick = args["tick"].as_i64().unwrap_or(0) as Tick;
+            let boxes: Vec<aethercut_ingest::OcrTextBox> =
+                serde_json::from_value(args["ocr_boxes"].clone())?;
+            Ok(serde_json::to_value(engine.inspect_scan_pii(tick, &boxes))?)
+        }
+        "review.signoff_pii" => {
+            let ids: Option<Vec<String>> = args["pii_ids"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            });
+            let approved = engine.review_signoff_pii(ids.as_deref());
+            Ok(json!({ "approved_count": approved }))
+        }
+        "project.create_locale_variant" => {
+            let locale = args["locale"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'locale'"))?;
+            let translations: std::collections::HashMap<String, String> =
+                serde_json::from_value(args["translations"].clone()).unwrap_or_default();
+            engine.project_create_locale_variant(locale, &translations)
+        }
+        "export.subtitles_and_chapters" => {
+            let cues: Vec<aethercut_ir::SubtitleCue> =
+                serde_json::from_value(args["cues"].clone()).unwrap_or_default();
+            let out_dir = args["out_dir"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'out_dir'"))?;
+            let stem = args["stem"].as_str().unwrap_or("video");
+            engine.export_subtitles_and_chapters(&cues, &PathBuf::from(out_dir), stem)
+        }
+        "project.collect_archive" => {
+            let dir = args["archive_dir"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'archive_dir'"))?;
+            Ok(serde_json::to_value(
+                engine.project_collect_archive(&PathBuf::from(dir))?,
+            )?)
+        }
         other => anyhow::bail!("Unknown AetherCut MCP tool: {other}"),
     }
 }
@@ -418,6 +498,15 @@ pub fn tool_catalog() -> Vec<Value> {
         json!({ "name": "fx.set_presenter_layout", "description": "Auto-place keyed presenter using GPU alpha bounding box (presenter_full, pip_bottom_right, pip_bottom_left, split_explain_right).", "inputSchema": { "type": "object", "required": ["clip_id", "preset"], "properties": { "clip_id": { "type": "string" }, "preset": { "type": "string" }, "bbox": { "type": "object" } } } }),
         json!({ "name": "inspect.chroma_diagnostic", "description": "Run the 8-pass GPU Chroma Keyer and return deterministic u32 QA metrics, suggested adjustments, and 4-Up QOI/PNG diagnostic view.", "inputSchema": { "type": "object", "required": ["fg_asset_id"], "properties": { "fg_asset_id": { "type": "string" }, "bg_asset_id": { "type": "string" }, "tick": { "type": "integer" }, "params": { "type": "object" }, "view_mode": { "type": "string" }, "out_path": { "type": "string" } } } }),
         json!({ "name": "inspect.get_scopes", "description": "Compute LLM-readable JSON color scopes (IRE exposure, clipping, RGB balance, 16-bin luma histogram).", "inputSchema": { "type": "object", "properties": { "tick": { "type": "integer" } } } }),
-        json!({ "name": "inspect.lint_project", "description": "Run the deterministic Video Linter (gaps, missing assets, orphaned anchors, chroma QA, pacing, audio clipping).", "inputSchema": { "type": "object", "properties": {} } }),
+        json!({ "name": "inspect.lint_project", "description": "Run the deterministic Video Linter (gaps, missing assets, orphaned anchors, chroma QA, pacing, audio clipping, mandatory PII signoff).", "inputSchema": { "type": "object", "properties": {} } }),
+        json!({ "name": "gfx.render_native_overlay", "description": "Render native SIMD vello_cpu explainer template (lower_third, chapter_card, callout_box, word_subtitle, trim_path_arrow, highlight_box, shortcut_badge, click_ripple, progress_bar).", "inputSchema": { "type": "object", "required": ["template", "out_path"], "properties": { "template": { "type": "object" }, "width": { "type": "integer" }, "height": { "type": "integer" }, "out_path": { "type": "string" }, "register_asset_id": { "type": "string" } } } }),
+        json!({ "name": "gfx.render_web_template", "description": "Render offline-isolated deterministic HTML/SVG/Canvas template (katex_formula, code_diff, chart_bars, data_table) with SHA-256 state-hash cache.", "inputSchema": { "type": "object", "required": ["spec", "out_path"], "properties": { "spec": { "type": "object" }, "width": { "type": "integer" }, "height": { "type": "integer" }, "out_path": { "type": "string" } } } }),
+        json!({ "name": "audio.master_broadcast", "description": "Run Broadcast Voice Chain (HPF 80 Hz, CPU denoise, 4-band EQ, Comp, De-Esser), optional Music Sidechain Auto-Ducking, and 2-Pass EBU R128 (-16 LUFS / -1.0 dBTP) mastering.", "inputSchema": { "type": "object", "required": ["voice_asset_id"], "properties": { "voice_asset_id": { "type": "string" }, "music_asset_id": { "type": "string" }, "config": { "type": "object" } } } }),
+        json!({ "name": "fx.smart_zoom_roi", "description": "Generate smooth eased Smart-Zoom & Pan Transform2D keyframes clamped to canvas edges for screencast ROIs.", "inputSchema": { "type": "object", "required": ["clip_id", "rois"], "properties": { "clip_id": { "type": "string" }, "rois": { "type": "array" } } } }),
+        json!({ "name": "inspect.scan_pii", "description": "Scan screencast OCR boxes for API keys/emails/JWTs/IBANs and arm the mandatory Human-Signoff Gate in the linter.", "inputSchema": { "type": "object", "required": ["ocr_boxes"], "properties": { "tick": { "type": "integer" }, "ocr_boxes": { "type": "array" } } } }),
+        json!({ "name": "review.signoff_pii", "description": "Human reviewer approves redacted PII boxes to unblock final export.", "inputSchema": { "type": "object", "properties": { "pii_ids": { "type": "array", "items": { "type": "string" } } } } }),
+        json!({ "name": "project.create_locale_variant", "description": "Create a named i18n locale branch (e.g. 'en') with @i18n.* string table entries.", "inputSchema": { "type": "object", "required": ["locale"], "properties": { "locale": { "type": "string" }, "translations": { "type": "object" } } } }),
+        json!({ "name": "export.subtitles_and_chapters", "description": "Export standards-compliant SRT, WebVTT, and YouTube/LMS chapter markers (TXT + JSON).", "inputSchema": { "type": "object", "required": ["out_dir"], "properties": { "cues": { "type": "array" }, "out_dir": { "type": "string" }, "stem": { "type": "string" } } } }),
+        json!({ "name": "project.collect_archive", "description": "Bundle project JSON, media, bundled fonts, and SHA-256 aethercut.lock into a portable archive.", "inputSchema": { "type": "object", "required": ["archive_dir"], "properties": { "archive_dir": { "type": "string" } } } }),
     ]
 }

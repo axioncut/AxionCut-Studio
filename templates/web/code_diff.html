@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <title>AetherCut Offline Code-Diff Template</title>
+  <style>
+    body { margin: 0; background: transparent; font-family: Consolas, monospace; padding: 80px; box-sizing: border-box; }
+    .win { background: rgba(15, 20, 32, 0.96); border: 1px solid #334155; border-radius: 14px; overflow: hidden; }
+    .bar { background: #1e293b; color: #cbd5e1; padding: 12px 20px; font-size: 16px; }
+    pre { margin: 0; padding: 18px 20px; font-size: 22px; line-height: 1.5; color: #e2e8f0; }
+    .add { background: rgba(34, 197, 94, 0.22); color: #86efac; display: block; }
+    .del { background: rgba(239, 68, 68, 0.22); color: #fca5a5; display: block; }
+  </style>
+</head>
+<body>
+  <div class="win">
+    <div id="file" class="bar">main.rs</div>
+    <pre id="code"></pre>
+  </div>
+  <script>
+    window.__AETHER_RENDER_FRAME__ = async ({ props }) => {
+      document.getElementById("file").textContent = props.filename || "main.rs";
+      const lines = (props.diff_lines || []).slice(0, props.reveal_lines || 64);
+      const code = document.getElementById("code");
+      code.innerHTML = "";
+      for (const l of lines) {
+        const span = document.createElement("span");
+        if (l.startsWith("+")) span.className = "add";
+        else if (l.startsWith("-")) span.className = "del";
+        span.textContent = l + "\n";
+        code.appendChild(span);
+      }
+      if (document.fonts && document.fonts.ready) await document.fonts.ready;
+      return true;
+    };
+  </script>
+</body>
+</html>

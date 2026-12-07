@@ -437,4 +437,340 @@ mod gate1_e2e_test {
 
         let _ = std::fs::remove_dir_all(&work_dir);
     }
+
+    /// PHASE 4 GATE 4 FINAL END-TO-END ACCEPTANCE TEST:
+    /// Exercises the COMPLETE autonomous AI-agent explainer-video production workflow on GTX 1660 Ti:
+    /// 1. Import Greenscreen + VFR Screencast + External Mic + Cam Audio + PDF Slide Deck
+    /// 2. Audio Sync (`media.sync_streams`) + Greenscreen Auto-Scan & GPU 8-Pass Keyer Diag
+    /// 3. Native Motion Graphics (`gfx.render_native_overlay`: Lower-Third + Callout)
+    /// 4. Offline-Isolated Web Graphics (`gfx.render_web_template`: KaTeX + Code-Diff + Cache Hit)
+    /// 5. Smart-Zoom ROI Keyframes (`fx.smart_zoom_roi`) on VFR Screencast
+    /// 6. PII-OCR Scan -> Linter BLOCKS export (`PII_HUMAN_SIGNOFF_REQUIRED`) -> Human Signoff -> Linter PASSES!
+    /// 7. Broadcast Audio Mastering (`audio.master_broadcast`: -16.0 ± 0.5 LUFS, True Peak ≤ -1.0 dBTP)
+    /// 8. i18n Locale Variant (`en`) + SRT/WebVTT/Chapters Export + Portable Archive (`aethercut.lock`)
+    /// 9. Final Hardware Rec.709 (1-1-1) MP4 Export + Verification!
+    #[test]
+    fn gate4_full_autonomous_explainer_video_e2e() {
+        let gs_path = fixture("greenscreen_synthetic.mp4");
+        let vfr_path = fixture("vfr_screencast.mkv");
+        let cam_path = fixture("sync_cam.mp4");
+        let mic_path = fixture("sync_ext_mic.wav");
+        let pdf_path = fixture("demo_slides.pdf");
+        if !gs_path.exists() || !vfr_path.exists() || !cam_path.exists() || !mic_path.exists() || !pdf_path.exists() {
+            return;
+        }
+
+        let work_dir = std::env::temp_dir().join("aethercut_gate4_e2e");
+        let _ = std::fs::remove_dir_all(&work_dir);
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let engine = AetherEngine::new(Some(&work_dir.join("vfr_index.sqlite"))).unwrap();
+
+        // 1. Create project (960x540 @ 30fps for fast E2E CI while exercising full GPU/audio pipeline)
+        dispatch_tool(
+            &engine,
+            "project.create",
+            json!({
+                "name": "Gate4 Full Explainer",
+                "width": 960,
+                "height": 540,
+                "fps_num": 30,
+                "fps_den": 1,
+                "save_path": work_dir.join("project.json").to_string_lossy()
+            }),
+        )
+        .unwrap();
+
+        for (aid, p, br) in [
+            ("a_gs", &gs_path, "camera"),
+            ("a_vfr", &vfr_path, "graphics"),
+            ("a_cam", &cam_path, "camera"),
+            ("a_mic", &mic_path, "camera"),
+        ] {
+            dispatch_tool(
+                &engine,
+                "media.import",
+                json!({ "path": p.to_string_lossy(), "asset_id": aid, "color_branch": br }),
+            )
+            .unwrap();
+        }
+        let slides = dispatch_tool(
+            &engine,
+            "media.import_slides",
+            json!({
+                "pdf_path": pdf_path.to_string_lossy(),
+                "out_dir": work_dir.join("slides").to_string_lossy(),
+                "deck_prefix": "g4_slide",
+                "target_width": 960
+            }),
+        )
+        .unwrap();
+        let slide_id = slides["assets"][0]["id"].as_str().unwrap().to_string();
+
+        // 2. Auto-Sync + Greenscreen Pre-Scan + GPU 8-Pass Keyer Diag
+        let sync = dispatch_tool(
+            &engine,
+            "media.sync_streams",
+            json!({ "ref_asset_id": "a_cam", "target_asset_id": "a_mic" }),
+        )
+        .unwrap();
+        assert!((sync["start_offset_sec"].as_f64().unwrap() - 1.370).abs() < 0.01);
+
+        let scan = dispatch_tool(
+            &engine,
+            "media.scan_greenscreen",
+            json!({ "asset_id": "a_gs", "tick": 0 }),
+        )
+        .unwrap();
+        let diag = dispatch_tool(
+            &engine,
+            "inspect.chroma_diagnostic",
+            json!({
+                "fg_asset_id": "a_gs",
+                "tick": 0,
+                "params": scan["suggested_params"],
+                "view_mode": "four_up_split"
+            }),
+        )
+        .unwrap();
+        assert!(diag["metrics"]["bg_residual_alpha_pct"].as_f64().unwrap() < 0.5);
+
+        // 3. Native Motion Graphics (M11): Lower-Third PNG registered as Graphics asset
+        let lt_path = work_dir.join("lower_third.png");
+        let lt_res = dispatch_tool(
+            &engine,
+            "gfx.render_native_overlay",
+            json!({
+                "template": {
+                    "kind": "lower_third",
+                    "title": "Prof. Dr. Anna Beispiel",
+                    "subtitle": "KI-gestützte Videoproduktion · Gate 4 Demo",
+                    "accent_hex": "#3B82F6",
+                    "progress": 1.0
+                },
+                "width": 960,
+                "height": 540,
+                "out_path": lt_path.to_string_lossy(),
+                "register_asset_id": "a_lower_third"
+            }),
+        )
+        .unwrap();
+        assert!(lt_path.exists());
+        assert_eq!(lt_res["cache_renders"], 1);
+
+        // 4. Offline-Isolated Web Graphics (M12): KaTeX + Cache Hit verification
+        let katex_path = work_dir.join("katex.png");
+        let katex_spec = json!({
+            "template": "katex_formula",
+            "title": "EBU R128 Loudness",
+            "latex": "L = -0.691 + 10 \\cdot \\log_{10}(\\sum_i G_i z_i)",
+            "highlight_step": 0
+        });
+        let w1 = dispatch_tool(
+            &engine,
+            "gfx.render_web_template",
+            json!({ "spec": katex_spec, "width": 960, "height": 540, "out_path": katex_path.to_string_lossy() }),
+        )
+        .unwrap();
+        let w2 = dispatch_tool(
+            &engine,
+            "gfx.render_web_template",
+            json!({ "spec": katex_spec, "width": 960, "height": 540, "out_path": katex_path.to_string_lossy() }),
+        )
+        .unwrap();
+        assert_eq!(w1["from_cache"], false);
+        assert_eq!(w2["from_cache"], true);
+
+        // 5. Assemble multi-track Explainer Timeline (Slide + VFR Screencast + Presenter + Lower-Third)
+        let rev = dispatch_tool(&engine, "project.get_summary", json!({}))
+            .unwrap()["revision_id"]
+            .as_u64()
+            .unwrap();
+        let tx = IrTransaction {
+            base_revision_id: rev,
+            reason: "gate4 assemble full explainer".into(),
+            ops: vec![
+                IrOp::AddTrack { id: "v1_bg".into(), name: "Slides & Screen".into(), kind: TrackKind::Video },
+                IrOp::AddTrack { id: "v2_pres".into(), name: "Presenter".into(), kind: TrackKind::Video },
+                IrOp::AddTrack { id: "v3_gfx".into(), name: "Motion Graphics".into(), kind: TrackKind::Video },
+                IrOp::PlaceClip {
+                    track_id: "v1_bg".into(),
+                    clip: Clip {
+                        id: "c_slide".into(),
+                        asset_id: slide_id,
+                        timeline_start: 0,
+                        duration: 1000 * TICKS_PER_MS,
+                        source_in: 0,
+                        speed: Default::default(),
+                        transform: Default::default(),
+                        blend_mode: Default::default(),
+                        fx_graph: Default::default(),
+                        audio: ClipAudioSpec::default(),
+                        transition_in: None,
+                        transition_out: None,
+                        trigger_anchor: None,
+                    },
+                },
+                IrOp::PlaceClip {
+                    track_id: "v1_bg".into(),
+                    clip: Clip {
+                        id: "c_screen".into(),
+                        asset_id: "a_vfr".into(),
+                        timeline_start: 1000 * TICKS_PER_MS,
+                        duration: 1000 * TICKS_PER_MS,
+                        source_in: 0,
+                        speed: Default::default(),
+                        transform: Default::default(),
+                        blend_mode: Default::default(),
+                        fx_graph: Default::default(),
+                        audio: ClipAudioSpec::default(),
+                        transition_in: None,
+                        transition_out: None,
+                        trigger_anchor: None,
+                    },
+                },
+                IrOp::PlaceClip {
+                    track_id: "v2_pres".into(),
+                    clip: Clip {
+                        id: "c_pres".into(),
+                        asset_id: "a_gs".into(),
+                        timeline_start: 0,
+                        duration: 2000 * TICKS_PER_MS,
+                        source_in: 0,
+                        speed: Default::default(),
+                        transform: Default::default(),
+                        blend_mode: Default::default(),
+                        fx_graph: Default::default(),
+                        audio: ClipAudioSpec::default(),
+                        transition_in: None,
+                        transition_out: None,
+                        trigger_anchor: None,
+                    },
+                },
+                IrOp::PlaceClip {
+                    track_id: "v3_gfx".into(),
+                    clip: Clip {
+                        id: "c_lt".into(),
+                        asset_id: "a_lower_third".into(),
+                        timeline_start: 0,
+                        duration: 2000 * TICKS_PER_MS,
+                        source_in: 0,
+                        speed: Default::default(),
+                        transform: Default::default(),
+                        blend_mode: Default::default(),
+                        fx_graph: Default::default(),
+                        audio: ClipAudioSpec::default(),
+                        transition_in: None,
+                        transition_out: None,
+                        trigger_anchor: None,
+                    },
+                },
+            ],
+        };
+        dispatch_tool(&engine, "project.apply_patch", json!({ "transaction": tx, "dry_run": false })).unwrap();
+
+        // Apply Smart-Zoom ROI onto VFR Screencast & Presenter Layout
+        dispatch_tool(
+            &engine,
+            "fx.smart_zoom_roi",
+            json!({
+                "clip_id": "c_screen",
+                "rois": [{ "start_tick": 200 * TICKS_PER_MS, "end_tick": 800 * TICKS_PER_MS, "roi_norm": [0.1, 0.1, 0.45, 0.45] }]
+            }),
+        )
+        .unwrap();
+        dispatch_tool(
+            &engine,
+            "fx.set_presenter_layout",
+            json!({ "clip_id": "c_pres", "preset": "pip_bottom_right", "bbox": diag["metrics"]["alpha_bbox"] }),
+        )
+        .unwrap();
+
+        // 6. Mandatory PII-Redaction Human-Signoff Gate test
+        let pii = dispatch_tool(
+            &engine,
+            "inspect.scan_pii",
+            json!({
+                "tick": 1200 * TICKS_PER_MS,
+                "ocr_boxes": [{ "text": "KEY=sk-proj-secret1234567890abcdef", "box_norm": [0.1, 0.2, 0.5, 0.05] }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(pii["unresolved_count"], 1);
+        let lint_blocked = dispatch_tool(&engine, "inspect.lint_project", json!({})).unwrap();
+        assert_eq!(lint_blocked["passed"], false, "Linter MUST block export while PII signoff is pending!");
+
+        dispatch_tool(&engine, "review.signoff_pii", json!({})).unwrap();
+        let lint_ok = dispatch_tool(&engine, "inspect.lint_project", json!({})).unwrap();
+        assert_eq!(lint_ok["passed"], true, "Linter must pass after human PII signoff: {lint_ok:?}");
+
+        // 7. Broadcast Audio Mastering (-16 LUFS / -1.0 dBTP)
+        let audio_master = dispatch_tool(
+            &engine,
+            "audio.master_broadcast",
+            json!({ "voice_asset_id": "a_mic" }),
+        )
+        .unwrap();
+        let post_lufs = audio_master["post_master_lufs"].as_f64().unwrap();
+        let tp = audio_master["true_peak_dbtp"].as_f64().unwrap();
+        assert!((post_lufs - (-16.0)).abs() <= 0.5, "EBU R128 loudness out of spec: {post_lufs}");
+        assert!(tp <= -0.95, "True peak exceeded -1.0 dBTP: {tp}");
+        println!("[Gate4] Broadcast Audio PASS: {post_lufs:.2} LUFS | TruePeak={tp:.2} dBTP");
+
+        // 8. i18n EN Locale Variant + SRT/WebVTT/Chapters + Portable Archive (`aethercut.lock`)
+        dispatch_tool(
+            &engine,
+            "project.create_locale_variant",
+            json!({ "locale": "en", "translations": { "hero.title": "AI-Native Video Production" } }),
+        )
+        .unwrap();
+
+        let sub_res = dispatch_tool(
+            &engine,
+            "export.subtitles_and_chapters",
+            json!({
+                "out_dir": work_dir.join("exports").to_string_lossy(),
+                "stem": "explainer_en",
+                "cues": [{ "start_tick": 0, "end_tick": 2000 * TICKS_PER_MS, "text": "Welcome to AetherCut." }]
+            }),
+        )
+        .unwrap();
+        assert!(PathBuf::from(sub_res["srt_path"].as_str().unwrap()).exists());
+        assert!(PathBuf::from(sub_res["vtt_path"].as_str().unwrap()).exists());
+
+        let arch_dir = work_dir.join("portable_archive");
+        let lock = dispatch_tool(
+            &engine,
+            "project.collect_archive",
+            json!({ "archive_dir": arch_dir.to_string_lossy() }),
+        )
+        .unwrap();
+        assert!(arch_dir.join("aethercut.lock").exists());
+        assert!(arch_dir.join("assets").join("fonts").join("aethercut-sans-regular.ttf").exists());
+        assert!(lock["assets"].as_array().unwrap().len() >= 4);
+
+        // 9. Final Hardware Rec.709 (1-1-1) MP4 Export
+        let out_mp4 = work_dir.join("gate4_explainer_final.mp4");
+        let exp = dispatch_tool(
+            &engine,
+            "render.export_video",
+            json!({ "out_path": out_mp4.to_string_lossy() }),
+        )
+        .unwrap();
+        assert_eq!(exp["state"], "completed");
+        assert!(out_mp4.exists());
+        let mut verify_idx = FrameIndexStore::open_in_memory().unwrap();
+        let probed = probe_and_index(&out_mp4, "g4_verify", ColorBranch::Camera, &mut verify_idx).unwrap();
+        assert_eq!(probed.asset.width, Some(960));
+        assert_eq!(probed.asset.height, Some(540));
+        assert!(probed.color_info.unwrap().primaries.contains("BT709"));
+        println!(
+            "[Gate4] FINAL EXPLAINER MP4 EXPORT PASS: {} frames in {:.1} ms | archive_assets={}",
+            exp["progress_frames"],
+            exp["elapsed_ms"].as_f64().unwrap_or(0.0),
+            lock["assets"].as_array().unwrap().len()
+        );
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
 }

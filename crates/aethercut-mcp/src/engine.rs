@@ -1,7 +1,12 @@
 //! Core stateful AetherCut Engine orchestrating IR, VFR I/O, GPU Compositor, Audio Mixer,
 //! Inspection (Frame & Contact Sheet), and Async Export Jobs.
 
-use aethercut_audio::{AudioMixReport, SourceAudio, render_timeline_audio, resample_stereo_f32};
+use aethercut_audio::{
+    AudioMixReport, BroadcastChainConfig, LoudnessReport, SourceAudio, apply_sidechain_ducking,
+    master_broadcast_ebu_r128, process_voice_chain, render_timeline_audio, resample_stereo_f32,
+};
+use aethercut_gfx_native::{NativeGfxEngine, NativeOverlayTemplate};
+use aethercut_gfx_web::{OfflineSandboxConfig, WebGfxBridge, WebTemplateSpec};
 use aethercut_gpu::{
     BenchmarkResult, ColorScopesReport, GpuAdapterInfo, GpuCompositor, GpuContext, VramArbiter,
     build_contact_sheet, compute_color_scopes, encode_png, encode_qoi, render_timeline_frame,
@@ -17,17 +22,19 @@ use aethercut_inference::{
     run_vram_sequenced_stt, stereo_to_mono,
 };
 use aethercut_ingest::{
-    IngestDb, ImportedSlideDeck, RetakeGroup, ReviewComment, SyncResult,
-    build_cut_by_transcript_ops, build_remove_silences_ops, detect_retakes, import_pdf_slides,
-    sync_audio_files,
+    IngestDb, ImportedSlideDeck, OcrTextBox, PiiDetection, PiiScanReport, RetakeGroup,
+    ReviewComment, SmartZoomRoi, SyncResult, build_cut_by_transcript_ops,
+    build_remove_silences_ops, build_smart_zoom_transform, detect_retakes, import_pdf_slides,
+    scan_ocr_boxes_for_pii, sync_audio_files,
 };
 use aethercut_io::{
     DecoderPool, ExportConfig, FrameIndexStore, Mp4Exporter, SelectedEncoders,
     decode_audio_pcm_f32, probe_and_index, probe_available_encoders,
 };
 use aethercut_ir::{
-    CanvasSpec, ColorBranch, FrameRate, IrOp, IrStore, IrTransaction, ProjectDocument, Tick,
-    format_timecode, load_project, save_atomic,
+    AetherLockManifest, CanvasSpec, ChapterEntry, ColorBranch, FrameRate, I18nCatalog, IrOp,
+    IrStore, IrTransaction, ProjectDocument, SubtitleCue, Tick, collect_project_archive,
+    export_chapters, export_srt, export_webvtt, format_timecode, load_project, save_atomic,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -91,6 +98,11 @@ pub struct AetherEngine {
     video_streams: Mutex<HashMap<String, i32>>,
     compositor: Arc<GpuCompositor>,
     keyer: Arc<GpuChromaKeyer>,
+    gfx_native: Arc<NativeGfxEngine>,
+    gfx_web: Arc<WebGfxBridge>,
+    pii_detections: Mutex<Vec<PiiDetection>>,
+    i18n_catalog: Mutex<I18nCatalog>,
+    active_locale: Mutex<String>,
     cached_bench: Mutex<Option<BenchmarkResult>>,
     jobs: Arc<Mutex<HashMap<String, ExportJobInfo>>>,
     cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -102,6 +114,8 @@ impl AetherEngine {
         let gpu_ctx = GpuContext::new_high_performance(VramArbiter::DEFAULT_BUDGET_BYTES)?;
         let keyer = Arc::new(GpuChromaKeyer::new(&gpu_ctx));
         let compositor = Arc::new(GpuCompositor::new(gpu_ctx));
+        let gfx_native = Arc::new(NativeGfxEngine::new()?);
+        let gfx_web = Arc::new(WebGfxBridge::new(OfflineSandboxConfig::default())?);
         let (index_store, ingest_db) = match index_db_path {
             Some(p) => (
                 FrameIndexStore::open(p)?,
@@ -120,6 +134,11 @@ impl AetherEngine {
             video_streams: Mutex::new(HashMap::new()),
             compositor,
             keyer,
+            gfx_native,
+            gfx_web,
+            pii_detections: Mutex::new(Vec::new()),
+            i18n_catalog: Mutex::new(I18nCatalog::new("de")),
+            active_locale: Mutex::new("de".into()),
             cached_bench: Mutex::new(None),
             jobs: Arc::new(Mutex::new(HashMap::new())),
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
@@ -802,10 +821,229 @@ impl AetherEngine {
         Ok(compute_color_scopes(&rgba))
     }
 
-    /// Phase 3: Run deterministic Video Linter across timeline, assets, anchors & pacing.
+    /// Phase 3 + Phase 4: Run deterministic Video Linter (including mandatory PII Human-Signoff Gate).
     pub fn inspect_lint_project(&self, extra_ctx: Option<LintContext>) -> LintReport {
         let doc = self.store.lock().unwrap().snapshot_cow();
-        let ctx = extra_ctx.unwrap_or_default();
+        let mut ctx = extra_ctx.unwrap_or_default();
+        let unresolved_pii = self
+            .pii_detections
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|d| !d.human_approved)
+            .count();
+        ctx.unresolved_pii_count = ctx.unresolved_pii_count.max(unresolved_pii);
         lint_project(&doc, &ctx)
+    }
+
+    /// Phase 4 (M11): Render a native SIMD `vello_cpu` motion graphics overlay to PNG & optionally register as asset.
+    pub fn gfx_render_native_overlay(
+        &self,
+        tpl: &NativeOverlayTemplate,
+        width: u32,
+        height: u32,
+        out_path: &Path,
+        register_asset_id: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let ov = self.gfx_native.render_to_png(tpl, width, height, out_path)?;
+        if let Some(aid) = register_asset_id {
+            let doc = self.store.lock().unwrap().snapshot_cow();
+            let asset = aethercut_ir::AssetRecord {
+                id: aid.to_string(),
+                path: out_path.to_string_lossy().into_owned(),
+                kind: aethercut_ir::AssetKind::Image,
+                color_branch: ColorBranch::Graphics,
+                sha256: format!("native_gfx_{aid}"),
+                duration_ticks: 5 * aethercut_ir::TICKS_PER_SEC,
+                width: Some(width),
+                height: Some(height),
+                fps: None,
+                is_vfr: false,
+                audio_sample_rate: None,
+                audio_channels: None,
+            };
+            self.project_apply_patch(
+                IrTransaction {
+                    base_revision_id: doc.revision_id,
+                    reason: format!("gfx.render_native_overlay {aid}"),
+                    ops: vec![IrOp::UpsertAsset { asset }],
+                },
+                false,
+            )?;
+        }
+        let (renders, hits) = self.gfx_native.cache_stats();
+        Ok(serde_json::json!({
+            "width": ov.width,
+            "height": ov.height,
+            "content_bbox_px": ov.content_bbox_px,
+            "out_path": out_path.to_string_lossy(),
+            "cache_renders": renders,
+            "cache_hits": hits,
+        }))
+    }
+
+    /// Phase 4 (M12): Render an offline-isolated deterministic HTML/SVG/Canvas template via State-Hash Cache.
+    pub fn gfx_render_web_template(
+        &self,
+        spec: &WebTemplateSpec,
+        width: u32,
+        height: u32,
+        out_path: &Path,
+    ) -> anyhow::Result<serde_json::Value> {
+        let frame = self.gfx_web.render_to_png(spec, width, height, out_path)?;
+        let (renders, hits) = self.gfx_web.cache_stats();
+        Ok(serde_json::json!({
+            "width": frame.width,
+            "height": frame.height,
+            "state_hash": frame.state_hash,
+            "from_cache": frame.from_cache,
+            "out_path": out_path.to_string_lossy(),
+            "cache_renders": renders,
+            "cache_hits": hits,
+        }))
+    }
+
+    /// Phase 4 (M13): Broadcast Voice Chain + optional Music Sidechain Auto-Ducking + 2-Pass EBU R128 Mastering.
+    pub fn audio_master_broadcast(
+        &self,
+        voice_asset_id: &str,
+        music_asset_id: Option<&str>,
+        cfg: &BroadcastChainConfig,
+    ) -> anyhow::Result<LoudnessReport> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let v_asset = doc
+            .assets
+            .get(voice_asset_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown voice_asset_id: {voice_asset_id}"))?;
+        let v_raw = decode_audio_pcm_f32(&v_asset.path)?;
+        let mut voice_48k = resample_stereo_f32(&v_raw.samples, v_raw.sample_rate, 48_000, 0.0)?;
+        process_voice_chain(&mut voice_48k, cfg, None);
+
+        if let Some(m_id) = music_asset_id {
+            if let Some(m_asset) = doc.assets.get(m_id) {
+                let m_raw = decode_audio_pcm_f32(&m_asset.path)?;
+                let mut music_48k = resample_stereo_f32(&m_raw.samples, m_raw.sample_rate, 48_000, 0.0)?;
+                apply_sidechain_ducking(&voice_48k, &mut music_48k, -14.0, 120);
+                let mix_len = voice_48k.len().min(music_48k.len());
+                for i in 0..mix_len {
+                    voice_48k[i] += music_48k[i] * 0.25;
+                }
+            }
+        }
+
+        Ok(master_broadcast_ebu_r128(
+            &mut voice_48k,
+            cfg.target_lufs,
+            cfg.max_true_peak_dbtp,
+        ))
+    }
+
+    /// Phase 4 (M13): Generate smooth eased Smart-Zoom & Pan keyframes for UI/code ROIs on a clip.
+    pub fn fx_smart_zoom_roi(
+        &self,
+        clip_id: &str,
+        rois: &[SmartZoomRoi],
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let transform = build_smart_zoom_transform(rois, doc.canvas.width, doc.canvas.height);
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!("fx.smart_zoom_roi {clip_id}"),
+                ops: vec![IrOp::SetClipTransform {
+                    clip_id: clip_id.to_string(),
+                    transform,
+                }],
+            },
+            false,
+        )
+    }
+
+    /// Phase 4 (M13): Scan OCR boxes for PII & arm the mandatory Human-Signoff Gate in the Linter.
+    pub fn inspect_scan_pii(&self, tick: Tick, boxes: &[OcrTextBox]) -> PiiScanReport {
+        let detections = scan_ocr_boxes_for_pii(tick, boxes);
+        let mut store = self.pii_detections.lock().unwrap();
+        store.extend(detections.clone());
+        let unresolved_count = store.iter().filter(|d| !d.human_approved).count();
+        PiiScanReport {
+            frames_inspected: 1,
+            frames_skipped_static: 0,
+            detections,
+            unresolved_count,
+        }
+    }
+
+    /// Phase 4 (M13): Human reviewer signs off redacted PII boxes so Linter unblocks final export.
+    pub fn review_signoff_pii(&self, pii_ids: Option<&[String]>) -> usize {
+        let mut store = self.pii_detections.lock().unwrap();
+        let mut approved = 0usize;
+        for d in store.iter_mut() {
+            let match_id = pii_ids
+                .map(|ids| ids.iter().any(|id| id == &d.id))
+                .unwrap_or(true);
+            if match_id && !d.human_approved {
+                d.human_approved = true;
+                approved += 1;
+            }
+        }
+        approved
+    }
+
+    /// Phase 4 (M14): Create a named i18n locale variant branch (`locale_<lang>`) and update `@i18n.*` table.
+    pub fn project_create_locale_variant(
+        &self,
+        locale: &str,
+        translations: &std::collections::HashMap<String, String>,
+    ) -> anyhow::Result<serde_json::Value> {
+        {
+            let mut cat = self.i18n_catalog.lock().unwrap();
+            for (k, v) in translations {
+                cat.insert(locale, k, v);
+            }
+        }
+        *self.active_locale.lock().unwrap() = locale.to_string();
+        let branch_name = format!("locale_{locale}");
+        self.project_create_branch(&branch_name)?;
+        self.project_checkout_branch(&branch_name)
+    }
+
+    /// Phase 4 (M14): Export SRT, WebVTT, and YouTube/LMS Chapters (TXT + JSON).
+    pub fn export_subtitles_and_chapters(
+        &self,
+        cues: &[SubtitleCue],
+        out_dir: &Path,
+        stem: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        std::fs::create_dir_all(out_dir)?;
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let srt = export_srt(cues);
+        let vtt = export_webvtt(cues);
+        let (chap_txt, chapters): (String, Vec<ChapterEntry>) = export_chapters(&doc);
+
+        let srt_path = out_dir.join(format!("{stem}.srt"));
+        let vtt_path = out_dir.join(format!("{stem}.vtt"));
+        let chap_txt_path = out_dir.join(format!("{stem}.chapters.txt"));
+        let chap_json_path = out_dir.join(format!("{stem}.chapters.json"));
+        std::fs::write(&srt_path, &srt)?;
+        std::fs::write(&vtt_path, &vtt)?;
+        std::fs::write(&chap_txt_path, &chap_txt)?;
+        std::fs::write(&chap_json_path, serde_json::to_string_pretty(&chapters)?)?;
+
+        Ok(serde_json::json!({
+            "srt_path": srt_path.to_string_lossy(),
+            "vtt_path": vtt_path.to_string_lossy(),
+            "chapters_txt_path": chap_txt_path.to_string_lossy(),
+            "chapters_json_path": chap_json_path.to_string_lossy(),
+            "cue_count": cues.len(),
+            "chapter_count": chapters.len(),
+        }))
+    }
+
+    /// Phase 4 (M14): Collect portable self-contained archive (`project.json`, `media/*`, `aethercut.lock`, bundled fonts).
+    pub fn project_collect_archive(&self, archive_dir: &Path) -> anyhow::Result<AetherLockManifest> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let locale = self.active_locale.lock().unwrap().clone();
+        let _font_locks = self.gfx_native.fonts.bundle_into_project(archive_dir)?;
+        collect_project_archive(&doc, archive_dir, &locale)
     }
 }

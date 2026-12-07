@@ -44,6 +44,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "aethercut-gfx-native"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "png 0.17.16",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "skrifa 0.49.0",
+ "vello_cpu",
+]
+
+[[package]]
+name = "aethercut-gfx-web"
+version = "0.1.0"
+dependencies = [
+ "aethercut-gfx-native",
+ "anyhow",
+ "hex",
+ "regex",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "vello_cpu",
+]
+
+[[package]]
 name = "aethercut-gpu"
 version = "0.1.0"
 dependencies = [
@@ -83,8 +114,10 @@ dependencies = [
  "aethercut-ir",
  "hayro",
  "png 0.17.16",
+ "regex",
  "rusqlite",
  "rustfft",
+ "schemars",
  "serde",
  "serde_json",
  "thiserror",
@@ -111,10 +144,13 @@ dependencies = [
 name = "aethercut-ir"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "hex",
  "indexmap",
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "uuid",
 ]
@@ -152,6 +188,8 @@ name = "aethercut-mcp"
 version = "0.1.0"
 dependencies = [
  "aethercut-audio",
+ "aethercut-gfx-native",
+ "aethercut-gfx-web",
  "aethercut-gpu",
  "aethercut-inference",
  "aethercut-ingest",

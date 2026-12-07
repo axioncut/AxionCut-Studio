@@ -1,0 +1,17 @@
+[package]
+name = "aethercut-gfx-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aethercut-gfx-native = { path = "../aethercut-gfx-native" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+sha2.workspace = true
+hex.workspace = true
+regex.workspace = true
+vello_cpu.workspace = true

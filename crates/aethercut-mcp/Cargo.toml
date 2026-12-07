@@ -13,6 +13,8 @@ aethercut-audio = { path = "../aethercut-audio" }
 aethercut-inference = { path = "../aethercut-inference" }
 aethercut-ingest = { path = "../aethercut-ingest" }
 aethercut-linter = { path = "../aethercut-linter" }
+aethercut-gfx-native = { path = "../aethercut-gfx-native" }
+aethercut-gfx-web = { path = "../aethercut-gfx-web" }
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

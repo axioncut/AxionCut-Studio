@@ -5,6 +5,7 @@
 
 pub mod anim;
 pub mod dag;
+pub mod i18n;
 pub mod ops;
 pub mod persist;
 pub mod schema;
@@ -13,6 +14,11 @@ pub mod undo;
 
 pub use anim::{Animatable, Interpolate, Interpolation, Keyframe};
 pub use dag::{DagError, EffectDag, EffectEdge, EffectNode, EffectOp};
+pub use i18n::{
+    AetherLockManifest, ChapterEntry, I18nCatalog, LockAssetEntry, SubtitleCue,
+    collect_project_archive, export_chapters, export_srt, export_webvtt,
+    relink_missing_assets_by_sha256,
+};
 pub use ops::{IrError, IrOp, IrTransaction};
 pub use persist::{load_project, save_atomic};
 pub use schema::{
