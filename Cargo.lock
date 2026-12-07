@@ -29,6 +29,7 @@ dependencies = [
 name = "aethercut-daemon"
 version = "0.1.0"
 dependencies = [
+ "aethercut-audio",
  "aethercut-ir",
  "aethercut-keyer",
  "aethercut-mcp",

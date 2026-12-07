@@ -3,7 +3,7 @@
 use crate::context::GpuError;
 use crate::renderer::{CompositeLayer, GpuCompositor};
 use aethercut_io::{DecodedVideoFrame, DecoderPool, FrameIndexStore};
-use aethercut_ir::{ProjectDocument, Tick, TrackKind, TransitionKind};
+use aethercut_ir::{Clip, ProjectDocument, Tick, TrackKind, TransitionKind};
 use std::collections::HashMap;
 
 /// Evaluate all visible video tracks at `tick` and composite them on the GPU into sRGB RGBA8.
@@ -14,6 +14,28 @@ pub fn render_timeline_frame(
     decoder_pool: &mut DecoderPool,
     index_store: &FrameIndexStore,
     video_stream_map: &HashMap<String, i32>,
+) -> Result<Vec<u8>, GpuError> {
+    render_timeline_frame_with_fx(
+        doc,
+        tick,
+        compositor,
+        decoder_pool,
+        index_store,
+        video_stream_map,
+        &mut |_clip, _frame| {},
+    )
+}
+
+/// Evaluate all visible video tracks at `tick`, invoking `fx_hook` per decoded clip frame
+/// (e.g. for live 8-Pass GPU Chroma Keying) before GPU linear premultiplied compositing.
+pub fn render_timeline_frame_with_fx(
+    doc: &ProjectDocument,
+    tick: Tick,
+    compositor: &GpuCompositor,
+    decoder_pool: &mut DecoderPool,
+    index_store: &FrameIndexStore,
+    video_stream_map: &HashMap<String, i32>,
+    fx_hook: &mut dyn FnMut(&Clip, &mut DecodedVideoFrame),
 ) -> Result<Vec<u8>, GpuError> {
     let mut decoded_frames: Vec<(DecodedVideoFrame, [f32; 2], [f32; 2], f32, [f32; 2], [f32; 4], f32, aethercut_ir::BlendMode)> =
         Vec::new();
@@ -33,13 +55,14 @@ pub fn render_timeline_frame(
             let local_tick = tick - clip.timeline_start;
             let src_tick = clip.source_in + local_tick;
 
-            let frame = decoder_pool.decode_video_at(
+            let mut frame = decoder_pool.decode_video_at(
                 &asset.path,
                 &asset.sha256,
                 v_idx,
                 src_tick,
                 index_store,
             )?;
+            fx_hook(clip, &mut frame);
 
             let mut opacity = clip.transform.opacity.evaluate(local_tick).clamp(0.0, 1.0);
 

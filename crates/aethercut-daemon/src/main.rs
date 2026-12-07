@@ -1,3 +1,4 @@
+mod demo;
 mod web_server;
 
 use aethercut_ir::ProjectDocument;
@@ -42,6 +43,15 @@ enum Commands {
         project: PathBuf,
         output: PathBuf,
     },
+    /// Render a complete 10-second 1080p30 explainer showcase video using all AetherCut engines
+    Demo {
+        /// Output directory for MP4, contact sheet, chroma diag, SRT/VTT & project JSON
+        #[arg(long, default_value = "demo_output")]
+        out_dir: PathBuf,
+        /// Directory containing test fixtures
+        #[arg(long, default_value = "tests/fixtures")]
+        fixtures_dir: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -79,6 +89,12 @@ async fn main() -> anyhow::Result<()> {
             engine.project_open(project)?;
             let info = engine.export_video_sync(&output)?;
             println!("{}", serde_json::to_string_pretty(&info)?);
+        }
+        Commands::Demo {
+            out_dir,
+            fixtures_dir,
+        } => {
+            demo::render_demo_explainer(&out_dir, &fixtures_dir)?;
         }
     }
     Ok(())

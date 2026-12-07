@@ -38,6 +38,7 @@ pub enum DiagViewMode {
     StatusMap = 2,
     Checkerboard = 3,
     FourUpSplit = 4,
+    KeyedRgba = 5,
 }
 
 impl Default for DiagViewMode {

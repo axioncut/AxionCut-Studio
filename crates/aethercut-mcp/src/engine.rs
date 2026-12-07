@@ -9,7 +9,7 @@ use aethercut_gfx_native::{NativeGfxEngine, NativeOverlayTemplate};
 use aethercut_gfx_web::{OfflineSandboxConfig, WebGfxBridge, WebTemplateSpec};
 use aethercut_gpu::{
     BenchmarkResult, ColorScopesReport, GpuAdapterInfo, GpuCompositor, GpuContext, VramArbiter,
-    build_contact_sheet, compute_color_scopes, encode_png, encode_qoi, render_timeline_frame,
+    build_contact_sheet, compute_color_scopes, encode_png, encode_qoi, render_timeline_frame_with_fx,
 };
 use aethercut_keyer::{
     AlphaBoundingBox, ChromaDiagMetrics, ChromaKeyParams, DiagViewMode, GpuChromaKeyer,
@@ -305,6 +305,52 @@ impl AetherEngine {
         }))
     }
 
+    /// Evaluate all active tracks at `tick`, executing live 8-Pass GPU Chroma Keying
+    /// for any clip with an enabled `EffectOp::GpuChromaKey` node before linear compositing.
+    fn render_doc_frame_live(&self, doc: &ProjectDocument, tick: Tick) -> anyhow::Result<Vec<u8>> {
+        let mut pool = self.decoder_pool.lock().unwrap();
+        let idx = self.index_store.lock().unwrap();
+        let vs = self.video_streams.lock().unwrap();
+        let keyer = &self.keyer;
+        let gpu_ctx = &self.compositor.ctx;
+        let mut dummy_bg: Vec<u8> = Vec::new();
+        let rgba = render_timeline_frame_with_fx(
+            doc,
+            tick,
+            &self.compositor,
+            &mut pool,
+            &idx,
+            &vs,
+            &mut |clip, frame| {
+                if let Some(node) = clip
+                    .fx_graph
+                    .nodes
+                    .iter()
+                    .find(|n| n.enabled && matches!(n.op, aethercut_ir::EffectOp::GpuChromaKey))
+                {
+                    let params: ChromaKeyParams =
+                        serde_json::from_value(node.params.clone()).unwrap_or_default();
+                    let needed = (frame.width * frame.height * 4) as usize;
+                    if dummy_bg.len() != needed {
+                        dummy_bg.resize(needed, 0);
+                    }
+                    if let Ok(keyed) = keyer.run(
+                        gpu_ctx,
+                        frame.width,
+                        frame.height,
+                        &frame.rgba,
+                        &dummy_bg,
+                        &params,
+                        DiagViewMode::KeyedRgba,
+                    ) {
+                        frame.rgba = keyed.rgba8;
+                    }
+                }
+            },
+        )?;
+        Ok(rgba)
+    }
+
     /// Render a single frame at `tick` on the GPU and write lossless QOI (< 25 ms) or PNG.
     pub fn inspect_render_frame(
         &self,
@@ -314,12 +360,7 @@ impl AetherEngine {
     ) -> anyhow::Result<FrameInspectResult> {
         let t0 = Instant::now();
         let doc = self.store.lock().unwrap().snapshot_cow();
-        let rgba = {
-            let mut pool = self.decoder_pool.lock().unwrap();
-            let idx = self.index_store.lock().unwrap();
-            let vs = self.video_streams.lock().unwrap();
-            render_timeline_frame(&doc, tick, &self.compositor, &mut pool, &idx, &vs)?
-        };
+        let rgba = self.render_doc_frame_live(&doc, tick)?;
 
         let bytes = match format {
             "qoi" => encode_qoi(doc.canvas.width, doc.canvas.height, &rgba)?,
@@ -359,20 +400,15 @@ impl AetherEngine {
         let span = (end_tick - start_tick).max(0);
 
         let mut tiles = Vec::with_capacity(count);
-        {
-            let mut pool = self.decoder_pool.lock().unwrap();
-            let idx = self.index_store.lock().unwrap();
-            let vs = self.video_streams.lock().unwrap();
-            for i in 0..count {
-                let tick = if count <= 1 {
-                    start_tick
-                } else {
-                    start_tick + ((span as i128 * i as i128) / (count as i128 - 1)) as Tick
-                };
-                let rgba = render_timeline_frame(&doc, tick, &self.compositor, &mut pool, &idx, &vs)?;
-                let tc = format_timecode(tick, doc.canvas.fps);
-                tiles.push((tc, doc.canvas.width, doc.canvas.height, rgba));
-            }
+        for i in 0..count {
+            let tick = if count <= 1 {
+                start_tick
+            } else {
+                start_tick + ((span as i128 * i as i128) / (count as i128 - 1)) as Tick
+            };
+            let rgba = self.render_doc_frame_live(&doc, tick)?;
+            let tc = format_timecode(tick, doc.canvas.fps);
+            tiles.push((tc, doc.canvas.width, doc.canvas.height, rgba));
         }
 
         let (cw, ch, sheet_rgba) = build_contact_sheet(&tiles, cols, rows, 320, 180);
@@ -433,16 +469,10 @@ impl AetherEngine {
         };
         let mut exporter = Mp4Exporter::create(out_path, &cfg)?;
 
-        {
-            let mut pool = self.decoder_pool.lock().unwrap();
-            let idx = self.index_store.lock().unwrap();
-            let vs = self.video_streams.lock().unwrap();
-            for f in 0..total_frames {
-                let tick = doc.canvas.fps.frame_to_ticks(f as i64)?;
-                let rgba =
-                    render_timeline_frame(&doc, tick, &self.compositor, &mut pool, &idx, &vs)?;
-                exporter.write_video_rgba8(&rgba)?;
-            }
+        for f in 0..total_frames {
+            let tick = doc.canvas.fps.frame_to_ticks(f as i64)?;
+            let rgba = self.render_doc_frame_live(&doc, tick)?;
+            exporter.write_video_rgba8(&rgba)?;
         }
 
         if !mixed_audio.is_empty() {
@@ -485,12 +515,7 @@ impl AetherEngine {
     /// Render a single frame on GPU directly into lossless QOI bytes (for Web-Inspector WS/HTTP).
     pub fn render_frame_qoi_bytes(&self, tick: Tick) -> anyhow::Result<(u32, u32, Vec<u8>)> {
         let doc = self.store.lock().unwrap().snapshot_cow();
-        let rgba = {
-            let mut pool = self.decoder_pool.lock().unwrap();
-            let idx = self.index_store.lock().unwrap();
-            let vs = self.video_streams.lock().unwrap();
-            render_timeline_frame(&doc, tick, &self.compositor, &mut pool, &idx, &vs)?
-        };
+        let rgba = self.render_doc_frame_live(&doc, tick)?;
         let qoi = encode_qoi(doc.canvas.width, doc.canvas.height, &rgba)?;
         Ok((doc.canvas.width, doc.canvas.height, qoi))
     }
@@ -812,12 +837,7 @@ impl AetherEngine {
     /// Phase 3: Compute agent-readable JSON color scopes at `tick`.
     pub fn inspect_get_scopes(&self, tick: Tick) -> anyhow::Result<ColorScopesReport> {
         let doc = self.store.lock().unwrap().snapshot_cow();
-        let rgba = {
-            let mut pool = self.decoder_pool.lock().unwrap();
-            let idx = self.index_store.lock().unwrap();
-            let vs = self.video_streams.lock().unwrap();
-            render_timeline_frame(&doc, tick, &self.compositor, &mut pool, &idx, &vs)?
-        };
+        let rgba = self.render_doc_frame_live(&doc, tick)?;
         Ok(compute_color_scopes(&rgba))
     }
 

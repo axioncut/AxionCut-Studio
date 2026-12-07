@@ -24,3 +24,5 @@ Thumbs.db
 *.swp
 *.tmp
 *.log
+
+demo_output/

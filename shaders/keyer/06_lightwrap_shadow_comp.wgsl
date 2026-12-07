@@ -70,6 +70,15 @@ fn render_mode_at(coord: vec2<i32>, dims: vec2<i32>, mode: u32) -> vec4<f32> {
         // Pure Alpha Matte view (S/W)
         return vec4<f32>(vec3<f32>(alpha), 1.0);
     }
+    if (mode == 5u) {
+        // Straight sRGB + real keyed Alpha for direct multi-track compositing
+        if (alpha <= 0.001) {
+            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        }
+        let fg_p = textureLoad(fg_premult_tex, coord, 0);
+        let straight_lin = fg_p.rgb / max(alpha, 0.001);
+        return vec4<f32>(linear_to_srgb(straight_lin), alpha);
+    }
     if (mode == 2u) {
         // Diagnostic Status Map:
         // Cyan = residual background noise (0.01..0.20)
