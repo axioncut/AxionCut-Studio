@@ -1,0 +1,494 @@
+//! Transactional IR mutations with structured agent-actionable errors.
+
+use crate::dag::{DagError, EffectDag};
+use crate::schema::{
+    AssetRecord, BrandKit, Clip, Marker, ProjectDocument, Track, TrackKind, Transform2D,
+    TransitionSpec,
+};
+use crate::time::Tick;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum IrError {
+    #[error("revision conflict: expected {expected}, current is {actual}")]
+    RevisionConflict { expected: u64, actual: u64 },
+    #[error("duplicate id '{id}' in {scope}")]
+    DuplicateId { scope: &'static str, id: String },
+    #[error("not found: {scope} '{id}'")]
+    NotFound { scope: &'static str, id: String },
+    #[error("invalid range or duration: {0}")]
+    InvalidRange(String),
+    #[error("invalid effect DAG: {0}")]
+    InvalidDag(#[from] DagError),
+    #[error("track '{0}' is locked")]
+    TrackLocked(String),
+    #[error("branch '{0}' not found")]
+    BranchNotFound(String),
+    #[error("nothing to undo")]
+    NothingToUndo,
+    #[error("nothing to redo")]
+    NothingToRedo,
+    #[error("persistence I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+}
+
+impl IrError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::RevisionConflict { .. } => "ERR_REVISION_CONFLICT",
+            Self::DuplicateId { .. } => "ERR_DUPLICATE_ID",
+            Self::NotFound { .. } => "ERR_NOT_FOUND",
+            Self::InvalidRange(_) => "ERR_INVALID_RANGE",
+            Self::InvalidDag(_) => "ERR_INVALID_DAG",
+            Self::TrackLocked(_) => "ERR_TRACK_LOCKED",
+            Self::BranchNotFound(_) => "ERR_BRANCH_NOT_FOUND",
+            Self::NothingToUndo => "ERR_NOTHING_TO_UNDO",
+            Self::NothingToRedo => "ERR_NOTHING_TO_REDO",
+            Self::Io(_) => "ERR_IO",
+            Self::Serde(_) => "ERR_SERDE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum IrOp {
+    UpsertAsset {
+        asset: AssetRecord,
+    },
+    AddTrack {
+        id: String,
+        name: String,
+        kind: TrackKind,
+    },
+    RemoveTrack {
+        track_id: String,
+    },
+    PlaceClip {
+        track_id: String,
+        clip: Clip,
+    },
+    RemoveClip {
+        clip_id: String,
+    },
+    TrimClip {
+        clip_id: String,
+        new_timeline_start: Option<Tick>,
+        new_duration: Option<Tick>,
+        new_source_in: Option<Tick>,
+    },
+    SplitClip {
+        clip_id: String,
+        split_at_tick: Tick,
+        right_clip_id: String,
+    },
+    RippleDelete {
+        track_id: String,
+        range_start: Tick,
+        range_end: Tick,
+    },
+    ApplyJCut {
+        clip_id: String,
+        pre_roll_ticks: Tick,
+    },
+    ApplyLCut {
+        clip_id: String,
+        tail_ticks: Tick,
+    },
+    SetClipTransform {
+        clip_id: String,
+        transform: Transform2D,
+    },
+    SetClipEffectDag {
+        clip_id: String,
+        fx_graph: EffectDag,
+    },
+    SetTransitionIn {
+        clip_id: String,
+        transition: Option<TransitionSpec>,
+    },
+    SetTransitionOut {
+        clip_id: String,
+        transition: Option<TransitionSpec>,
+    },
+    SetBrandKit {
+        brand_kit: BrandKit,
+    },
+    AddMarker {
+        marker: Marker,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct IrTransaction {
+    pub base_revision_id: u64,
+    pub reason: String,
+    pub ops: Vec<IrOp>,
+}
+
+/// Apply a single validated operation to a mutable `ProjectDocument`.
+pub fn apply_op(doc: &mut ProjectDocument, op: IrOp) -> Result<(), IrError> {
+    match op {
+        IrOp::UpsertAsset { asset } => {
+            if asset.duration_ticks < 0 {
+                return Err(IrError::InvalidRange("asset duration must be >= 0".into()));
+            }
+            doc.assets.insert(asset.id.clone(), asset);
+            Ok(())
+        }
+        IrOp::AddTrack { id, name, kind } => {
+            if doc.tracks.iter().any(|t| t.id == id) {
+                return Err(IrError::DuplicateId { scope: "track", id });
+            }
+            doc.tracks.push(Track {
+                id,
+                name,
+                kind,
+                muted: false,
+                locked: false,
+                clips: Vec::new(),
+            });
+            Ok(())
+        }
+        IrOp::RemoveTrack { track_id } => {
+            let pos = doc
+                .tracks
+                .iter()
+                .position(|t| t.id == track_id)
+                .ok_or_else(|| IrError::NotFound {
+                    scope: "track",
+                    id: track_id.clone(),
+                })?;
+            if doc.tracks[pos].locked {
+                return Err(IrError::TrackLocked(track_id));
+            }
+            doc.tracks.remove(pos);
+            Ok(())
+        }
+        IrOp::PlaceClip { track_id, clip } => {
+            if clip.duration <= 0 {
+                return Err(IrError::InvalidRange("clip duration must be > 0".into()));
+            }
+            if clip.timeline_start < 0 || clip.source_in < 0 {
+                return Err(IrError::InvalidRange(
+                    "timeline_start and source_in must be >= 0".into(),
+                ));
+            }
+            if !doc.assets.contains_key(&clip.asset_id) {
+                return Err(IrError::NotFound {
+                    scope: "asset",
+                    id: clip.asset_id.clone(),
+                });
+            }
+            clip.fx_graph.topological_order()?;
+            if doc
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .any(|c| c.id == clip.id)
+            {
+                return Err(IrError::DuplicateId {
+                    scope: "clip",
+                    id: clip.id.clone(),
+                });
+            }
+            let track = doc
+                .tracks
+                .iter_mut()
+                .find(|t| t.id == track_id)
+                .ok_or_else(|| IrError::NotFound {
+                    scope: "track",
+                    id: track_id.clone(),
+                })?;
+            if track.locked {
+                return Err(IrError::TrackLocked(track_id));
+            }
+            track.clips.push(clip);
+            track.clips.sort_by_key(|c| c.timeline_start);
+            Ok(())
+        }
+        IrOp::RemoveClip { clip_id } => {
+            for track in &mut doc.tracks {
+                if let Some(idx) = track.clips.iter().position(|c| c.id == clip_id) {
+                    if track.locked {
+                        return Err(IrError::TrackLocked(track.id.clone()));
+                    }
+                    track.clips.remove(idx);
+                    return Ok(());
+                }
+            }
+            Err(IrError::NotFound {
+                scope: "clip",
+                id: clip_id,
+            })
+        }
+        IrOp::TrimClip {
+            clip_id,
+            new_timeline_start,
+            new_duration,
+            new_source_in,
+        } => {
+            let (track_locked, track_id, clip) = find_clip_mut(doc, &clip_id)?;
+            if track_locked {
+                return Err(IrError::TrackLocked(track_id));
+            }
+            if let Some(s) = new_timeline_start {
+                if s < 0 {
+                    return Err(IrError::InvalidRange("timeline_start must be >= 0".into()));
+                }
+                clip.timeline_start = s;
+            }
+            if let Some(d) = new_duration {
+                if d <= 0 {
+                    return Err(IrError::InvalidRange("duration must be > 0".into()));
+                }
+                clip.duration = d;
+            }
+            if let Some(si) = new_source_in {
+                if si < 0 {
+                    return Err(IrError::InvalidRange("source_in must be >= 0".into()));
+                }
+                clip.source_in = si;
+            }
+            Ok(())
+        }
+        IrOp::SplitClip {
+            clip_id,
+            split_at_tick,
+            right_clip_id,
+        } => {
+            if doc
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .any(|c| c.id == right_clip_id)
+            {
+                return Err(IrError::DuplicateId {
+                    scope: "clip",
+                    id: right_clip_id,
+                });
+            }
+            for track in &mut doc.tracks {
+                if let Some(idx) = track.clips.iter().position(|c| c.id == clip_id) {
+                    if track.locked {
+                        return Err(IrError::TrackLocked(track.id.clone()));
+                    }
+                    let left = &mut track.clips[idx];
+                    if split_at_tick <= left.timeline_start || split_at_tick >= left.timeline_end()
+                    {
+                        return Err(IrError::InvalidRange(format!(
+                            "split_at_tick {split_at_tick} is outside clip [{}, {}]",
+                            left.timeline_start,
+                            left.timeline_end()
+                        )));
+                    }
+                    let left_dur = split_at_tick - left.timeline_start;
+                    let right_dur = left.duration - left_dur;
+                    let mut right = left.clone();
+                    right.id = right_clip_id;
+                    right.timeline_start = split_at_tick;
+                    right.duration = right_dur;
+                    right.source_in = left.source_in + left_dur;
+                    right.transition_in = None;
+                    left.duration = left_dur;
+                    left.transition_out = None;
+                    track.clips.insert(idx + 1, right);
+                    return Ok(());
+                }
+            }
+            Err(IrError::NotFound {
+                scope: "clip",
+                id: clip_id,
+            })
+        }
+        IrOp::RippleDelete {
+            track_id,
+            range_start,
+            range_end,
+        } => {
+            if range_end <= range_start || range_start < 0 {
+                return Err(IrError::InvalidRange(
+                    "ripple_delete requires 0 <= range_start < range_end".into(),
+                ));
+            }
+            let delta = range_end - range_start;
+            let track = doc
+                .tracks
+                .iter_mut()
+                .find(|t| t.id == track_id)
+                .ok_or_else(|| IrError::NotFound {
+                    scope: "track",
+                    id: track_id.clone(),
+                })?;
+            if track.locked {
+                return Err(IrError::TrackLocked(track_id));
+            }
+            let mut next_clips = Vec::with_capacity(track.clips.len());
+            for mut clip in track.clips.drain(..) {
+                let c_start = clip.timeline_start;
+                let c_end = clip.timeline_end();
+                if c_end <= range_start {
+                    next_clips.push(clip);
+                } else if c_start >= range_end {
+                    clip.timeline_start -= delta;
+                    next_clips.push(clip);
+                } else if c_start >= range_start && c_end <= range_end {
+                    // Fully inside deleted interval -> drop
+                } else if c_start < range_start && c_end > range_end {
+                    // Split around deleted middle
+                    let left_dur = range_start - c_start;
+                    let right_dur = c_end - range_end;
+                    let mut right = clip.clone();
+                    right.id = format!("{}_r", clip.id);
+                    right.timeline_start = range_start;
+                    right.duration = right_dur;
+                    right.source_in = clip.source_in + (range_end - c_start);
+                    clip.duration = left_dur;
+                    next_clips.push(clip);
+                    next_clips.push(right);
+                } else if c_start < range_start {
+                    // Trim right end
+                    clip.duration = range_start - c_start;
+                    next_clips.push(clip);
+                } else {
+                    // Trim left start and shift
+                    let trim = range_end - c_start;
+                    clip.source_in += trim;
+                    clip.duration -= trim;
+                    clip.timeline_start = range_start;
+                    next_clips.push(clip);
+                }
+            }
+            track.clips = next_clips;
+            track.clips.sort_by_key(|c| c.timeline_start);
+            Ok(())
+        }
+        IrOp::ApplyJCut {
+            clip_id,
+            pre_roll_ticks,
+        } => {
+            if pre_roll_ticks < 0 {
+                return Err(IrError::InvalidRange(
+                    "pre_roll_ticks must be >= 0 (positive magnitude)".into(),
+                ));
+            }
+            let (locked, track_id, clip) = find_clip_mut(doc, &clip_id)?;
+            if locked {
+                return Err(IrError::TrackLocked(track_id));
+            }
+            if clip.source_in < pre_roll_ticks || clip.timeline_start < pre_roll_ticks {
+                return Err(IrError::InvalidRange(
+                    "insufficient media/timeline head handle for J-cut pre-roll".into(),
+                ));
+            }
+            clip.audio.audio_in_offset_ticks = -pre_roll_ticks;
+            Ok(())
+        }
+        IrOp::ApplyLCut {
+            clip_id,
+            tail_ticks,
+        } => {
+            if tail_ticks < 0 {
+                return Err(IrError::InvalidRange("tail_ticks must be >= 0".into()));
+            }
+            let (locked, track_id, clip) = find_clip_mut(doc, &clip_id)?;
+            if locked {
+                return Err(IrError::TrackLocked(track_id));
+            }
+            clip.audio.audio_out_offset_ticks = tail_ticks;
+            Ok(())
+        }
+        IrOp::SetClipTransform { clip_id, transform } => {
+            let (locked, track_id, clip) = find_clip_mut(doc, &clip_id)?;
+            if locked {
+                return Err(IrError::TrackLocked(track_id));
+            }
+            clip.transform = transform;
+            Ok(())
+        }
+        IrOp::SetClipEffectDag { clip_id, fx_graph } => {
+            fx_graph.topological_order()?;
+            let (locked, track_id, clip) = find_clip_mut(doc, &clip_id)?;
+            if locked {
+                return Err(IrError::TrackLocked(track_id));
+            }
+            clip.fx_graph = fx_graph;
+            Ok(())
+        }
+        IrOp::SetTransitionIn {
+            clip_id,
+            transition,
+        } => {
+            if let Some(ref tr) = transition {
+                if tr.duration_ticks <= 0 {
+                    return Err(IrError::InvalidRange(
+                        "transition duration must be > 0".into(),
+                    ));
+                }
+            }
+            let (locked, track_id, clip) = find_clip_mut(doc, &clip_id)?;
+            if locked {
+                return Err(IrError::TrackLocked(track_id));
+            }
+            clip.transition_in = transition;
+            Ok(())
+        }
+        IrOp::SetTransitionOut {
+            clip_id,
+            transition,
+        } => {
+            if let Some(ref tr) = transition {
+                if tr.duration_ticks <= 0 {
+                    return Err(IrError::InvalidRange(
+                        "transition duration must be > 0".into(),
+                    ));
+                }
+            }
+            let (locked, track_id, clip) = find_clip_mut(doc, &clip_id)?;
+            if locked {
+                return Err(IrError::TrackLocked(track_id));
+            }
+            clip.transition_out = transition;
+            Ok(())
+        }
+        IrOp::SetBrandKit { brand_kit } => {
+            doc.brand_kit = brand_kit;
+            Ok(())
+        }
+        IrOp::AddMarker { marker } => {
+            if marker.tick < 0 {
+                return Err(IrError::InvalidRange("marker tick must be >= 0".into()));
+            }
+            if doc.markers.iter().any(|m| m.id == marker.id) {
+                return Err(IrError::DuplicateId {
+                    scope: "marker",
+                    id: marker.id,
+                });
+            }
+            doc.markers.push(marker);
+            doc.markers.sort_by_key(|m| m.tick);
+            Ok(())
+        }
+    }
+}
+
+fn find_clip_mut<'a>(
+    doc: &'a mut ProjectDocument,
+    clip_id: &str,
+) -> Result<(bool, String, &'a mut Clip), IrError> {
+    for track in &mut doc.tracks {
+        let locked = track.locked;
+        let track_id = track.id.clone();
+        if let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) {
+            return Ok((locked, track_id, clip));
+        }
+    }
+    Err(IrError::NotFound {
+        scope: "clip",
+        id: clip_id.to_string(),
+    })
+}

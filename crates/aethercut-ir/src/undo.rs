@@ -1,0 +1,237 @@
+//! Optimistic Concurrency Control (OCC), Immutable CoW Snapshots, Undo-Tree & Branching.
+
+use crate::ops::{IrError, IrTransaction, apply_op};
+use crate::schema::ProjectDocument;
+use indexmap::IndexMap;
+use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub struct HistoryNode {
+    pub id: u64,
+    pub parent: Option<u64>,
+    pub children: Vec<u64>,
+    pub reason: String,
+    pub doc: Arc<ProjectDocument>,
+}
+
+/// Thread-local/Mutex-guarded store managing an active project with full undo-tree & A/B branches.
+#[derive(Debug, Clone)]
+pub struct IrStore {
+    nodes: IndexMap<u64, HistoryNode>,
+    branches: IndexMap<String, u64>,
+    active_branch: String,
+    next_revision: u64,
+}
+
+impl IrStore {
+    pub fn new(initial: ProjectDocument) -> Self {
+        let rev = initial.revision_id;
+        let root = HistoryNode {
+            id: rev,
+            parent: None,
+            children: Vec::new(),
+            reason: "initial".into(),
+            doc: Arc::new(initial),
+        };
+        let mut nodes = IndexMap::new();
+        nodes.insert(rev, root);
+        let mut branches = IndexMap::new();
+        branches.insert("main".into(), rev);
+        Self {
+            nodes,
+            branches,
+            active_branch: "main".into(),
+            next_revision: rev + 1,
+        }
+    }
+
+    pub fn active_branch(&self) -> &str {
+        &self.active_branch
+    }
+
+    pub fn head_id(&self) -> u64 {
+        self.branches[&self.active_branch]
+    }
+
+    /// Cheap immutable Copy-on-Write snapshot for background render/export jobs.
+    pub fn snapshot_cow(&self) -> Arc<ProjectDocument> {
+        Arc::clone(&self.nodes[&self.head_id()].doc)
+    }
+
+    /// Validate a transaction without mutating store state.
+    pub fn dry_run(&self, tx: &IrTransaction) -> Result<ProjectDocument, IrError> {
+        let current = self.snapshot_cow();
+        if tx.base_revision_id != current.revision_id {
+            return Err(IrError::RevisionConflict {
+                expected: tx.base_revision_id,
+                actual: current.revision_id,
+            });
+        }
+        let mut draft = (*current).clone();
+        for op in tx.ops.clone() {
+            apply_op(&mut draft, op)?;
+        }
+        draft.revision_id = self.next_revision;
+        Ok(draft)
+    }
+
+    /// Atomically validate and commit a transaction under OCC (`base_revision_id`).
+    pub fn apply_transaction(&mut self, tx: IrTransaction) -> Result<Arc<ProjectDocument>, IrError> {
+        let draft = self.dry_run(&tx)?;
+        let parent_id = self.head_id();
+        let new_id = draft.revision_id;
+        self.next_revision = new_id + 1;
+
+        let arc_doc = Arc::new(draft);
+        self.nodes.insert(
+            new_id,
+            HistoryNode {
+                id: new_id,
+                parent: Some(parent_id),
+                children: Vec::new(),
+                reason: tx.reason,
+                doc: Arc::clone(&arc_doc),
+            },
+        );
+        if let Some(parent) = self.nodes.get_mut(&parent_id) {
+            parent.children.push(new_id);
+        }
+        self.branches.insert(self.active_branch.clone(), new_id);
+        Ok(arc_doc)
+    }
+
+    pub fn undo(&mut self) -> Result<Arc<ProjectDocument>, IrError> {
+        let head = self.head_id();
+        let parent = self.nodes[&head].parent.ok_or(IrError::NothingToUndo)?;
+        self.branches.insert(self.active_branch.clone(), parent);
+        Ok(self.snapshot_cow())
+    }
+
+    pub fn redo(&mut self) -> Result<Arc<ProjectDocument>, IrError> {
+        let head = self.head_id();
+        let child = *self.nodes[&head]
+            .children
+            .last()
+            .ok_or(IrError::NothingToRedo)?;
+        self.branches.insert(self.active_branch.clone(), child);
+        Ok(self.snapshot_cow())
+    }
+
+    /// Create a named branch (for A/B edit variants) pointing at current HEAD.
+    pub fn create_branch(&mut self, name: impl Into<String>) -> Result<(), IrError> {
+        let name = name.into();
+        if self.branches.contains_key(&name) {
+            return Err(IrError::DuplicateId {
+                scope: "branch",
+                id: name,
+            });
+        }
+        let head = self.head_id();
+        self.branches.insert(name, head);
+        Ok(())
+    }
+
+    pub fn checkout_branch(&mut self, name: &str) -> Result<Arc<ProjectDocument>, IrError> {
+        if !self.branches.contains_key(name) {
+            return Err(IrError::BranchNotFound(name.to_string()));
+        }
+        self.active_branch = name.to_string();
+        Ok(self.snapshot_cow())
+    }
+
+    pub fn list_branches(&self) -> Vec<(String, u64)> {
+        self.branches.iter().map(|(k, v)| (k.clone(), *v)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::IrOp;
+    use crate::schema::{AssetKind, AssetRecord, CanvasSpec, Clip, ColorBranch, TrackKind};
+    use crate::time::TICKS_PER_SEC;
+
+    #[test]
+    fn occ_conflict_and_undo_branching_work() {
+        let doc = ProjectDocument::new("Test", CanvasSpec::default());
+        let mut store = IrStore::new(doc);
+
+        let rev1 = store
+            .apply_transaction(IrTransaction {
+                base_revision_id: 0,
+                reason: "add track and asset".into(),
+                ops: vec![
+                    IrOp::AddTrack {
+                        id: "v1".into(),
+                        name: "Main Video".into(),
+                        kind: TrackKind::Video,
+                    },
+                    IrOp::UpsertAsset {
+                        asset: AssetRecord {
+                            id: "a1".into(),
+                            path: "clip.mp4".into(),
+                            sha256: "deadbeef".into(),
+                            kind: AssetKind::Video,
+                            color_branch: ColorBranch::Camera,
+                            duration_ticks: 10 * TICKS_PER_SEC,
+                            width: Some(1920),
+                            height: Some(1080),
+                            fps: None,
+                            is_vfr: false,
+                            audio_sample_rate: Some(48_000),
+                            audio_channels: Some(2),
+                        },
+                    },
+                ],
+            })
+            .unwrap();
+        assert_eq!(rev1.revision_id, 1);
+
+        // Stale base_revision_id must fail with OCC conflict
+        let conflict = store.apply_transaction(IrTransaction {
+            base_revision_id: 0,
+            reason: "stale write".into(),
+            ops: vec![],
+        });
+        assert!(matches!(conflict, Err(IrError::RevisionConflict { expected: 0, actual: 1 })));
+
+        // Branch for A/B comparison
+        store.create_branch("variant_b").unwrap();
+        store.checkout_branch("variant_b").unwrap();
+        let rev2 = store
+            .apply_transaction(IrTransaction {
+                base_revision_id: 1,
+                reason: "place clip on variant_b".into(),
+                ops: vec![IrOp::PlaceClip {
+                    track_id: "v1".into(),
+                    clip: Clip {
+                        id: "c1".into(),
+                        asset_id: "a1".into(),
+                        timeline_start: TICKS_PER_SEC,
+                        duration: 4 * TICKS_PER_SEC,
+                        source_in: TICKS_PER_SEC,
+                        speed: Default::default(),
+                        transform: Default::default(),
+                        blend_mode: Default::default(),
+                        fx_graph: Default::default(),
+                        audio: Default::default(),
+                        transition_in: None,
+                        transition_out: None,
+                        trigger_anchor: None,
+                    },
+                }],
+            })
+            .unwrap();
+        assert_eq!(rev2.tracks[0].clips.len(), 1);
+
+        // Undo and Redo
+        let undone = store.undo().unwrap();
+        assert_eq!(undone.tracks[0].clips.len(), 0);
+        let redone = store.redo().unwrap();
+        assert_eq!(redone.tracks[0].clips.len(), 1);
+
+        // Main branch still untouched
+        let main_doc = store.checkout_branch("main").unwrap();
+        assert_eq!(main_doc.tracks[0].clips.len(), 0);
+    }
+}

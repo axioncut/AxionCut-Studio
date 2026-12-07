@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 aethercut-ir = { path = "../aethercut-ir" }
-anyhow.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
+serde.workspace = true
 rubato.workspace = true
+audioadapter-buffers = "5.2"

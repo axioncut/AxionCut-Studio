@@ -1,0 +1,503 @@
+//! Declarative AetherCut Project Intermediate Representation (IR) v1.0.
+
+use crate::anim::Animatable;
+use crate::dag::EffectDag;
+use crate::time::{FrameRate, Tick, TICKS_PER_MS, TICKS_PER_SEC};
+use indexmap::IndexMap;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub const IR_SCHEMA_VERSION: &str = "1.0";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkingColorSpace {
+    LinearRec709,
+    AcesCgLinear,
+}
+
+impl Default for WorkingColorSpace {
+    fn default() -> Self {
+        Self::LinearRec709
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputColorSpace {
+    Rec709,
+    Srgb,
+    Rec2020Pq,
+}
+
+impl Default for OutputColorSpace {
+    fn default() -> Self {
+        Self::Rec709
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CanvasSpec {
+    pub width: u32,
+    pub height: u32,
+    pub fps: FrameRate,
+    #[serde(default)]
+    pub working_colorspace: WorkingColorSpace,
+    #[serde(default)]
+    pub output_colorspace: OutputColorSpace,
+    #[serde(default = "default_sample_rate")]
+    pub audio_sample_rate: u32,
+    #[serde(default = "default_loudness_lufs")]
+    pub loudness_target_lufs: f32,
+}
+
+fn default_sample_rate() -> u32 {
+    48_000
+}
+fn default_loudness_lufs() -> f32 {
+    -16.0
+}
+
+impl Default for CanvasSpec {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            fps: FrameRate::FPS_30,
+            working_colorspace: WorkingColorSpace::LinearRec709,
+            output_colorspace: OutputColorSpace::Rec709,
+            audio_sample_rate: 48_000,
+            loudness_target_lufs: -16.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BrandKit {
+    pub primary_hex: String,
+    pub accent_hex: String,
+    pub font_heading: String,
+    pub font_body: String,
+    #[serde(default)]
+    pub logo_asset_id: Option<String>,
+}
+
+impl Default for BrandKit {
+    fn default() -> Self {
+        Self {
+            primary_hex: "#1E40AF".into(),
+            accent_hex: "#F59E0B".into(),
+            font_heading: "Inter Bold".into(),
+            font_body: "Inter Regular".into(),
+            logo_asset_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetKind {
+    Video,
+    Audio,
+    Image,
+    SlidePdf,
+    HtmlTemplate,
+    Lut3d,
+    Font,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorBranch {
+    /// Camera footage (Log / Rec.709 scene-referred)
+    Camera,
+    /// Slides, screencasts, Vello, HTML (display-referred, bypasses cinema ODT!)
+    Graphics,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AssetRecord {
+    pub id: String,
+    pub path: String,
+    pub sha256: String,
+    pub kind: AssetKind,
+    pub color_branch: ColorBranch,
+    pub duration_ticks: Tick,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<FrameRate>,
+    #[serde(default)]
+    pub is_vfr: bool,
+    pub audio_sample_rate: Option<u32>,
+    pub audio_channels: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackKind {
+    Video,
+    GraphicsNative,
+    GraphicsWeb,
+    Adjustment,
+    Audio,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Add,
+    SoftLight,
+}
+
+impl Default for BlendMode {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Transform2D {
+    #[serde(default = "default_vec2_zero")]
+    pub position: Animatable<[f32; 2]>,
+    #[serde(default = "default_vec2_one")]
+    pub scale: Animatable<[f32; 2]>,
+    #[serde(default)]
+    pub rotation_deg: Animatable<f32>,
+    #[serde(default = "default_anchor_center")]
+    pub anchor: [f32; 2],
+    #[serde(default = "default_opacity")]
+    pub opacity: Animatable<f32>,
+    /// Normalized crop `[left, top, right, bottom]` in `0.0..1.0`.
+    #[serde(default)]
+    pub crop: [f32; 4],
+}
+
+fn default_vec2_zero() -> Animatable<[f32; 2]> {
+    Animatable::Static([0.0, 0.0])
+}
+fn default_vec2_one() -> Animatable<[f32; 2]> {
+    Animatable::Static([1.0, 1.0])
+}
+fn default_anchor_center() -> [f32; 2] {
+    [0.5, 0.5]
+}
+fn default_opacity() -> Animatable<f32> {
+    Animatable::Static(1.0)
+}
+
+impl Default for Transform2D {
+    fn default() -> Self {
+        Self {
+            position: default_vec2_zero(),
+            scale: default_vec2_one(),
+            rotation_deg: Animatable::Static(0.0),
+            anchor: default_anchor_center(),
+            opacity: default_opacity(),
+            crop: [0.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioBusId {
+    Voice,
+    Screencast,
+    Music,
+    Sfx,
+    Ambience,
+}
+
+impl Default for AudioBusId {
+    fn default() -> Self {
+        Self::Voice
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ClipAudioSpec {
+    #[serde(default)]
+    pub bus: AudioBusId,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub gain_db: Animatable<f32>,
+    /// J-Cut / L-Cut: independent audio start offset relative to `timeline_start` (negative = J-cut pre-roll).
+    #[serde(default)]
+    pub audio_in_offset_ticks: Tick,
+    /// J-Cut / L-Cut: independent audio end extension relative to `timeline_start + duration` (positive = L-cut tail).
+    #[serde(default)]
+    pub audio_out_offset_ticks: Tick,
+    /// Automatic micro-crossfade at clip start (default 5 ms = 35_280_000 ticks).
+    #[serde(default = "default_cut_fade")]
+    pub fade_in_ticks: Tick,
+    /// Automatic micro-crossfade at clip end (default 5 ms).
+    #[serde(default = "default_cut_fade")]
+    pub fade_out_ticks: Tick,
+    /// Optional clock-drift compensation in parts-per-million (computed by VAD+GCC-PHAT+RANSAC).
+    #[serde(default)]
+    pub drift_ppm: f64,
+}
+
+fn default_cut_fade() -> Tick {
+    5 * TICKS_PER_MS
+}
+
+impl Default for ClipAudioSpec {
+    fn default() -> Self {
+        Self {
+            bus: AudioBusId::Voice,
+            muted: false,
+            gain_db: Animatable::Static(0.0),
+            audio_in_offset_ticks: 0,
+            audio_out_offset_ticks: 0,
+            fade_in_ticks: default_cut_fade(),
+            fade_out_ticks: default_cut_fade(),
+            drift_ppm: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TransitionKind {
+    CrossDissolve,
+    DipToColor { rgba: [f32; 4] },
+    Wipe { angle_deg: f32 },
+    Slide { direction: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TransitionSpec {
+    pub kind: TransitionKind,
+    pub duration_ticks: Tick,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WordAnchor {
+    pub clip_id: String,
+    pub word_id: String,
+    #[serde(default)]
+    pub offset_ticks: Tick,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Clip {
+    pub id: String,
+    pub asset_id: String,
+    pub timeline_start: Tick,
+    pub duration: Tick,
+    pub source_in: Tick,
+    #[serde(default = "default_speed")]
+    pub speed: Animatable<f64>,
+    #[serde(default)]
+    pub transform: Transform2D,
+    #[serde(default)]
+    pub blend_mode: BlendMode,
+    #[serde(default)]
+    pub fx_graph: EffectDag,
+    #[serde(default)]
+    pub audio: ClipAudioSpec,
+    #[serde(default)]
+    pub transition_in: Option<TransitionSpec>,
+    #[serde(default)]
+    pub transition_out: Option<TransitionSpec>,
+    #[serde(default)]
+    pub trigger_anchor: Option<WordAnchor>,
+}
+
+fn default_speed() -> Animatable<f64> {
+    Animatable::Static(1.0)
+}
+
+impl Clip {
+    pub fn timeline_end(&self) -> Tick {
+        self.timeline_start.saturating_add(self.duration)
+    }
+
+    pub fn audio_start(&self) -> Tick {
+        self.timeline_start
+            .saturating_add(self.audio.audio_in_offset_ticks)
+    }
+
+    pub fn audio_end(&self) -> Tick {
+        self.timeline_end()
+            .saturating_add(self.audio.audio_out_offset_ticks)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Track {
+    pub id: String,
+    pub name: String,
+    pub kind: TrackKind,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub clips: Vec<Clip>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Marker {
+    pub id: String,
+    pub tick: Tick,
+    pub label: String,
+    #[serde(default)]
+    pub is_chapter: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SidechainDuckConfig {
+    pub enabled: bool,
+    pub source_bus: AudioBusId,
+    pub depth_db: f32,
+    pub lookahead_ms: u32,
+    pub attack_ms: u32,
+    pub release_ms: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AudioBusSettings {
+    pub gain_db: f32,
+    pub muted: bool,
+    #[serde(default)]
+    pub voice_enhance: Option<String>,
+    #[serde(default)]
+    pub sidechain_duck: Option<SidechainDuckConfig>,
+}
+
+impl Default for AudioBusSettings {
+    fn default() -> Self {
+        Self {
+            gain_db: 0.0,
+            muted: false,
+            voice_enhance: None,
+            sidechain_duck: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectDocument {
+    pub schema_version: String,
+    pub project_id: Uuid,
+    pub name: String,
+    pub revision_id: u64,
+    pub timebase_ticks_per_sec: Tick,
+    pub canvas: CanvasSpec,
+    #[serde(default)]
+    pub brand_kit: BrandKit,
+    #[serde(default)]
+    pub assets: IndexMap<String, AssetRecord>,
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub audio_buses: IndexMap<AudioBusId, AudioBusSettings>,
+    #[serde(default)]
+    pub markers: Vec<Marker>,
+    #[serde(default)]
+    pub i18n_strings: IndexMap<String, IndexMap<String, String>>,
+}
+
+impl ProjectDocument {
+    pub fn new(name: impl Into<String>, canvas: CanvasSpec) -> Self {
+        let mut audio_buses = IndexMap::new();
+        audio_buses.insert(AudioBusId::Voice, AudioBusSettings::default());
+        audio_buses.insert(AudioBusId::Screencast, AudioBusSettings::default());
+        audio_buses.insert(
+            AudioBusId::Music,
+            AudioBusSettings {
+                gain_db: -6.0,
+                muted: false,
+                voice_enhance: None,
+                sidechain_duck: Some(SidechainDuckConfig {
+                    enabled: true,
+                    source_bus: AudioBusId::Voice,
+                    depth_db: -16.0,
+                    lookahead_ms: 120,
+                    attack_ms: 40,
+                    release_ms: 250,
+                }),
+            },
+        );
+        audio_buses.insert(AudioBusId::Sfx, AudioBusSettings::default());
+        audio_buses.insert(AudioBusId::Ambience, AudioBusSettings::default());
+
+        Self {
+            schema_version: IR_SCHEMA_VERSION.into(),
+            project_id: Uuid::new_v4(),
+            name: name.into(),
+            revision_id: 0,
+            timebase_ticks_per_sec: TICKS_PER_SEC,
+            canvas,
+            brand_kit: BrandKit::default(),
+            assets: IndexMap::new(),
+            tracks: Vec::new(),
+            audio_buses,
+            markers: Vec::new(),
+            i18n_strings: IndexMap::new(),
+        }
+    }
+
+    /// Total timeline duration across all video and audio clip extents.
+    pub fn total_duration_ticks(&self) -> Tick {
+        self.tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .map(|c| c.timeline_end().max(c.audio_end()))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Generate a compact LLM-friendly summary (avoids dumping massive keyframe arrays).
+    pub fn compact_summary(&self) -> serde_json::Value {
+        let tracks_summary: Vec<serde_json::Value> = self
+            .tracks
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "id": t.id,
+                    "name": t.name,
+                    "kind": t.kind,
+                    "muted": t.muted,
+                    "clip_count": t.clips.len(),
+                    "clips": t.clips.iter().map(|c| serde_json::json!({
+                        "id": c.id,
+                        "asset_id": c.asset_id,
+                        "start_sec": crate::time::ticks_to_seconds(c.timeline_start),
+                        "duration_sec": crate::time::ticks_to_seconds(c.duration),
+                        "fx_nodes": c.fx_graph.nodes.len(),
+                        "j_cut_ms": c.audio.audio_in_offset_ticks / TICKS_PER_MS,
+                        "l_cut_ms": c.audio.audio_out_offset_ticks / TICKS_PER_MS,
+                    })).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+
+        serde_json::json!({
+            "project_id": self.project_id,
+            "name": self.name,
+            "revision_id": self.revision_id,
+            "resolution": [self.canvas.width, self.canvas.height],
+            "fps": [self.canvas.fps.num, self.canvas.fps.den],
+            "duration_ticks": self.total_duration_ticks(),
+            "duration_sec": crate::time::ticks_to_seconds(self.total_duration_ticks()),
+            "asset_count": self.assets.len(),
+            "tracks": tracks_summary,
+            "markers": self.markers.len(),
+        })
+    }
+
+    /// Export JSON Schema for `ProjectDocument` (used by MCP tools and external validators).
+    pub fn json_schema() -> serde_json::Value {
+        let schema = schemars::schema_for!(ProjectDocument);
+        serde_json::to_value(schema).expect("schema serialization cannot fail")
+    }
+}

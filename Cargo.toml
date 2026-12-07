@@ -13,8 +13,6 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://local/aethercut"
-authors = ["AetherCut Contributors"]
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -39,4 +37,3 @@ qoi = "0.4"
 png = "0.17"
 rubato = "5.1"
 ffmpeg-next = "9.1"
-rmcp = { version = "3.12", features = ["server", "transport-io"] }

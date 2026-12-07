@@ -6,16 +6,15 @@ license.workspace = true
 
 [dependencies]
 aethercut-ir = { path = "../aethercut-ir" }
-anyhow.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 rusqlite.workspace = true
 lru.workspace = true
 sha2.workspace = true
 hex.workspace = true
-# Enabled once LGPL FFmpeg dev bundle is linked in M2
 ffmpeg-next = { workspace = true, optional = true }
 
 [features]
-default = []
+default = ["ffmpeg"]
 ffmpeg = ["dep:ffmpeg-next"]

@@ -1,4 +1,8 @@
+use aethercut_ir::ProjectDocument;
+use aethercut_mcp::{AetherEngine, run_stdio_server};
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(name = "aethercut", version, about = "AetherCut AI-Agentic Video Editor Daemon")]
@@ -9,22 +13,47 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Print system capabilities and workspace status
+    /// Print hardware capabilities, GPU micro-benchmark, and available encoders
     Info,
+    /// Print the AetherCut Project IR JSON Schema v1.0
+    Schema,
+    /// Start the MCP JSON-RPC 2.0 STDIO server for AI agents
+    Mcp {
+        /// Optional path to persistent SQLite VFR frame-index database
+        #[arg(long)]
+        index_db: Option<PathBuf>,
+    },
+    /// Export a saved AetherCut project JSON directly to MP4
+    Export {
+        project: PathBuf,
+        output: PathBuf,
+    },
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
     let cli = Cli::parse();
     match cli.command {
         Commands::Info => {
-            println!(
-                "AetherCut v{} | ticks/sec={} | audio_hz={}",
-                env!("CARGO_PKG_VERSION"),
-                aethercut_ir::TICKS_PER_SEC,
-                aethercut_audio::INTERNAL_SAMPLE_RATE
-            );
+            let engine = AetherEngine::new(None)?;
+            let caps = engine.system_capabilities()?;
+            println!("{}", serde_json::to_string_pretty(&caps)?);
+        }
+        Commands::Schema => {
+            println!("{}", serde_json::to_string_pretty(&ProjectDocument::json_schema())?);
+        }
+        Commands::Mcp { index_db } => {
+            let engine = Arc::new(AetherEngine::new(index_db.as_deref())?);
+            run_stdio_server(engine)?;
+        }
+        Commands::Export { project, output } => {
+            let engine = AetherEngine::new(None)?;
+            engine.project_open(project)?;
+            let info = engine.export_video_sync(&output)?;
+            println!("{}", serde_json::to_string_pretty(&info)?);
         }
     }
     Ok(())

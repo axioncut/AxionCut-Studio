@@ -10,12 +10,9 @@ path = "src/main.rs"
 
 [dependencies]
 aethercut-ir = { path = "../aethercut-ir" }
-aethercut-io = { path = "../aethercut-io" }
-aethercut-gpu = { path = "../aethercut-gpu" }
-aethercut-audio = { path = "../aethercut-audio" }
 aethercut-mcp = { path = "../aethercut-mcp" }
 anyhow.workspace = true
 clap.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 tracing-subscriber.workspace = true
