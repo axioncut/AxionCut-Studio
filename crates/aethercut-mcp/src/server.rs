@@ -328,6 +328,61 @@ pub fn dispatch_tool(engine: &AetherEngine, name: &str, args: Value) -> anyhow::
                 .ok_or_else(|| anyhow::anyhow!("missing 'comment_id'"))?;
             Ok(json!({ "resolved": engine.review_resolve_comment(cid)? }))
         }
+        "media.scan_greenscreen" => {
+            let aid = args["asset_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'asset_id'"))?;
+            let tick = args["tick"].as_i64().unwrap_or(0) as Tick;
+            Ok(serde_json::to_value(engine.media_scan_greenscreen(aid, tick)?)?)
+        }
+        "fx.set_chroma_key" => {
+            let cid = args["clip_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'clip_id'"))?;
+            let params: aethercut_keyer::ChromaKeyParams =
+                serde_json::from_value(args["params"].clone()).unwrap_or_default();
+            engine.fx_set_chroma_key(cid, &params)
+        }
+        "fx.set_presenter_layout" => {
+            let cid = args["clip_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'clip_id'"))?;
+            let preset: aethercut_keyer::PresenterLayoutPreset =
+                serde_json::from_value(args["preset"].clone())?;
+            let bbox: aethercut_keyer::AlphaBoundingBox = serde_json::from_value(args["bbox"].clone())
+                .unwrap_or(aethercut_keyer::AlphaBoundingBox {
+                    min_x_norm: 0.25,
+                    max_x_norm: 0.75,
+                    min_y_norm: 0.15,
+                    max_y_norm: 1.0,
+                    valid: true,
+                });
+            engine.fx_set_presenter_layout(cid, preset, bbox)
+        }
+        "inspect.chroma_diagnostic" => {
+            let fg = args["fg_asset_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing 'fg_asset_id'"))?;
+            let bg = args["bg_asset_id"].as_str();
+            let tick = args["tick"].as_i64().unwrap_or(0) as Tick;
+            let params: aethercut_keyer::ChromaKeyParams =
+                serde_json::from_value(args["params"].clone()).unwrap_or_default();
+            let mode: aethercut_keyer::DiagViewMode =
+                serde_json::from_value(args["view_mode"].clone()).unwrap_or(aethercut_keyer::DiagViewMode::FourUpSplit);
+            let out_p = args["out_path"].as_str().map(PathBuf::from);
+            let (metrics, qoi) =
+                engine.inspect_chroma_diagnostic(fg, bg, tick, &params, mode, out_p.as_deref())?;
+            Ok(json!({
+                "metrics": metrics,
+                "qoi_bytes": qoi.len(),
+                "out_path": out_p.map(|p| p.to_string_lossy().into_owned()),
+            }))
+        }
+        "inspect.get_scopes" => {
+            let tick = args["tick"].as_i64().unwrap_or(0) as Tick;
+            Ok(serde_json::to_value(engine.inspect_get_scopes(tick)?)?)
+        }
+        "inspect.lint_project" => Ok(serde_json::to_value(engine.inspect_lint_project(None))?),
         other => anyhow::bail!("Unknown AetherCut MCP tool: {other}"),
     }
 }
@@ -358,5 +413,11 @@ pub fn tool_catalog() -> Vec<Value> {
         json!({ "name": "review.add_comment", "description": "Add a spatial timecode comment to the review queue.", "inputSchema": { "type": "object", "required": ["tick", "text"], "properties": { "tick": { "type": "integer" }, "x_norm": { "type": "number" }, "y_norm": { "type": "number" }, "text": { "type": "string" }, "author": { "type": "string" } } } }),
         json!({ "name": "review.get_human_comments", "description": "Fetch open human review comments placed in the Firefox Web-Inspector.", "inputSchema": { "type": "object", "properties": { "only_open": { "type": "boolean" } } } }),
         json!({ "name": "review.resolve_comment", "description": "Mark a human review comment as resolved.", "inputSchema": { "type": "object", "required": ["comment_id"], "properties": { "comment_id": { "type": "string" } } } }),
+        json!({ "name": "media.scan_greenscreen", "description": "Auto-scan greenscreen border strips to estimate key color, illumination spread, and IBK recommendation.", "inputSchema": { "type": "object", "required": ["asset_id"], "properties": { "asset_id": { "type": "string" }, "tick": { "type": "integer" } } } }),
+        json!({ "name": "fx.set_chroma_key", "description": "Attach or update the 8-pass GPU Chroma Keyer parameters in a clip's EffectDag.", "inputSchema": { "type": "object", "required": ["clip_id", "params"], "properties": { "clip_id": { "type": "string" }, "params": { "type": "object" } } } }),
+        json!({ "name": "fx.set_presenter_layout", "description": "Auto-place keyed presenter using GPU alpha bounding box (presenter_full, pip_bottom_right, pip_bottom_left, split_explain_right).", "inputSchema": { "type": "object", "required": ["clip_id", "preset"], "properties": { "clip_id": { "type": "string" }, "preset": { "type": "string" }, "bbox": { "type": "object" } } } }),
+        json!({ "name": "inspect.chroma_diagnostic", "description": "Run the 8-pass GPU Chroma Keyer and return deterministic u32 QA metrics, suggested adjustments, and 4-Up QOI/PNG diagnostic view.", "inputSchema": { "type": "object", "required": ["fg_asset_id"], "properties": { "fg_asset_id": { "type": "string" }, "bg_asset_id": { "type": "string" }, "tick": { "type": "integer" }, "params": { "type": "object" }, "view_mode": { "type": "string" }, "out_path": { "type": "string" } } } }),
+        json!({ "name": "inspect.get_scopes", "description": "Compute LLM-readable JSON color scopes (IRE exposure, clipping, RGB balance, 16-bin luma histogram).", "inputSchema": { "type": "object", "properties": { "tick": { "type": "integer" } } } }),
+        json!({ "name": "inspect.lint_project", "description": "Run the deterministic Video Linter (gaps, missing assets, orphaned anchors, chroma QA, pacing, audio clipping).", "inputSchema": { "type": "object", "properties": {} } }),
     ]
 }

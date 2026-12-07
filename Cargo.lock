@@ -30,6 +30,7 @@ name = "aethercut-daemon"
 version = "0.1.0"
 dependencies = [
  "aethercut-ir",
+ "aethercut-keyer",
  "aethercut-mcp",
  "anyhow",
  "axum",
@@ -98,6 +99,7 @@ dependencies = [
  "ffmpeg-next",
  "hex",
  "lru",
+ "png 0.17.16",
  "rusqlite",
  "serde",
  "serde_json",
@@ -118,6 +120,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "aethercut-keyer"
+version = "0.1.0"
+dependencies = [
+ "aethercut-gpu",
+ "aethercut-io",
+ "aethercut-ir",
+ "bytemuck",
+ "naga",
+ "qoi",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "wgpu",
+]
+
+[[package]]
+name = "aethercut-linter"
+version = "0.1.0"
+dependencies = [
+ "aethercut-ir",
+ "aethercut-keyer",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aethercut-mcp"
 version = "0.1.0"
 dependencies = [
@@ -127,6 +157,8 @@ dependencies = [
  "aethercut-ingest",
  "aethercut-io",
  "aethercut-ir",
+ "aethercut-keyer",
+ "aethercut-linter",
  "anyhow",
  "serde",
  "serde_json",

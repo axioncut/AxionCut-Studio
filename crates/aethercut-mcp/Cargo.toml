@@ -8,9 +8,11 @@ license.workspace = true
 aethercut-ir = { path = "../aethercut-ir" }
 aethercut-io = { path = "../aethercut-io" }
 aethercut-gpu = { path = "../aethercut-gpu" }
+aethercut-keyer = { path = "../aethercut-keyer" }
 aethercut-audio = { path = "../aethercut-audio" }
 aethercut-inference = { path = "../aethercut-inference" }
 aethercut-ingest = { path = "../aethercut-ingest" }
+aethercut-linter = { path = "../aethercut-linter" }
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

@@ -11,7 +11,7 @@
     <div class="brand">
       <span class="dot"></span>
       <strong>AetherCut</strong>
-      <span class="badge">Inspector v1</span>
+      <span class="badge">Inspector v1.1</span>
       <span id="project-name" class="muted">Lade Projekt...</span>
     </div>
     <div class="controls-right">
@@ -56,19 +56,92 @@
     </section>
 
     <aside class="review-pane">
-      <div class="review-header">
-        <h2>Review-Kommentare (Agent-Queue)</h2>
-        <button id="btn-refresh">Aktualisieren</button>
+      <div class="sidebar-tabs">
+        <button class="tab-btn active" data-tab="review">Review</button>
+        <button class="tab-btn" data-tab="chroma">Chroma-Key</button>
+        <button class="tab-btn" data-tab="linter">Linter <span id="lint-count" class="count-pill">0</span></button>
       </div>
-      <div id="comment-composer" class="composer hidden">
-        <div class="composer-meta" id="composer-meta">Pin @ 00:00:00:00</div>
-        <textarea id="comment-input" rows="3" placeholder="Feedback für den KI-Agenten (z. B. 'Bei 00:01 ist der Schnitt zu früh')..."></textarea>
-        <div class="composer-actions">
-          <button id="btn-cancel-comment">Abbrechen</button>
-          <button id="btn-submit-comment" class="primary">Speichern</button>
+
+      <!-- TAB 1: REVIEW -->
+      <div id="tab-review" class="tab-panel">
+        <div class="review-header">
+          <h2>Review-Kommentare</h2>
+          <button id="btn-refresh">Aktualisieren</button>
         </div>
+        <div id="comment-composer" class="composer hidden">
+          <div class="composer-meta" id="composer-meta">Pin @ 00:00:00:00</div>
+          <textarea id="comment-input" rows="3" placeholder="Feedback für den KI-Agenten..."></textarea>
+          <div class="composer-actions">
+            <button id="btn-cancel-comment">Abbrechen</button>
+            <button id="btn-submit-comment" class="primary">Speichern</button>
+          </div>
+        </div>
+        <div id="comments-list" class="comments-list"></div>
       </div>
-      <div id="comments-list" class="comments-list"></div>
+
+      <!-- TAB 2: CHROMA-KEY INSPECTOR -->
+      <div id="tab-chroma" class="tab-panel hidden">
+        <div class="review-header">
+          <h2>GPU Chroma-Keyer (8-Pass)</h2>
+          <label class="inline-toggle">
+            <input type="checkbox" id="chroma-active-toggle" /> Live
+          </label>
+        </div>
+
+        <div class="chroma-row">
+          <label class="field-label">Clip / Foreground-Asset:
+            <select id="chroma-clip-select"></select>
+          </label>
+          <button id="btn-chroma-prescan" class="primary">Auto-Scan</button>
+        </div>
+
+        <div class="view-modes" id="chroma-view-modes">
+          <button class="vm-btn active" data-vm="four_up">4-Up</button>
+          <button class="vm-btn" data-vm="final">Final</button>
+          <button class="vm-btn" data-vm="alpha">Alpha</button>
+          <button class="vm-btn" data-vm="status">Status</button>
+          <button class="vm-btn" data-vm="checkerboard">Schachbrett</button>
+        </div>
+
+        <div class="slider-group">
+          <label>Clip Black <span id="val-clip-black" class="mono">0.12</span>
+            <input type="range" id="sl-clip-black" min="0" max="0.8" step="0.01" value="0.12" />
+          </label>
+          <label>Clip White <span id="val-clip-white" class="mono">0.55</span>
+            <input type="range" id="sl-clip-white" min="0.2" max="1.0" step="0.01" value="0.55" />
+          </label>
+          <label>Despill Strength <span id="val-despill" class="mono">0.85</span>
+            <input type="range" id="sl-despill" min="0" max="1.5" step="0.02" value="0.85" />
+          </label>
+          <label>Edge Choke (px) <span id="val-choke" class="mono">0.0</span>
+            <input type="range" id="sl-choke" min="-2" max="2" step="0.1" value="0.0" />
+          </label>
+          <label>Light Wrap <span id="val-lightwrap" class="mono">0.20</span>
+            <input type="range" id="sl-lightwrap" min="0" max="1.0" step="0.02" value="0.20" />
+          </label>
+          <label>Soft Shadow <span id="val-shadow" class="mono">0.35</span>
+            <input type="range" id="sl-shadow" min="0" max="1.0" step="0.02" value="0.35" />
+          </label>
+        </div>
+
+        <div id="chroma-metrics-box" class="metrics-box">
+          <div>BG-Noise: <strong id="m-bg-noise">--</strong></div>
+          <div>FG-Holes: <strong id="m-fg-holes">--</strong></div>
+          <div>Edge-Spill: <strong id="m-edge-spill">--</strong></div>
+          <div>FG-Coverage: <strong id="m-fg-cov">--</strong></div>
+        </div>
+        <div class="muted" id="chroma-commit-status">Regler ziehen = 60 Hz Preview · Loslassen = 1 atomarer OCC-Patch</div>
+      </div>
+
+      <!-- TAB 3: VIDEO LINTER -->
+      <div id="tab-linter" class="tab-panel hidden">
+        <div class="review-header">
+          <h2>Deterministischer Linter</h2>
+          <button id="btn-run-lint">Prüfen</button>
+        </div>
+        <div id="lint-summary" class="metrics-box">Noch nicht geprüft.</div>
+        <div id="lint-list" class="comments-list"></div>
+      </div>
     </aside>
   </main>
 

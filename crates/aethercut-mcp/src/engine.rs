@@ -3,9 +3,15 @@
 
 use aethercut_audio::{AudioMixReport, SourceAudio, render_timeline_audio, resample_stereo_f32};
 use aethercut_gpu::{
-    BenchmarkResult, GpuAdapterInfo, GpuCompositor, GpuContext, VramArbiter, build_contact_sheet,
-    encode_png, encode_qoi, render_timeline_frame,
+    BenchmarkResult, ColorScopesReport, GpuAdapterInfo, GpuCompositor, GpuContext, VramArbiter,
+    build_contact_sheet, compute_color_scopes, encode_png, encode_qoi, render_timeline_frame,
 };
+use aethercut_keyer::{
+    AlphaBoundingBox, ChromaDiagMetrics, ChromaKeyParams, DiagViewMode, GpuChromaKeyer,
+    GreenscreenScanResult, PresenterLayoutPreset, compute_presenter_transform,
+    prescan_greenscreen_rgba,
+};
+use aethercut_linter::{LintContext, LintReport, lint_project};
 use aethercut_inference::{
     AdaptiveEnergyVad, ModelManager, Transcript, VadEngine, VadSegmentFallbackProvider,
     run_vram_sequenced_stt, stereo_to_mono,
@@ -84,6 +90,7 @@ pub struct AetherEngine {
     decoder_pool: Mutex<DecoderPool>,
     video_streams: Mutex<HashMap<String, i32>>,
     compositor: Arc<GpuCompositor>,
+    keyer: Arc<GpuChromaKeyer>,
     cached_bench: Mutex<Option<BenchmarkResult>>,
     jobs: Arc<Mutex<HashMap<String, ExportJobInfo>>>,
     cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -93,6 +100,7 @@ impl AetherEngine {
     /// Create a new engine backed by a high-performance GPU (`wgpu`) and SQLite VFR/Ingest DB.
     pub fn new(index_db_path: Option<&Path>) -> anyhow::Result<Self> {
         let gpu_ctx = GpuContext::new_high_performance(VramArbiter::DEFAULT_BUDGET_BYTES)?;
+        let keyer = Arc::new(GpuChromaKeyer::new(&gpu_ctx));
         let compositor = Arc::new(GpuCompositor::new(gpu_ctx));
         let (index_store, ingest_db) = match index_db_path {
             Some(p) => (
@@ -111,6 +119,7 @@ impl AetherEngine {
             decoder_pool: Mutex::new(DecoderPool::new(4)),
             video_streams: Mutex::new(HashMap::new()),
             compositor,
+            keyer,
             cached_bench: Mutex::new(None),
             jobs: Arc::new(Mutex::new(HashMap::new())),
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
@@ -629,5 +638,174 @@ impl AetherEngine {
 
     pub fn review_resolve_comment(&self, comment_id: &str) -> anyhow::Result<bool> {
         Ok(self.ingest_db.lock().unwrap().resolve_comment(comment_id)?)
+    }
+
+    /// Phase 3: Auto-scan greenscreen border strips for initial key color & IBK decision.
+    pub fn media_scan_greenscreen(
+        &self,
+        asset_id: &str,
+        tick: Tick,
+    ) -> anyhow::Result<GreenscreenScanResult> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let asset = doc
+            .assets
+            .get(asset_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown asset_id: {asset_id}"))?;
+        let frame = {
+            let mut pool = self.decoder_pool.lock().unwrap();
+            let idx = self.index_store.lock().unwrap();
+            let vs = self.video_streams.lock().unwrap();
+            let v_idx = vs.get(&asset.sha256).copied().unwrap_or(0);
+            pool.decode_video_at(&asset.path, &asset.sha256, v_idx, tick, &idx)?
+        };
+        Ok(prescan_greenscreen_rgba(&frame.rgba, frame.width, frame.height))
+    }
+
+    /// Phase 3: Run the 8-Pass GPU Chroma Keyer and return diagnostic QOI/PNG + deterministic u32 metrics.
+    pub fn inspect_chroma_diagnostic(
+        &self,
+        fg_asset_id: &str,
+        bg_asset_id: Option<&str>,
+        tick: Tick,
+        params: &ChromaKeyParams,
+        view_mode: DiagViewMode,
+        out_path: Option<&Path>,
+    ) -> anyhow::Result<(ChromaDiagMetrics, Vec<u8>)> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let fg_asset = doc
+            .assets
+            .get(fg_asset_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown fg_asset_id: {fg_asset_id}"))?;
+
+        let fg_frame = {
+            let mut pool = self.decoder_pool.lock().unwrap();
+            let idx = self.index_store.lock().unwrap();
+            let vs = self.video_streams.lock().unwrap();
+            let v_idx = vs.get(&fg_asset.sha256).copied().unwrap_or(0);
+            pool.decode_video_at(&fg_asset.path, &fg_asset.sha256, v_idx, tick, &idx)?
+        };
+
+        let bg_rgba = if let Some(bg_id) = bg_asset_id {
+            if let Some(bg_asset) = doc.assets.get(bg_id) {
+                let mut pool = self.decoder_pool.lock().unwrap();
+                let idx = self.index_store.lock().unwrap();
+                let vs = self.video_streams.lock().unwrap();
+                let v_idx = vs.get(&bg_asset.sha256).copied().unwrap_or(0);
+                match pool.decode_video_at(&bg_asset.path, &bg_asset.sha256, v_idx, tick, &idx) {
+                    Ok(f) if f.width == fg_frame.width && f.height == fg_frame.height => f.rgba,
+                    _ => vec![255u8; (fg_frame.width * fg_frame.height * 4) as usize],
+                }
+            } else {
+                vec![255u8; (fg_frame.width * fg_frame.height * 4) as usize]
+            }
+        } else {
+            // Default calibration background: pure white slide (#FFFFFF)
+            vec![255u8; (fg_frame.width * fg_frame.height * 4) as usize]
+        };
+
+        let out = self.keyer.run(
+            &self.compositor.ctx,
+            fg_frame.width,
+            fg_frame.height,
+            &fg_frame.rgba,
+            &bg_rgba,
+            params,
+            view_mode,
+        )?;
+        let qoi = encode_qoi(out.width, out.height, &out.rgba8)?;
+        if let Some(p) = out_path {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            if p.extension().and_then(|e| e.to_str()) == Some("png") {
+                let png = encode_png(out.width, out.height, &out.rgba8)?;
+                std::fs::write(p, &png)?;
+            } else {
+                std::fs::write(p, &qoi)?;
+            }
+        }
+        Ok((out.metrics, qoi))
+    }
+
+    /// Phase 3: Write `GpuChromaKey` node into clip's effect DAG atomically.
+    pub fn fx_set_chroma_key(
+        &self,
+        clip_id: &str,
+        params: &ChromaKeyParams,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let dag = aethercut_ir::EffectDag {
+            nodes: vec![aethercut_ir::EffectNode {
+                id: "chroma_key".into(),
+                op: aethercut_ir::EffectOp::GpuChromaKey,
+                enabled: true,
+                params: serde_json::to_value(params)?,
+            }],
+            edges: vec![
+                aethercut_ir::EffectEdge {
+                    from: "source".into(),
+                    to: "chroma_key".into(),
+                },
+                aethercut_ir::EffectEdge {
+                    from: "chroma_key".into(),
+                    to: "output".into(),
+                },
+            ],
+        };
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!("fx.set_chroma_key {clip_id}"),
+                ops: vec![IrOp::SetClipEffectDag {
+                    clip_id: clip_id.to_string(),
+                    fx_graph: dag,
+                }],
+            },
+            false,
+        )
+    }
+
+    /// Phase 3: Apply Presenter Auto-Placement preset computed from GPU AlphaBoundingBox.
+    pub fn fx_set_presenter_layout(
+        &self,
+        clip_id: &str,
+        preset: PresenterLayoutPreset,
+        bbox: AlphaBoundingBox,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let transform =
+            compute_presenter_transform(bbox, doc.canvas.width, doc.canvas.height, preset);
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!("fx.set_presenter_layout {clip_id} -> {preset:?}"),
+                ops: vec![IrOp::SetClipTransform {
+                    clip_id: clip_id.to_string(),
+                    transform,
+                }],
+            },
+            false,
+        )
+    }
+
+    /// Phase 3: Compute agent-readable JSON color scopes at `tick`.
+    pub fn inspect_get_scopes(&self, tick: Tick) -> anyhow::Result<ColorScopesReport> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let rgba = {
+            let mut pool = self.decoder_pool.lock().unwrap();
+            let idx = self.index_store.lock().unwrap();
+            let vs = self.video_streams.lock().unwrap();
+            render_timeline_frame(&doc, tick, &self.compositor, &mut pool, &idx, &vs)?
+        };
+        Ok(compute_color_scopes(&rgba))
+    }
+
+    /// Phase 3: Run deterministic Video Linter across timeline, assets, anchors & pacing.
+    pub fn inspect_lint_project(&self, extra_ctx: Option<LintContext>) -> LintReport {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let ctx = extra_ctx.unwrap_or_default();
+        lint_project(&doc, &ctx)
     }
 }

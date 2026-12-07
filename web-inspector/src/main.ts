@@ -31,6 +31,40 @@ interface ReviewComment {
   resolved: boolean;
 }
 
+interface ChromaKeyParams {
+  key_color: [number, number, number];
+  clip_black: number;
+  clip_white: number;
+  despill_strength: number;
+  choke_px: number;
+  light_wrap_intensity: number;
+  soft_shadow_opacity: number;
+  use_ibk: boolean;
+}
+
+interface ChromaMetrics {
+  bg_residual_alpha_pct: number;
+  fg_core_hole_pct: number;
+  edge_spill_score: number;
+  fg_coverage_pct: number;
+}
+
+interface LintIssue {
+  code: string;
+  severity: "error" | "warning" | "info";
+  tick: number | null;
+  clip_id: string | null;
+  message: string;
+  suggested_fix_tool: string | null;
+}
+
+interface LintReport {
+  error_count: number;
+  warning_count: number;
+  passed: boolean;
+  issues: LintIssue[];
+}
+
 const TICKS_PER_SEC = 7_056_000_000;
 
 const canvas = document.getElementById("preview-canvas") as HTMLCanvasElement;
@@ -52,6 +86,20 @@ const composer = document.getElementById("comment-composer")!;
 const composerMeta = document.getElementById("composer-meta")!;
 const commentInput = document.getElementById("comment-input") as HTMLTextAreaElement;
 
+// Phase 3 Chroma & Linter elements
+const chromaActiveToggle = document.getElementById("chroma-active-toggle") as HTMLInputElement;
+const chromaClipSelect = document.getElementById("chroma-clip-select") as HTMLSelectElement;
+const chromaCommitStatus = document.getElementById("chroma-commit-status")!;
+const slClipBlack = document.getElementById("sl-clip-black") as HTMLInputElement;
+const slClipWhite = document.getElementById("sl-clip-white") as HTMLInputElement;
+const slDespill = document.getElementById("sl-despill") as HTMLInputElement;
+const slChoke = document.getElementById("sl-choke") as HTMLInputElement;
+const slLightWrap = document.getElementById("sl-lightwrap") as HTMLInputElement;
+const slShadow = document.getElementById("sl-shadow") as HTMLInputElement;
+const lintCountEl = document.getElementById("lint-count")!;
+const lintSummaryEl = document.getElementById("lint-summary")!;
+const lintListEl = document.getElementById("lint-list")!;
+
 let summary: ProjectSummary | null = null;
 let comments: ReviewComment[] = [];
 let sessionToken = "";
@@ -62,6 +110,12 @@ let ws: WebSocket | null = null;
 let wsReady = false;
 let lastRequestStart = 0;
 let pendingPin: { tick: number; x: number; y: number } | null = null;
+
+let chromaViewMode = "four_up";
+let chromaKeyColor: [number, number, number] = [0.06, 0.72, 0.08];
+let chromaUseIbk = true;
+let chromaPreviewInFlight = false;
+let chromaPreviewDirty = false;
 
 function formatTc(tick: number): string {
   const fps = summary ? summary.fps[0] / summary.fps[1] : 30;
@@ -91,6 +145,19 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
+function drawQoiToCanvas(qoiBytes: Uint8Array) {
+  const decoded = decodeQoi(qoiBytes);
+  if (canvas.width !== decoded.width || canvas.height !== decoded.height) {
+    canvas.width = decoded.width;
+    canvas.height = decoded.height;
+  }
+  ctx.putImageData(
+    new ImageData(new Uint8ClampedArray(decoded.rgba), decoded.width, decoded.height),
+    0,
+    0,
+  );
+}
+
 async function bootstrap() {
   const boot = await fetchJson<{ token: string; branches: [string, number][]; active_branch: string }>("/api/bootstrap");
   sessionToken = boot.token;
@@ -114,9 +181,155 @@ async function refreshState() {
   revDisplay.textContent = `Rev ${summary.revision_id}`;
   durDisplay.textContent = formatTc(summary.duration_ticks);
   scrubber.max = String(Math.max(1, summary.duration_ticks));
+  populateChromaClips();
   renderTimelineMinimap();
   renderComments();
+  void runLinter();
   requestFrame(currentTick);
+}
+
+function populateChromaClips() {
+  if (!summary) return;
+  const prev = chromaClipSelect.value;
+  chromaClipSelect.innerHTML = "";
+  for (const track of summary.tracks) {
+    if (track.kind === "audio") continue;
+    for (const clip of track.clips) {
+      const opt = document.createElement("option");
+      opt.value = `${clip.id}::${clip.asset_id}`;
+      opt.textContent = `${clip.id} (${clip.asset_id})`;
+      chromaClipSelect.appendChild(opt);
+    }
+  }
+  if (prev) chromaClipSelect.value = prev;
+}
+
+function getSelectedChromaTarget(): { clipId: string; assetId: string } | null {
+  const val = chromaClipSelect.value;
+  if (!val || !val.includes("::")) return null;
+  const [clipId, assetId] = val.split("::");
+  return { clipId, assetId };
+}
+
+function currentChromaParams(): ChromaKeyParams {
+  return {
+    key_color: chromaKeyColor,
+    clip_black: Number(slClipBlack.value),
+    clip_white: Number(slClipWhite.value),
+    despill_strength: Number(slDespill.value),
+    choke_px: Number(slChoke.value),
+    light_wrap_intensity: Number(slLightWrap.value),
+    soft_shadow_opacity: Number(slShadow.value),
+    use_ibk: chromaUseIbk,
+  };
+}
+
+function updateSliderLabels() {
+  document.getElementById("val-clip-black")!.textContent = Number(slClipBlack.value).toFixed(2);
+  document.getElementById("val-clip-white")!.textContent = Number(slClipWhite.value).toFixed(2);
+  document.getElementById("val-despill")!.textContent = Number(slDespill.value).toFixed(2);
+  document.getElementById("val-choke")!.textContent = Number(slChoke.value).toFixed(1);
+  document.getElementById("val-lightwrap")!.textContent = Number(slLightWrap.value).toFixed(2);
+  document.getElementById("val-shadow")!.textContent = Number(slShadow.value).toFixed(2);
+}
+
+async function requestChromaPreview() {
+  const target = getSelectedChromaTarget();
+  if (!target) return;
+  if (chromaPreviewInFlight) {
+    chromaPreviewDirty = true;
+    return;
+  }
+  chromaPreviewInFlight = true;
+  chromaPreviewDirty = false;
+  lastRequestStart = performance.now();
+  try {
+    const res = await fetch("/api/chroma/preview", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-AetherCut-Token": sessionToken,
+      },
+      body: JSON.stringify({
+        fg_asset_id: target.assetId,
+        tick: currentTick,
+        params: currentChromaParams(),
+        view_mode: chromaViewMode,
+      }),
+    });
+    if (res.ok) {
+      const mHeader = res.headers.get("X-AetherCut-Chroma-Metrics");
+      if (mHeader) {
+        const m = JSON.parse(mHeader) as ChromaMetrics;
+        document.getElementById("m-bg-noise")!.textContent = `${m.bg_residual_alpha_pct.toFixed(2)}%`;
+        document.getElementById("m-fg-holes")!.textContent = `${m.fg_core_hole_pct.toFixed(2)}%`;
+        document.getElementById("m-edge-spill")!.textContent = m.edge_spill_score.toFixed(3);
+        document.getElementById("m-fg-cov")!.textContent = `${m.fg_coverage_pct.toFixed(1)}%`;
+      }
+      const qoiBytes = new Uint8Array(await res.arrayBuffer());
+      drawQoiToCanvas(qoiBytes);
+      latencyBadge.textContent = `${(performance.now() - lastRequestStart).toFixed(1)} ms`;
+    }
+  } finally {
+    chromaPreviewInFlight = false;
+    if (chromaPreviewDirty) {
+      void requestChromaPreview();
+    }
+  }
+}
+
+async function commitChromaParams() {
+  const target = getSelectedChromaTarget();
+  if (!target) return;
+  chromaCommitStatus.textContent = "Speichere atomaren OCC-Patch...";
+  try {
+    await fetchJson("/api/chroma/commit", {
+      method: "POST",
+      body: JSON.stringify({
+        clip_id: target.clipId,
+        params: currentChromaParams(),
+      }),
+    });
+    chromaCommitStatus.textContent = `Gespeichert für ${target.clipId} (1 atomarer Patch)`;
+    summary = await fetchJson<ProjectSummary>("/api/summary");
+    revDisplay.textContent = `Rev ${summary.revision_id}`;
+  } catch (err) {
+    chromaCommitStatus.textContent = `Fehler: ${String(err)}`;
+  }
+}
+
+async function runLinter() {
+  try {
+    const report = await fetchJson<LintReport>("/api/lint");
+    const infoCount = report.issues.filter((i) => i.severity === "info").length;
+    lintCountEl.textContent = String(report.issues.length);
+    lintSummaryEl.innerHTML = `
+      <div>Status: <strong>${report.passed ? "PASS" : "FEHLER"}</strong></div>
+      <div>Errors: <strong>${report.error_count}</strong></div>
+      <div>Warnings: <strong>${report.warning_count}</strong></div>
+      <div>Infos: <strong>${infoCount}</strong></div>
+    `;
+    lintListEl.innerHTML = "";
+    for (const iss of report.issues) {
+      const card = document.createElement("div");
+      card.className = `comment-card sev-${iss.severity}`;
+      const tc = iss.tick !== null ? formatTc(iss.tick) : "Projekt";
+      card.innerHTML = `
+        <div class="comment-top">
+          <span>${iss.code}</span>
+          <span>${tc}</span>
+        </div>
+        <div>${iss.message}</div>
+        ${iss.suggested_fix_tool ? `<div class="muted" style="margin-top:4px">Tool: ${iss.suggested_fix_tool}</div>` : ""}
+      `;
+      if (iss.tick !== null) {
+        card.addEventListener("click", () => requestFrame(iss.tick!));
+      }
+      lintListEl.appendChild(card);
+    }
+  } catch {
+    lintSummaryEl.textContent = "Linter nicht verfügbar.";
+  }
 }
 
 function connectWebSocket() {
@@ -125,7 +338,6 @@ function connectWebSocket() {
   ws.binaryType = "arraybuffer";
 
   ws.onopen = () => {
-    // Authenticate via first handshake frame (never expose session token in URL!)
     ws!.send(JSON.stringify({ type: "auth", token: sessionToken }));
   };
 
@@ -143,20 +355,13 @@ function connectWebSocket() {
       return;
     }
 
-    // Binary frame: 20-byte header [tick: u64 LE][width: u32 LE][height: u32 LE][fmt: u32 LE] + QOI bytes
+    if (chromaActiveToggle.checked) return;
+
     const buf = ev.data as ArrayBuffer;
     if (buf.byteLength < 20) return;
     const hdr = new DataView(buf, 0, 20);
     const tick = Number(hdr.getBigUint64(0, true));
-    const qoiBytes = new Uint8Array(buf, 20);
-    const decoded = decodeQoi(qoiBytes);
-
-    if (canvas.width !== decoded.width || canvas.height !== decoded.height) {
-      canvas.width = decoded.width;
-      canvas.height = decoded.height;
-    }
-    const imgData = new ImageData(new Uint8ClampedArray(decoded.rgba), decoded.width, decoded.height);
-    ctx.putImageData(imgData, 0, 0);
+    drawQoiToCanvas(new Uint8Array(buf, 20));
 
     const ms = performance.now() - lastRequestStart;
     latencyBadge.textContent = `${ms.toFixed(1)} ms`;
@@ -177,6 +382,11 @@ function requestFrame(tick: number) {
   tcDisplay.textContent = formatTc(currentTick);
   lastRequestStart = performance.now();
 
+  if (chromaActiveToggle.checked) {
+    void requestChromaPreview();
+    return;
+  }
+
   if (ws && wsReady && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: "seek", tick: currentTick }));
   } else {
@@ -189,13 +399,7 @@ async function fetchFrameHttp(tick: number) {
     headers: { "X-AetherCut-Token": sessionToken },
   });
   if (!res.ok) return;
-  const qoiBytes = new Uint8Array(await res.arrayBuffer());
-  const decoded = decodeQoi(qoiBytes);
-  if (canvas.width !== decoded.width || canvas.height !== decoded.height) {
-    canvas.width = decoded.width;
-    canvas.height = decoded.height;
-  }
-  ctx.putImageData(new ImageData(new Uint8ClampedArray(decoded.rgba), decoded.width, decoded.height), 0, 0);
+  drawQoiToCanvas(new Uint8Array(await res.arrayBuffer()));
   latencyBadge.textContent = `${(performance.now() - lastRequestStart).toFixed(1)} ms`;
   renderPinsForTick(tick);
 }
@@ -275,6 +479,73 @@ function renderComments() {
   });
 }
 
+// Sidebar tab switcher
+document.querySelectorAll<HTMLButtonElement>(".tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const target = btn.dataset.tab!;
+    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.add("hidden"));
+    document.getElementById(`tab-${target}`)!.classList.remove("hidden");
+    if (target === "linter") void runLinter();
+  });
+});
+
+// Chroma view-mode toggle buttons
+document.querySelectorAll<HTMLButtonElement>(".vm-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    chromaViewMode = btn.dataset.vm!;
+    document.querySelectorAll(".vm-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    chromaActiveToggle.checked = true;
+    void requestChromaPreview();
+  });
+});
+
+// Coalesced Live-Chroma-Sliders: `input` -> 60 Hz GPU preview, `change` -> 1 atomic OCC patch
+const chromaSliders = [slClipBlack, slClipWhite, slDespill, slChoke, slLightWrap, slShadow];
+for (const sl of chromaSliders) {
+  sl.addEventListener("input", () => {
+    updateSliderLabels();
+    chromaActiveToggle.checked = true;
+    void requestChromaPreview();
+  });
+  sl.addEventListener("change", () => {
+    void commitChromaParams();
+  });
+}
+
+chromaActiveToggle.addEventListener("change", () => {
+  requestFrame(currentTick);
+});
+
+document.getElementById("btn-chroma-prescan")!.addEventListener("click", async () => {
+  const target = getSelectedChromaTarget();
+  if (!target) return;
+  const scan = await fetchJson<{
+    suggested_params: ChromaKeyParams;
+    recommend_ibk: boolean;
+  }>("/api/chroma/prescan", {
+    method: "POST",
+    body: JSON.stringify({ asset_id: target.assetId, tick: currentTick }),
+  });
+  const p = scan.suggested_params;
+  chromaKeyColor = p.key_color;
+  chromaUseIbk = p.use_ibk;
+  slClipBlack.value = String(p.clip_black);
+  slClipWhite.value = String(p.clip_white);
+  slDespill.value = String(p.despill_strength);
+  slChoke.value = String(p.choke_px);
+  slLightWrap.value = String(p.light_wrap_intensity);
+  slShadow.value = String(p.soft_shadow_opacity);
+  updateSliderLabels();
+  chromaActiveToggle.checked = true;
+  await requestChromaPreview();
+  await commitChromaParams();
+});
+
+document.getElementById("btn-run-lint")!.addEventListener("click", () => void runLinter());
+
 // Spatial click comment directly on video canvas
 canvas.addEventListener("click", (e) => {
   const rect = canvas.getBoundingClientRect();
@@ -338,7 +609,7 @@ function togglePlay() {
       } else {
         requestFrame(next);
       }
-    }, 66); // ~15 fps live preview scrubbing
+    }, 66);
   } else if (playTimer !== null) {
     clearInterval(playTimer);
     playTimer = null;
@@ -359,4 +630,5 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
+updateSliderLabels();
 void bootstrap();

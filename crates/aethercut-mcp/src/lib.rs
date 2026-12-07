@@ -228,4 +228,213 @@ mod gate1_e2e_test {
 
         let _ = std::fs::remove_dir_all(&work_dir);
     }
+
+    /// PHASE 3 GATE 3 END-TO-END ACCEPTANCE TEST:
+    /// Exercises the complete autonomous agent Greenscreen + Slides + Scopes + Linter loop via MCP:
+    /// 1. `project.create` (1920x1080 @ 30fps)
+    /// 2. `media.import` on `greenscreen_synthetic.mp4` + `media.import_slides` on `demo_slides.pdf`
+    /// 3. `media.scan_greenscreen` -> automatic border pre-scan & IBK recommendation
+    /// 4. `inspect.chroma_diagnostic` (4-Up QOI + deterministic u32 QA metrics + AlphaBoundingBox)
+    /// 5. `project.apply_patch` assembling Slide Track (`v1`) + Presenter Track (`v2`)
+    /// 6. `fx.set_chroma_key` + `fx.set_presenter_layout` (`pip_bottom_right` from GPU bbox)
+    /// 7. `inspect.get_scopes` (LLM-readable JSON IRE/histogram/clipping report)
+    /// 8. `inspect.lint_project` -> deterministic linter verifies 0 errors!
+    #[test]
+    fn gate3_chroma_prescan_diag_autoplace_scopes_lint_e2e() {
+        let gs_path = fixture("greenscreen_synthetic.mp4");
+        let pdf_path = fixture("demo_slides.pdf");
+        if !gs_path.exists() || !pdf_path.exists() {
+            return;
+        }
+
+        let work_dir = std::env::temp_dir().join("aethercut_gate3_e2e");
+        let _ = std::fs::remove_dir_all(&work_dir);
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let engine = AetherEngine::new(Some(&work_dir.join("vfr_index.sqlite"))).unwrap();
+
+        // 1. Create 1080p30 project
+        let proj_file = work_dir.join("gate3_project.json");
+        dispatch_tool(
+            &engine,
+            "project.create",
+            json!({
+                "name": "Gate3 Greenscreen Explainer",
+                "width": 1920,
+                "height": 1080,
+                "fps_num": 30,
+                "fps_den": 1,
+                "save_path": proj_file.to_string_lossy()
+            }),
+        )
+        .unwrap();
+
+        // 2. Import Greenscreen video & PDF Slide deck
+        dispatch_tool(
+            &engine,
+            "media.import",
+            json!({
+                "path": gs_path.to_string_lossy(),
+                "asset_id": "a_presenter",
+                "color_branch": "camera"
+            }),
+        )
+        .unwrap();
+
+        let slides_dir = work_dir.join("slides");
+        let slides_res = dispatch_tool(
+            &engine,
+            "media.import_slides",
+            json!({
+                "pdf_path": pdf_path.to_string_lossy(),
+                "out_dir": slides_dir.to_string_lossy(),
+                "deck_prefix": "deck1",
+                "target_width": 1920
+            }),
+        )
+        .unwrap();
+        let slide_id = slides_res["assets"][0]["id"].as_str().unwrap().to_string();
+
+        // 3. Auto Pre-Scan Greenscreen
+        let scan = dispatch_tool(
+            &engine,
+            "media.scan_greenscreen",
+            json!({ "asset_id": "a_presenter", "tick": 0 }),
+        )
+        .unwrap();
+        assert_eq!(scan["detected_mode"], "green");
+        assert_eq!(scan["recommend_ibk"], true);
+
+        // 4. GPU 8-Pass Chroma Diagnostic (4-Up QOI + u32 metrics)
+        let diag_qoi = work_dir.join("chroma_4up.qoi");
+        let diag = dispatch_tool(
+            &engine,
+            "inspect.chroma_diagnostic",
+            json!({
+                "fg_asset_id": "a_presenter",
+                "tick": 0,
+                "params": scan["suggested_params"],
+                "view_mode": "four_up_split",
+                "out_path": diag_qoi.to_string_lossy()
+            }),
+        )
+        .unwrap();
+        assert!(diag_qoi.exists());
+        let bg_noise = diag["metrics"]["bg_residual_alpha_pct"].as_f64().unwrap();
+        let fg_holes = diag["metrics"]["fg_core_hole_pct"].as_f64().unwrap();
+        let edge_spill = diag["metrics"]["edge_spill_score"].as_f64().unwrap();
+        assert!(bg_noise < 0.5, "bg_noise too high: {bg_noise}");
+        assert!(fg_holes < 0.1, "fg_holes too high: {fg_holes}");
+        assert_eq!(diag["metrics"]["alpha_bbox"]["valid"], true);
+        println!(
+            "[Gate3] Chroma Diag PASS: bg_noise={bg_noise:.3}% | fg_holes={fg_holes:.3}% | edge_spill={edge_spill:.3} | 4-Up QOI={} KB",
+            diag["qoi_bytes"].as_u64().unwrap_or(0) / 1024
+        );
+
+        // 5. Assemble Slide + Presenter tracks
+        let summary = dispatch_tool(&engine, "project.get_summary", json!({})).unwrap();
+        let rev = summary["revision_id"].as_u64().unwrap();
+        let tx = IrTransaction {
+            base_revision_id: rev,
+            reason: "gate3 place slide + presenter".into(),
+            ops: vec![
+                IrOp::AddTrack {
+                    id: "v1_slides".into(),
+                    name: "Slides".into(),
+                    kind: TrackKind::Video,
+                },
+                IrOp::AddTrack {
+                    id: "v2_presenter".into(),
+                    name: "Presenter".into(),
+                    kind: TrackKind::Video,
+                },
+                IrOp::PlaceClip {
+                    track_id: "v1_slides".into(),
+                    clip: Clip {
+                        id: "c_slide_1".into(),
+                        asset_id: slide_id,
+                        timeline_start: 0,
+                        duration: 3000 * TICKS_PER_MS,
+                        source_in: 0,
+                        speed: Default::default(),
+                        transform: Default::default(),
+                        blend_mode: Default::default(),
+                        fx_graph: Default::default(),
+                        audio: ClipAudioSpec::default(),
+                        transition_in: None,
+                        transition_out: None,
+                        trigger_anchor: None,
+                    },
+                },
+                IrOp::PlaceClip {
+                    track_id: "v2_presenter".into(),
+                    clip: Clip {
+                        id: "c_presenter".into(),
+                        asset_id: "a_presenter".into(),
+                        timeline_start: 0,
+                        duration: 3000 * TICKS_PER_MS,
+                        source_in: 0,
+                        speed: Default::default(),
+                        transform: Default::default(),
+                        blend_mode: Default::default(),
+                        fx_graph: Default::default(),
+                        audio: ClipAudioSpec::default(),
+                        transition_in: None,
+                        transition_out: None,
+                        trigger_anchor: None,
+                    },
+                },
+            ],
+        };
+        dispatch_tool(
+            &engine,
+            "project.apply_patch",
+            json!({ "transaction": tx, "dry_run": false }),
+        )
+        .unwrap();
+
+        // 6. Apply Chroma Key & Auto-Placement (`pip_bottom_right` from GPU AlphaBoundingBox)
+        dispatch_tool(
+            &engine,
+            "fx.set_chroma_key",
+            json!({ "clip_id": "c_presenter", "params": scan["suggested_params"] }),
+        )
+        .unwrap();
+
+        dispatch_tool(
+            &engine,
+            "fx.set_presenter_layout",
+            json!({
+                "clip_id": "c_presenter",
+                "preset": "pip_bottom_right",
+                "bbox": diag["metrics"]["alpha_bbox"]
+            }),
+        )
+        .unwrap();
+
+        // 7. Compute LLM-readable Color Scopes
+        let scopes = dispatch_tool(&engine, "inspect.get_scopes", json!({ "tick": 500 * TICKS_PER_MS })).unwrap();
+        assert_eq!(scopes["luma_histogram_16"].as_array().unwrap().len(), 16);
+        let avg_ire = scopes["avg_luma_ire"].as_f64().unwrap();
+        assert!(avg_ire > 10.0, "rendered slide+presenter frame should not be black, got avg_luma_ire={avg_ire}");
+        println!(
+            "[Gate3] Scopes: avg_ire={:.1} | clip_hi={:.2}% | crush_blk={:.2}%",
+            avg_ire,
+            scopes["clipped_highlights_pct"].as_f64().unwrap_or(0.0),
+            scopes["crushed_blacks_pct"].as_f64().unwrap_or(0.0)
+        );
+
+        // 8. Run Deterministic Video Linter -> 0 errors!
+        let lint = dispatch_tool(&engine, "inspect.lint_project", json!({})).unwrap();
+        assert_eq!(lint["passed"], true, "Gate3 lint should pass: {lint:?}");
+        assert_eq!(lint["error_count"], 0);
+        println!(
+            "[Gate3] Linter PASS: errors={}, warnings={}, total_issues={}",
+            lint["error_count"],
+            lint["warning_count"],
+            lint["issues"].as_array().map(|a| a.len()).unwrap_or(0)
+        );
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
 }

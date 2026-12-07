@@ -8,6 +8,7 @@
 //! - Binary 20-byte header + lossless QOI frame stream (< 25 ms pause/scrub) for 100% Firefox stability.
 
 use aethercut_ir::Tick;
+use aethercut_keyer::{ChromaKeyParams, DiagViewMode};
 use aethercut_mcp::AetherEngine;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
@@ -70,6 +71,10 @@ pub fn build_router(state: WebState, static_dist_dir: PathBuf) -> Router {
         .route("/api/comments", get(api_list_comments).post(api_add_comment))
         .route("/api/comments/{id}/resolve", post(api_resolve_comment))
         .route("/api/branch/checkout", post(api_checkout_branch))
+        .route("/api/lint", get(api_lint))
+        .route("/api/chroma/prescan", post(api_chroma_prescan))
+        .route("/api/chroma/preview", post(api_chroma_preview))
+        .route("/api/chroma/commit", post(api_chroma_commit))
         .route("/ws", get(ws_handler))
         .with_state(state);
 
@@ -199,6 +204,116 @@ async fn api_checkout_branch(
     }
     match st.engine.project_checkout_branch(&body.name) {
         Ok(summary) => Json(summary).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn api_lint(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    Json(st.engine.inspect_lint_project(None)).into_response()
+}
+
+#[derive(Deserialize)]
+struct ChromaPrescanReq {
+    asset_id: String,
+    #[serde(default)]
+    tick: Tick,
+}
+
+async fn api_chroma_prescan(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ChromaPrescanReq>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    match st.engine.media_scan_greenscreen(&body.asset_id, body.tick) {
+        Ok(scan) => Json(scan).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ChromaPreviewReq {
+    fg_asset_id: String,
+    #[serde(default)]
+    bg_asset_id: Option<String>,
+    #[serde(default)]
+    tick: Tick,
+    #[serde(default)]
+    params: ChromaKeyParams,
+    #[serde(default = "default_view_mode")]
+    view_mode: String,
+}
+
+fn default_view_mode() -> String {
+    "four_up".into()
+}
+
+fn parse_view_mode(s: &str) -> DiagViewMode {
+    match s {
+        "final" => DiagViewMode::Final,
+        "alpha" => DiagViewMode::AlphaMatte,
+        "status" => DiagViewMode::StatusMap,
+        "checkerboard" => DiagViewMode::Checkerboard,
+        _ => DiagViewMode::FourUpSplit,
+    }
+}
+
+async fn api_chroma_preview(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ChromaPreviewReq>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let vm = parse_view_mode(&body.view_mode);
+    match st.engine.inspect_chroma_diagnostic(
+        &body.fg_asset_id,
+        body.bg_asset_id.as_deref(),
+        body.tick,
+        &body.params,
+        vm,
+        None,
+    ) {
+        Ok((metrics, qoi)) => {
+            let metrics_json = serde_json::to_string(&metrics).unwrap_or_else(|_| "{}".into());
+            (
+                [
+                    (header::CONTENT_TYPE, "image/qoi".to_string()),
+                    (
+                        header::HeaderName::from_static("x-aethercut-chroma-metrics"),
+                        metrics_json,
+                    ),
+                ],
+                qoi,
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ChromaCommitReq {
+    clip_id: String,
+    params: ChromaKeyParams,
+}
+
+async fn api_chroma_commit(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ChromaCommitReq>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    match st.engine.fx_set_chroma_key(&body.clip_id, &body.params) {
+        Ok(res) => Json(res).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }

@@ -13,6 +13,7 @@ rusqlite.workspace = true
 lru.workspace = true
 sha2.workspace = true
 hex.workspace = true
+png.workspace = true
 ffmpeg-next = { workspace = true, optional = true }
 
 [features]

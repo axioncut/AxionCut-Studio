@@ -5,6 +5,7 @@
 pub mod context;
 pub mod renderer;
 pub mod timeline_render;
+pub mod vfx;
 
 pub use context::{GpuAdapterInfo, GpuContext, GpuError, GpuPhase, VramArbiter};
 pub use renderer::{
@@ -12,3 +13,7 @@ pub use renderer::{
     WGSL_TRANSFORM_BLEND, build_contact_sheet, encode_png, encode_qoi,
 };
 pub use timeline_render::render_timeline_frame;
+pub use vfx::{
+    ColorGradeParams, ColorScopesReport, Lut3d, WGSL_COLOR_GRADE, WGSL_FX_FILTERS,
+    compute_color_scopes, compute_shot_color_match, track_point_klt,
+};

@@ -112,9 +112,13 @@ pub struct GpuContext {
     pub arbiter: VramArbiter,
 }
 
+static GPU_INIT_LOCK: Mutex<()> = Mutex::new(());
+
 impl GpuContext {
-    /// Initialize `wgpu` preferring discrete high-performance GPU (e.g. NVIDIA GTX 1660 Ti via DX12).
+    /// Initialize `wgpu` preferring discrete high-performance GPU (e.g. NVIDIA GTX 1660 Ti via DX12/Vulkan).
     pub fn new_high_performance(vram_budget_bytes: u64) -> Result<Self, GpuError> {
+        // Serialize driver/instance initialization so concurrent threads never race inside Vulkan/DX12 ICDs.
+        let _init_guard = GPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,

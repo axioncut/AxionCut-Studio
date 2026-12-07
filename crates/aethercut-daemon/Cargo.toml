@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 aethercut-ir = { path = "../aethercut-ir" }
+aethercut-keyer = { path = "../aethercut-keyer" }
 aethercut-mcp = { path = "../aethercut-mcp" }
 anyhow.workspace = true
 clap.workspace = true

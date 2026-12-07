@@ -4,9 +4,11 @@ members = [
     "crates/aethercut-ir",
     "crates/aethercut-io",
     "crates/aethercut-gpu",
+    "crates/aethercut-keyer",
     "crates/aethercut-audio",
     "crates/aethercut-inference",
     "crates/aethercut-ingest",
+    "crates/aethercut-linter",
     "crates/aethercut-mcp",
     "crates/aethercut-daemon",
 ]

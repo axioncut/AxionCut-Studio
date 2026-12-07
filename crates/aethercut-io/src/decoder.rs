@@ -181,9 +181,11 @@ fn convert_frame_to_rgba(
     })
 }
 
-/// Bounded LRU decoder pool (default max 4 open video decoders to protect 16 GB RAM budget).
+/// Bounded LRU decoder pool (default max 4 open video decoders to protect 16 GB RAM budget)
+/// plus a lightweight still-image cache (for PDF slides / PNG overlays without VFR frame indices).
 pub struct DecoderPool {
     cache: LruCache<String, OpenVideoDecoder>,
+    still_cache: LruCache<String, DecodedVideoFrame>,
 }
 
 // SAFETY: `OpenVideoDecoder` (wrapping FFmpeg's `AVFormatContext`/`AVCodecContext`/`SwsContext`)
@@ -194,12 +196,79 @@ unsafe impl Send for DecoderPool {}
 impl DecoderPool {
     pub fn new(max_open: usize) -> Self {
         let cap = NonZeroUsize::new(max_open.max(1)).unwrap();
+        let still_cap = NonZeroUsize::new(16).unwrap();
         Self {
             cache: LruCache::new(cap),
+            still_cache: LruCache::new(still_cap),
         }
     }
 
-    /// Decode the exact frame held at `target_tick` using the mandatory VFR-PTS SQLite index.
+    fn is_still_image(path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "bmp"
+                )
+            })
+            .unwrap_or(false)
+    }
+
+    fn decode_png_still(path: &Path) -> Result<DecodedVideoFrame, IoError> {
+        let file = std::fs::File::open(path)?;
+        let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder
+            .read_info()
+            .map_err(|e| IoError::NoVideoStream(format!("PNG read failed: {e}")))?;
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader
+            .next_frame(&mut buf)
+            .map_err(|e| IoError::NoVideoStream(format!("PNG decode failed: {e}")))?;
+        let bytes = &buf[..info.buffer_size()];
+        let w = info.width;
+        let h = info.height;
+        let rgba = match info.color_type {
+            png::ColorType::Rgba => bytes.to_vec(),
+            png::ColorType::Rgb => {
+                let mut out = Vec::with_capacity((w * h * 4) as usize);
+                for px in bytes.chunks_exact(3) {
+                    out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+                out
+            }
+            png::ColorType::Grayscale => {
+                let mut out = Vec::with_capacity((w * h * 4) as usize);
+                for &g in bytes {
+                    out.extend_from_slice(&[g, g, g, 255]);
+                }
+                out
+            }
+            png::ColorType::GrayscaleAlpha => {
+                let mut out = Vec::with_capacity((w * h * 4) as usize);
+                for px in bytes.chunks_exact(2) {
+                    out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+                }
+                out
+            }
+            _ => {
+                return Err(IoError::NoVideoStream(format!(
+                    "unsupported PNG color type: {:?}",
+                    info.color_type
+                )));
+            }
+        };
+        Ok(DecodedVideoFrame {
+            width: w,
+            height: h,
+            pts_tick: 0,
+            rgba,
+        })
+    }
+
+    /// Decode the exact frame held at `target_tick` using the mandatory VFR-PTS SQLite index,
+    /// or return the cached RGBA frame for still-image assets (slides, graphics, logos).
     pub fn decode_video_at(
         &mut self,
         path: impl AsRef<Path>,
@@ -208,10 +277,30 @@ impl DecoderPool {
         target_tick: Tick,
         index_store: &FrameIndexStore,
     ) -> Result<DecodedVideoFrame, IoError> {
+        let path_ref = path.as_ref();
+        if Self::is_still_image(path_ref) {
+            if let Some(frame) = self.still_cache.get(asset_hash) {
+                return Ok(frame.clone());
+            }
+            let is_png = path_ref
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("png"))
+                .unwrap_or(false);
+            let frame = if is_png {
+                Self::decode_png_still(path_ref)?
+            } else {
+                let mut dec = OpenVideoDecoder::open(path_ref)?;
+                dec.decode_at(0, 0)?
+            };
+            self.still_cache.put(asset_hash.to_string(), frame.clone());
+            return Ok(frame);
+        }
+
         let lookup =
             index_store.lookup_nearest_previous(asset_hash, video_stream_idx, target_tick)?;
         if !self.cache.contains(asset_hash) {
-            let dec = OpenVideoDecoder::open(path.as_ref())?;
+            let dec = OpenVideoDecoder::open(path_ref)?;
             self.cache.put(asset_hash.to_string(), dec);
         }
         let dec = self.cache.get_mut(asset_hash).unwrap();
