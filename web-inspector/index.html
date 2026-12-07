@@ -3,147 +3,412 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AetherCut – Web-Preview & Review-Inspector v1</title>
+  <title>AetherCut Studio — Pro NLE Web-Inspector</title>
   <link rel="stylesheet" href="/src/styles.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="dot"></span>
-      <strong>AetherCut</strong>
-      <span class="badge">Inspector v1.1</span>
-      <span id="project-name" class="muted">Lade Projekt...</span>
+  <!-- TOP STUDIO APPLICATION BAR -->
+  <header class="studio-topbar">
+    <div class="topbar-left">
+      <div class="studio-logo">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="9" stroke="#e0483e"/>
+          <circle cx="12" cy="8.5" r="2.2" fill="#3b82f6" stroke="none"/>
+          <circle cx="8.8" cy="14" r="2.2" fill="#22c55e" stroke="none"/>
+          <circle cx="15.2" cy="14" r="2.2" fill="#e0483e" stroke="none"/>
+        </svg>
+        <span class="logo-title">AetherCut</span>
+        <span class="logo-studio">STUDIO</span>
+      </div>
+      <div class="sep-v"></div>
+      <span id="project-name" class="project-title">Projekt wird geladen…</span>
+      <span id="project-spec" class="spec-chip">1920×1080 · 30.00 fps · Rec.709</span>
     </div>
-    <div class="controls-right">
-      <label class="inline-label">Branch:
-        <select id="branch-select"></select>
-      </label>
-      <label class="inline-toggle">
-        <input type="checkbox" id="safezone-toggle" /> Safe-Zones (16:9)
-      </label>
-      <span id="latency-badge" class="pill">-- ms</span>
-      <span id="ws-status" class="pill warn">WS getrennt</span>
+
+    <div class="topbar-right">
+      <div class="control-group">
+        <span class="micro-lbl">BRANCH</span>
+        <select id="branch-select" class="studio-select"></select>
+      </div>
+      <span id="rev-display" class="status-chip">REV 0</span>
+      <span id="latency-badge" class="status-chip mono">-- ms</span>
+      <span id="ws-status" class="status-chip ws-warn">
+        <span class="led"></span><span id="ws-status-txt">OFFLINE</span>
+      </span>
+      <button id="btn-refresh" class="icon-btn" title="Projektstatus aktualisieren">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+        </svg>
+      </button>
     </div>
   </header>
 
-  <main class="workspace">
-    <section class="stage-pane">
-      <div class="canvas-wrapper" id="canvas-wrapper">
-        <canvas id="preview-canvas" width="960" height="540"></canvas>
-        <div id="safezone-overlay" class="safezone-overlay hidden">
-          <div class="action-safe"></div>
-          <div class="title-safe"></div>
+  <!-- MAIN NLE WORKSPACE (UPPER DECK + LOWER TIMELINE) -->
+  <div class="studio-body">
+    <!-- UPPER DECK: LEFT MEDIA POOL | CENTER CINEMA VIEWER | RIGHT INSPECTOR -->
+    <section class="upper-deck" id="upper-deck">
+      <!-- LEFT DOCK: MEDIA POOL & MARKERS -->
+      <aside class="dock-panel left-dock" id="left-dock">
+        <div class="panel-header">
+          <div class="panel-tabs">
+            <button class="panel-tab active" data-left-tab="media">Media Pool</button>
+            <button class="panel-tab" data-left-tab="markers">Chapters</button>
+          </div>
+          <span id="media-count" class="panel-count">0</span>
         </div>
-        <div id="pin-layer" class="pin-layer"></div>
-      </div>
+        <div id="left-tab-media" class="panel-scroll media-pool-list"></div>
+        <div id="left-tab-markers" class="panel-scroll markers-list hidden"></div>
+      </aside>
 
-      <div class="transport">
-        <button id="btn-prev" title="1 Frame zurück (←)">⏮ -1f</button>
-        <button id="btn-play" title="Play / Pause (Space / K)">▶ Play</button>
-        <button id="btn-next" title="1 Frame vor (→)">+1f ⏭</button>
-        <span id="timecode-display" class="timecode">00:00:00:00</span>
-        <input type="range" id="scrubber" min="0" max="1000" value="0" />
-        <span id="duration-display" class="muted">00:00:00:00</span>
-      </div>
-
-      <div class="timeline-minimap" id="timeline-minimap">
-        <div class="timeline-header">
-          <span>Timeline-Minimap (Klick = Seek | Klick ins Bild = Räumlicher Kommentar)</span>
-          <span id="rev-display" class="muted">Rev 0</span>
-        </div>
-        <div id="tracks-container" class="tracks-container"></div>
-      </div>
-    </section>
-
-    <aside class="review-pane">
-      <div class="sidebar-tabs">
-        <button class="tab-btn active" data-tab="review">Review</button>
-        <button class="tab-btn" data-tab="chroma">Chroma-Key</button>
-        <button class="tab-btn" data-tab="linter">Linter <span id="lint-count" class="count-pill">0</span></button>
-      </div>
-
-      <!-- TAB 1: REVIEW -->
-      <div id="tab-review" class="tab-panel">
-        <div class="review-header">
-          <h2>Review-Kommentare</h2>
-          <button id="btn-refresh">Aktualisieren</button>
-        </div>
-        <div id="comment-composer" class="composer hidden">
-          <div class="composer-meta" id="composer-meta">Pin @ 00:00:00:00</div>
-          <textarea id="comment-input" rows="3" placeholder="Feedback für den KI-Agenten..."></textarea>
-          <div class="composer-actions">
-            <button id="btn-cancel-comment">Abbrechen</button>
-            <button id="btn-submit-comment" class="primary">Speichern</button>
+      <!-- CENTER STAGE: CINEMA VIEWER + RESOLVE TRANSPORT -->
+      <section class="viewer-deck">
+        <div class="viewer-bar">
+          <div class="viewer-bar-left">
+            <span class="viewer-badge" id="viewer-mode-badge">TIMELINE</span>
+            <select id="zoom-select" class="studio-select compact">
+              <option value="fit" selected>Fit</option>
+              <option value="50">50%</option>
+              <option value="100">100%</option>
+            </select>
+            <div class="sep-v"></div>
+            <button id="btn-safezone" class="toggle-btn" title="Broadcast Safe-Zones (16:9)">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8">
+                <rect x="3" y="5" width="18" height="14" rx="1"/><rect x="6" y="8" width="12" height="8" stroke-dasharray="2 2"/>
+              </svg>
+              <span>Safe</span>
+            </button>
+            <button id="btn-thirds" class="toggle-btn" title="Drittel-Regel Gitter">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8">
+                <rect x="3" y="5" width="18" height="14"/><line x1="9" y1="5" x2="9" y2="19"/><line x1="15" y1="5" x2="15" y2="19"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="3" y1="14" x2="21" y2="14"/>
+              </svg>
+              <span>Grid</span>
+            </button>
+            <button id="btn-pin-mode" class="toggle-btn" title="Räumlichen Review-Pin im Bild setzen">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M12 21s-6-5.33-6-10a6 6 0 1 1 12 0c0 4.67-6 10-6 10z"/><circle cx="12" cy="11" r="2"/>
+              </svg>
+              <span>Pin</span>
+            </button>
+          </div>
+          <div class="viewer-bar-right">
+            <span id="timecode-display" class="tc-led">00:00:00:00</span>
+            <span class="tc-slash">/</span>
+            <span id="duration-display" class="tc-dur">00:00:00:00</span>
           </div>
         </div>
-        <div id="comments-list" class="comments-list"></div>
+
+        <div class="viewer-well" id="viewer-well">
+          <div class="canvas-stage" id="canvas-stage">
+            <canvas id="preview-canvas" width="960" height="540"></canvas>
+            <div id="safezone-overlay" class="overlay-layer hidden">
+              <div class="action-safe"><span>ACTION 93%</span></div>
+              <div class="title-safe"><span>TITLE 90%</span></div>
+            </div>
+            <div id="thirds-overlay" class="overlay-layer thirds-grid hidden">
+              <div class="t-v1"></div><div class="t-v2"></div>
+              <div class="t-h1"></div><div class="t-h2"></div>
+            </div>
+            <div id="pin-layer" class="pin-layer"></div>
+          </div>
+        </div>
+
+        <!-- VIEWER JOG SCRUBBER + RESOLVE TRANSPORT CONTROLS -->
+        <div class="viewer-footer">
+          <div class="jog-wrap">
+            <input type="range" id="scrubber" class="resolve-jog" min="0" max="1000" value="0" />
+          </div>
+          <div class="transport-bar">
+            <div class="transport-left">
+              <span id="active-clip-indicator" class="micro-lbl">Kein Clip gewählt</span>
+            </div>
+            <div class="transport-center">
+              <button id="btn-start" class="t-btn" title="Zum Anfang (Home)">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><rect x="4" y="5" width="2.2" height="14"/><polygon points="18 5 8 12 18 19"/></svg>
+              </button>
+              <button id="btn-prev" class="t-btn" title="1 Frame zurück (J / ←)">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><polygon points="15 5 6 12 15 19"/><rect x="17" y="5" width="2" height="14"/></svg>
+              </button>
+              <button id="btn-play" class="t-btn play-btn" title="Play / Pause (Space / K)">
+                <svg id="icon-play" viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><polygon points="6 4 20 12 6 20"/></svg>
+                <svg id="icon-pause" class="hidden" viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><rect x="6" y="4" width="4.5" height="16"/><rect x="13.5" y="4" width="4.5" height="16"/></svg>
+              </button>
+              <button id="btn-next" class="t-btn" title="1 Frame vor (L / →)">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><rect x="5" y="5" width="2" height="14"/><polygon points="9 5 18 12 9 19"/></svg>
+              </button>
+              <button id="btn-end" class="t-btn" title="Zum Ende (End)">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><polygon points="6 5 16 12 6 19"/><rect x="17.8" y="5" width="2.2" height="14"/></svg>
+              </button>
+              <button id="btn-loop" class="t-btn" title="Endlosschleife">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                  <polyline points="17 2 21 6 17 10"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 22 3 18 7 14"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>
+                </svg>
+              </button>
+            </div>
+            <div class="transport-right">
+              <div class="mini-chroma-pills" id="quick-vm-bar">
+                <button class="qvm-btn active" data-qvm="timeline" title="Normale Timeline-Ansicht">COMP</button>
+                <button class="qvm-btn" data-qvm="four_up" title="4-Up Chroma Diagnose">4-UP</button>
+                <button class="qvm-btn" data-qvm="alpha" title="Alpha Matte">ALPHA</button>
+                <button class="qvm-btn" data-qvm="status" title="Spill Status Map">SPILL</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT DOCK: PRO RESOLVE INSPECTOR -->
+      <aside class="dock-panel right-dock" id="right-dock">
+        <div class="panel-header">
+          <div class="panel-tabs">
+            <button class="panel-tab active" data-tab="video">Video</button>
+            <button class="panel-tab" data-tab="chroma">Keyer</button>
+            <button class="panel-tab" data-tab="scopes">Scopes</button>
+            <button class="panel-tab" data-tab="review">Review <span id="pin-count" class="mini-badge">0</span></button>
+            <button class="panel-tab" data-tab="linter">QC <span id="lint-count" class="mini-badge">0</span></button>
+          </div>
+        </div>
+
+        <!-- TAB: VIDEO / CLIP INSPECTOR -->
+        <div id="tab-video" class="inspector-panel">
+          <div class="insp-section">
+            <div class="insp-section-hdr">CLIP METADATA</div>
+            <div id="clip-inspector-empty" class="empty-hint">Klicke einen Clip in der Timeline, um Transform, FX-Graph und Medien-Details zu inspizieren.</div>
+            <div id="clip-inspector-body" class="kv-grid hidden">
+              <span class="k">Clip ID</span><span id="ci-id" class="v mono">--</span>
+              <span class="k">Asset</span><span id="ci-asset" class="v mono">--</span>
+              <span class="k">Track</span><span id="ci-track" class="v">--</span>
+              <span class="k">Start / Dauer</span><span id="ci-timing" class="v mono">--</span>
+              <span class="k">Color Branch</span><span id="ci-branch" class="v">--</span>
+              <span class="k">Active FX</span><span id="ci-fx" class="v">--</span>
+            </div>
+          </div>
+
+          <div class="insp-section">
+            <div class="insp-section-hdr">TRANSFORM (READOUT)</div>
+            <div class="kv-grid">
+              <span class="k">Position X / Y</span><span id="ci-pos" class="v mono">0.0 , 0.0 px</span>
+              <span class="k">Zoom X / Y</span><span id="ci-scale" class="v mono">1.000 × 1.000</span>
+              <span class="k">Opacity</span><span id="ci-opacity" class="v mono">100.0%</span>
+              <span class="k">Blend Mode</span><span id="ci-blend" class="v">Normal</span>
+            </div>
+          </div>
+
+          <div class="insp-section">
+            <div class="insp-section-hdr">GPU PIPELINE</div>
+            <div class="kv-grid">
+              <span class="k">Color Space</span><span class="v">Linear Rec.709 (Rgba16F)</span>
+              <span class="k">Preview Codec</span><span class="v">Lossless QOI over WS</span>
+              <span class="k">Chroma Engine</span><span class="v">8-Pass WGSL + IBK</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB: 3D KEYER / CHROMA QUALIFIER -->
+        <div id="tab-chroma" class="inspector-panel hidden">
+          <div class="insp-section">
+            <div class="insp-section-hdr">
+              <span>3D CHROMA KEYER (8-PASS WGSL)</span>
+              <label class="switch-inline">
+                <input type="checkbox" id="chroma-active-toggle" />
+                <span>LIVE</span>
+              </label>
+            </div>
+            <div class="chroma-target-row">
+              <select id="chroma-clip-select" class="studio-select full"></select>
+              <button id="btn-chroma-prescan" class="studio-btn accent" title="Greenscreen-Rand automatisch kalibrieren">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M2 22l5-1 12-12-4-4L3 17l-1 5z"/><path d="M14 6l4 4"/>
+                </svg>
+                Auto-Key
+              </button>
+            </div>
+            <div class="vm-segmented" id="chroma-view-modes">
+              <button class="vm-btn active" data-vm="four_up">4-Up</button>
+              <button class="vm-btn" data-vm="final">Final</button>
+              <button class="vm-btn" data-vm="alpha">Alpha</button>
+              <button class="vm-btn" data-vm="status">Status</button>
+              <button class="vm-btn" data-vm="checkerboard">Checker</button>
+            </div>
+          </div>
+
+          <div class="insp-section">
+            <div class="insp-section-hdr">MATTE FINESSE &amp; DESPILL</div>
+            <div class="resolve-sliders">
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Clip Black</span><span id="val-clip-black" class="num-val">0.08</span></div>
+                <input type="range" id="sl-clip-black" class="r-range" min="0" max="0.8" step="0.01" value="0.08" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Clip White</span><span id="val-clip-white" class="num-val">0.86</span></div>
+                <input type="range" id="sl-clip-white" class="r-range" min="0.2" max="1.0" step="0.01" value="0.86" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Despill Strength</span><span id="val-despill" class="num-val">0.85</span></div>
+                <input type="range" id="sl-despill" class="r-range" min="0" max="1.5" step="0.02" value="0.85" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Core Choke (px)</span><span id="val-choke" class="num-val">0.0</span></div>
+                <input type="range" id="sl-choke" class="r-range" min="-2.5" max="2.5" step="0.1" value="0.0" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Inner Light Wrap</span><span id="val-lightwrap" class="num-val">0.18</span></div>
+                <input type="range" id="sl-lightwrap" class="r-range" min="0" max="1.0" step="0.02" value="0.18" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Grounding Shadow</span><span id="val-shadow" class="num-val">0.22</span></div>
+                <input type="range" id="sl-shadow" class="r-range" min="0" max="0.85" step="0.02" value="0.22" />
+              </div>
+            </div>
+          </div>
+
+          <div class="insp-section">
+            <div class="insp-section-hdr">GPU DIAGNOSTIC TELEMETRY</div>
+            <div class="telemetry-grid">
+              <div class="tele-card"><span class="tele-lbl">BG NOISE</span><strong id="m-bg-noise" class="tele-val">--</strong></div>
+              <div class="tele-card"><span class="tele-lbl">FG HOLES</span><strong id="m-fg-holes" class="tele-val">--</strong></div>
+              <div class="tele-card"><span class="tele-lbl">EDGE SPILL</span><strong id="m-edge-spill" class="tele-val">--</strong></div>
+              <div class="tele-card"><span class="tele-lbl">FG COVERAGE</span><strong id="m-fg-cov" class="tele-val">--</strong></div>
+            </div>
+            <div id="chroma-commit-status" class="micro-status">Ziehen = GPU Live-Preview · Loslassen = 1 atomarer OCC-Patch</div>
+          </div>
+        </div>
+
+        <!-- TAB: LIVE COLOR SCOPES -->
+        <div id="tab-scopes" class="inspector-panel hidden">
+          <div class="insp-section">
+            <div class="insp-section-hdr">
+              <span>LUMA HISTOGRAM (REC.709 IRE)</span>
+              <button id="btn-refresh-scopes" class="mini-btn">Messen</button>
+            </div>
+            <div class="scope-box">
+              <canvas id="scope-hist-canvas" width="300" height="130"></canvas>
+            </div>
+          </div>
+          <div class="insp-section">
+            <div class="insp-section-hdr">RGB PARADE BALANCE</div>
+            <div class="scope-box">
+              <canvas id="scope-rgb-canvas" width="300" height="90"></canvas>
+            </div>
+          </div>
+          <div class="insp-section">
+            <div class="insp-section-hdr">EXPOSURE &amp; CLIPPING METERS</div>
+            <div class="telemetry-grid">
+              <div class="tele-card"><span class="tele-lbl">AVG LUMA</span><strong id="sc-avg-ire" class="tele-val">-- IRE</strong></div>
+              <div class="tele-card"><span class="tele-lbl">HIGHLIGHTS &gt;99</span><strong id="sc-clip-hi" class="tele-val">-- %</strong></div>
+              <div class="tele-card"><span class="tele-lbl">BLACKS &lt;1</span><strong id="sc-crush-blk" class="tele-val">-- %</strong></div>
+              <div class="tele-card"><span class="tele-lbl">RGB MEAN</span><strong id="sc-rgb-mean" class="tele-val">--</strong></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB: SPATIAL REVIEW PINS -->
+        <div id="tab-review" class="inspector-panel hidden">
+          <div class="insp-section">
+            <div class="insp-section-hdr">
+              <span>AGENT REVIEW QUEUE</span>
+              <span class="micro-lbl">Klick im Viewer = Pin</span>
+            </div>
+            <div id="comment-composer" class="composer hidden">
+              <div class="composer-meta" id="composer-meta">Pin @ 00:00:00:00</div>
+              <textarea id="comment-input" rows="3" placeholder="Anweisung für den KI-Agenten (z. B. 'Lower-Third 10 Frames früher einblenden')…"></textarea>
+              <div class="composer-actions">
+                <button id="btn-cancel-comment" class="studio-btn">Abbrechen</button>
+                <button id="btn-submit-comment" class="studio-btn accent">Pin speichern</button>
+              </div>
+            </div>
+            <div id="comments-list" class="cards-stack"></div>
+          </div>
+        </div>
+
+        <!-- TAB: DETERMINISTIC BROADCAST QC / LINTER -->
+        <div id="tab-linter" class="inspector-panel hidden">
+          <div class="insp-section">
+            <div class="insp-section-hdr">
+              <span>BROADCAST QC LINTER</span>
+              <button id="btn-run-lint" class="mini-btn">Prüfen</button>
+            </div>
+            <div id="lint-summary" class="qc-banner">Prüfung läuft…</div>
+            <div id="lint-list" class="cards-stack"></div>
+          </div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- LOWER DECK: DAVINCI MULTI-TRACK EDIT TIMELINE -->
+    <section class="timeline-deck" id="timeline-deck">
+      <div class="timeline-toolbar">
+        <div class="tl-tools-left">
+          <button class="tl-tool active" title="Auswahl-Werkzeug (A)">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><polygon points="5 3 19 12 12 13.5 9 20"/></svg>
+          </button>
+          <button class="tl-tool" title="Snapping aktiv">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 4v7a6 6 0 0 0 12 0V4"/><line x1="6" y1="7" x2="9" y2="7"/><line x1="15" y1="7" x2="18" y2="7"/></svg>
+          </button>
+          <div class="sep-v"></div>
+          <span class="tl-title" id="tl-project-label">Main Timeline</span>
+        </div>
+        <div class="tl-tools-right">
+          <span class="micro-lbl">ZOOM</span>
+          <input type="range" id="tl-zoom" class="r-range compact" min="100" max="400" step="10" value="100" />
+          <span id="tl-zoom-val" class="mono micro-lbl">100%</span>
+        </div>
       </div>
 
-      <!-- TAB 2: CHROMA-KEY INSPECTOR -->
-      <div id="tab-chroma" class="tab-panel hidden">
-        <div class="review-header">
-          <h2>GPU Chroma-Keyer (8-Pass)</h2>
-          <label class="inline-toggle">
-            <input type="checkbox" id="chroma-active-toggle" /> Live
-          </label>
+      <div class="timeline-grid">
+        <!-- LEFT FIXED TRACK HEADERS -->
+        <div class="track-headers-col">
+          <div class="ruler-corner">TIMECODE</div>
+          <div id="track-headers-list" class="track-headers-list"></div>
         </div>
 
-        <div class="chroma-row">
-          <label class="field-label">Clip / Foreground-Asset:
-            <select id="chroma-clip-select"></select>
-          </label>
-          <button id="btn-chroma-prescan" class="primary">Auto-Scan</button>
+        <!-- RIGHT SCROLLABLE TIMELINE LANES + RULER + PLAYHEAD -->
+        <div class="timeline-lanes-scroll" id="timeline-lanes-scroll">
+          <div class="timeline-lanes-inner" id="timeline-lanes-inner">
+            <div class="timecode-ruler" id="timecode-ruler"></div>
+            <div class="tracks-lanes" id="tracks-container"></div>
+            <div class="playhead" id="timeline-playhead">
+              <div class="playhead-cap"></div>
+              <div class="playhead-line"></div>
+            </div>
+          </div>
         </div>
-
-        <div class="view-modes" id="chroma-view-modes">
-          <button class="vm-btn active" data-vm="four_up">4-Up</button>
-          <button class="vm-btn" data-vm="final">Final</button>
-          <button class="vm-btn" data-vm="alpha">Alpha</button>
-          <button class="vm-btn" data-vm="status">Status</button>
-          <button class="vm-btn" data-vm="checkerboard">Schachbrett</button>
-        </div>
-
-        <div class="slider-group">
-          <label>Clip Black <span id="val-clip-black" class="mono">0.12</span>
-            <input type="range" id="sl-clip-black" min="0" max="0.8" step="0.01" value="0.12" />
-          </label>
-          <label>Clip White <span id="val-clip-white" class="mono">0.55</span>
-            <input type="range" id="sl-clip-white" min="0.2" max="1.0" step="0.01" value="0.55" />
-          </label>
-          <label>Despill Strength <span id="val-despill" class="mono">0.85</span>
-            <input type="range" id="sl-despill" min="0" max="1.5" step="0.02" value="0.85" />
-          </label>
-          <label>Edge Choke (px) <span id="val-choke" class="mono">0.0</span>
-            <input type="range" id="sl-choke" min="-2" max="2" step="0.1" value="0.0" />
-          </label>
-          <label>Light Wrap <span id="val-lightwrap" class="mono">0.20</span>
-            <input type="range" id="sl-lightwrap" min="0" max="1.0" step="0.02" value="0.20" />
-          </label>
-          <label>Soft Shadow <span id="val-shadow" class="mono">0.35</span>
-            <input type="range" id="sl-shadow" min="0" max="1.0" step="0.02" value="0.35" />
-          </label>
-        </div>
-
-        <div id="chroma-metrics-box" class="metrics-box">
-          <div>BG-Noise: <strong id="m-bg-noise">--</strong></div>
-          <div>FG-Holes: <strong id="m-fg-holes">--</strong></div>
-          <div>Edge-Spill: <strong id="m-edge-spill">--</strong></div>
-          <div>FG-Coverage: <strong id="m-fg-cov">--</strong></div>
-        </div>
-        <div class="muted" id="chroma-commit-status">Regler ziehen = 60 Hz Preview · Loslassen = 1 atomarer OCC-Patch</div>
       </div>
+    </section>
+  </div>
 
-      <!-- TAB 3: VIDEO LINTER -->
-      <div id="tab-linter" class="tab-panel hidden">
-        <div class="review-header">
-          <h2>Deterministischer Linter</h2>
-          <button id="btn-run-lint">Prüfen</button>
-        </div>
-        <div id="lint-summary" class="metrics-box">Noch nicht geprüft.</div>
-        <div id="lint-list" class="comments-list"></div>
-      </div>
-    </aside>
-  </main>
+  <!-- BOTTOM DAVINCI RESOLVE STUDIO PAGE SWITCHER BAR -->
+  <footer class="resolve-page-bar">
+    <button class="page-btn" data-page="media">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+        <rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/>
+      </svg>
+      <span>Media</span>
+    </button>
+    <button class="page-btn active" data-page="edit">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+        <rect x="2" y="4" width="20" height="5" rx="1"/><rect x="2" y="11" width="13" height="4" rx="1"/><rect x="7" y="17" width="15" height="3" rx="1"/>
+      </svg>
+      <span>Edit</span>
+    </button>
+    <button class="page-btn" data-page="keyer">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+        <circle cx="12" cy="12" r="4"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8"/>
+      </svg>
+      <span>Fusion / Keyer</span>
+    </button>
+    <button class="page-btn" data-page="color">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+        <circle cx="9.5" cy="10" r="4.5"/><circle cx="14.5" cy="10" r="4.5"/><circle cx="12" cy="14.5" r="4.5"/>
+      </svg>
+      <span>Color &amp; Scopes</span>
+    </button>
+    <button class="page-btn" data-page="qc">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+        <path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
+      </svg>
+      <span>QC &amp; Review</span>
+    </button>
+  </footer>
 
   <script type="module" src="/src/main.ts"></script>
 </body>

@@ -67,6 +67,8 @@ pub fn build_router(state: WebState, static_dist_dir: PathBuf) -> Router {
     let api = Router::new()
         .route("/api/bootstrap", get(api_bootstrap))
         .route("/api/summary", get(api_summary))
+        .route("/api/project", get(api_project_details))
+        .route("/api/scopes", get(api_scopes))
         .route("/api/frame", get(api_frame))
         .route("/api/comments", get(api_list_comments).post(api_add_comment))
         .route("/api/comments/{id}/resolve", post(api_resolve_comment))
@@ -113,6 +115,36 @@ async fn api_summary(State(st): State<WebState>, headers: HeaderMap) -> Response
         return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
     }
     Json(st.engine.project_get_summary()).into_response()
+}
+
+async fn api_project_details(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let doc = st.engine.project_snapshot();
+    Json(json!({
+        "name": doc.name,
+        "revision_id": doc.revision_id,
+        "canvas": doc.canvas,
+        "assets": doc.assets.values().collect::<Vec<_>>(),
+        "markers": doc.markers,
+        "tracks": doc.tracks,
+    }))
+    .into_response()
+}
+
+async fn api_scopes(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<FrameQuery>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    match st.engine.inspect_get_scopes(q.tick) {
+        Ok(scopes) => Json(scopes).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
