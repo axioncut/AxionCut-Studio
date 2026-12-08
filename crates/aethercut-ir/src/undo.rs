@@ -234,4 +234,109 @@ mod tests {
         let main_doc = store.checkout_branch("main").unwrap();
         assert_eq!(main_doc.tracks[0].clips.len(), 0);
     }
+
+    #[test]
+    fn move_clip_across_tracks_and_track_mute_work() {
+        let doc = ProjectDocument::new("MoveTest", CanvasSpec::default());
+        let mut store = IrStore::new(doc);
+
+        store
+            .apply_transaction(IrTransaction {
+                base_revision_id: 0,
+                reason: "setup".into(),
+                ops: vec![
+                    IrOp::AddTrack {
+                        id: "v1".into(),
+                        name: "V1".into(),
+                        kind: TrackKind::Video,
+                    },
+                    IrOp::AddTrack {
+                        id: "v2".into(),
+                        name: "V2".into(),
+                        kind: TrackKind::Video,
+                    },
+                    IrOp::AddTrack {
+                        id: "a1".into(),
+                        name: "A1".into(),
+                        kind: TrackKind::Audio,
+                    },
+                    IrOp::UpsertAsset {
+                        asset: AssetRecord {
+                            id: "a1".into(),
+                            path: "clip.mp4".into(),
+                            sha256: "abc123".into(),
+                            kind: AssetKind::Video,
+                            color_branch: ColorBranch::Camera,
+                            duration_ticks: 10 * TICKS_PER_SEC,
+                            width: Some(1920),
+                            height: Some(1080),
+                            fps: None,
+                            is_vfr: false,
+                            audio_sample_rate: None,
+                            audio_channels: None,
+                        },
+                    },
+                    IrOp::PlaceClip {
+                        track_id: "v1".into(),
+                        clip: Clip {
+                            id: "c1".into(),
+                            asset_id: "a1".into(),
+                            timeline_start: 0,
+                            duration: 2 * TICKS_PER_SEC,
+                            source_in: 0,
+                            speed: Default::default(),
+                            transform: Default::default(),
+                            blend_mode: Default::default(),
+                            fx_graph: Default::default(),
+                            audio: Default::default(),
+                            transition_in: None,
+                            transition_out: None,
+                            trigger_anchor: None,
+                        },
+                    },
+                ],
+            })
+            .unwrap();
+
+        // Cross-track move V1 -> V2 and mute V1
+        let rev2 = store
+            .apply_transaction(IrTransaction {
+                base_revision_id: 1,
+                reason: "move and mute".into(),
+                ops: vec![
+                    IrOp::MoveClip {
+                        clip_id: "c1".into(),
+                        target_track_id: Some("v2".into()),
+                        new_timeline_start: 3 * TICKS_PER_SEC,
+                    },
+                    IrOp::SetTrackMuted {
+                        track_id: "v1".into(),
+                        muted: true,
+                    },
+                ],
+            })
+            .unwrap();
+        assert!(rev2.tracks[0].muted);
+        assert_eq!(rev2.tracks[0].clips.len(), 0);
+        assert_eq!(rev2.tracks[1].clips.len(), 1);
+        assert_eq!(rev2.tracks[1].clips[0].timeline_start, 3 * TICKS_PER_SEC);
+
+        // Moving video clip onto audio track must be rejected
+        let bad = store.apply_transaction(IrTransaction {
+            base_revision_id: 2,
+            reason: "bad cross-kind move".into(),
+            ops: vec![IrOp::MoveClip {
+                clip_id: "c1".into(),
+                target_track_id: Some("a1".into()),
+                new_timeline_start: 0,
+            }],
+        });
+        assert!(matches!(bad, Err(IrError::InvalidRange(_))));
+
+        // Undo reverts both move and mute atomically
+        let undone = store.undo().unwrap();
+        assert!(!undone.tracks[0].muted);
+        assert_eq!(undone.tracks[0].clips.len(), 1);
+        assert_eq!(undone.tracks[1].clips.len(), 0);
+    }
 }

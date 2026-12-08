@@ -75,6 +75,15 @@ pub enum IrOp {
     RemoveClip {
         clip_id: String,
     },
+    MoveClip {
+        clip_id: String,
+        target_track_id: Option<String>,
+        new_timeline_start: Tick,
+    },
+    SetTrackMuted {
+        track_id: String,
+        muted: bool,
+    },
     TrimClip {
         clip_id: String,
         new_timeline_start: Option<Tick>,
@@ -226,34 +235,121 @@ pub fn apply_op(doc: &mut ProjectDocument, op: IrOp) -> Result<(), IrError> {
                 id: clip_id,
             })
         }
+        IrOp::MoveClip {
+            clip_id,
+            target_track_id,
+            new_timeline_start,
+        } => {
+            if new_timeline_start < 0 {
+                return Err(IrError::InvalidRange(
+                    "new_timeline_start must be >= 0".into(),
+                ));
+            }
+            let mut found: Option<(usize, usize)> = None;
+            for (ti, track) in doc.tracks.iter().enumerate() {
+                if let Some(ci) = track.clips.iter().position(|c| c.id == clip_id) {
+                    found = Some((ti, ci));
+                    break;
+                }
+            }
+            let (src_ti, src_ci) = found.ok_or_else(|| IrError::NotFound {
+                scope: "clip",
+                id: clip_id.clone(),
+            })?;
+            if doc.tracks[src_ti].locked {
+                return Err(IrError::TrackLocked(doc.tracks[src_ti].id.clone()));
+            }
+            let dst_ti = match target_track_id {
+                Some(ref tid) if tid != &doc.tracks[src_ti].id => {
+                    let idx = doc
+                        .tracks
+                        .iter()
+                        .position(|t| &t.id == tid)
+                        .ok_or_else(|| IrError::NotFound {
+                            scope: "track",
+                            id: tid.clone(),
+                        })?;
+                    if doc.tracks[idx].locked {
+                        return Err(IrError::TrackLocked(tid.clone()));
+                    }
+                    let src_is_audio = matches!(doc.tracks[src_ti].kind, TrackKind::Audio);
+                    let dst_is_audio = matches!(doc.tracks[idx].kind, TrackKind::Audio);
+                    if src_is_audio != dst_is_audio {
+                        return Err(IrError::InvalidRange(
+                            "cannot move clip between audio and video tracks".into(),
+                        ));
+                    }
+                    idx
+                }
+                _ => src_ti,
+            };
+
+            if dst_ti == src_ti {
+                doc.tracks[src_ti].clips[src_ci].timeline_start = new_timeline_start;
+                doc.tracks[src_ti].clips.sort_by_key(|c| c.timeline_start);
+            } else {
+                let mut clip = doc.tracks[src_ti].clips.remove(src_ci);
+                clip.timeline_start = new_timeline_start;
+                doc.tracks[dst_ti].clips.push(clip);
+                doc.tracks[dst_ti].clips.sort_by_key(|c| c.timeline_start);
+            }
+            Ok(())
+        }
+        IrOp::SetTrackMuted { track_id, muted } => {
+            let track = doc
+                .tracks
+                .iter_mut()
+                .find(|t| t.id == track_id)
+                .ok_or_else(|| IrError::NotFound {
+                    scope: "track",
+                    id: track_id.clone(),
+                })?;
+            track.muted = muted;
+            Ok(())
+        }
         IrOp::TrimClip {
             clip_id,
             new_timeline_start,
             new_duration,
             new_source_in,
         } => {
-            let (track_locked, track_id, clip) = find_clip_mut(doc, &clip_id)?;
-            if track_locked {
-                return Err(IrError::TrackLocked(track_id));
-            }
-            if let Some(s) = new_timeline_start {
-                if s < 0 {
-                    return Err(IrError::InvalidRange("timeline_start must be >= 0".into()));
+            let mut target_track_idx: Option<usize> = None;
+            for (ti, track) in doc.tracks.iter_mut().enumerate() {
+                if let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) {
+                    if track.locked {
+                        return Err(IrError::TrackLocked(track.id.clone()));
+                    }
+                    if let Some(s) = new_timeline_start {
+                        if s < 0 {
+                            return Err(IrError::InvalidRange(
+                                "timeline_start must be >= 0".into(),
+                            ));
+                        }
+                        clip.timeline_start = s;
+                    }
+                    if let Some(d) = new_duration {
+                        if d <= 0 {
+                            return Err(IrError::InvalidRange("duration must be > 0".into()));
+                        }
+                        clip.duration = d;
+                    }
+                    if let Some(si) = new_source_in {
+                        if si < 0 {
+                            return Err(IrError::InvalidRange("source_in must be >= 0".into()));
+                        }
+                        clip.source_in = si;
+                    }
+                    target_track_idx = Some(ti);
+                    break;
                 }
-                clip.timeline_start = s;
             }
-            if let Some(d) = new_duration {
-                if d <= 0 {
-                    return Err(IrError::InvalidRange("duration must be > 0".into()));
-                }
-                clip.duration = d;
-            }
-            if let Some(si) = new_source_in {
-                if si < 0 {
-                    return Err(IrError::InvalidRange("source_in must be >= 0".into()));
-                }
-                clip.source_in = si;
-            }
+            let Some(ti) = target_track_idx else {
+                return Err(IrError::NotFound {
+                    scope: "clip",
+                    id: clip_id,
+                });
+            };
+            doc.tracks[ti].clips.sort_by_key(|c| c.timeline_start);
             Ok(())
         }
         IrOp::SplitClip {

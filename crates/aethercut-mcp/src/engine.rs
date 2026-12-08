@@ -514,10 +514,315 @@ impl AetherEngine {
 
     /// Render a single frame on GPU directly into lossless QOI bytes (for Web-Inspector WS/HTTP).
     pub fn render_frame_qoi_bytes(&self, tick: Tick) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+        self.render_preview_qoi_bytes(tick, None)
+    }
+
+    /// Render a single preview frame on GPU, optionally downscaling to `max_width` (e.g. 960px
+    /// during active scrubbing/playback for 4x faster QOI encode & WebSocket transfer).
+    pub fn render_preview_qoi_bytes(
+        &self,
+        tick: Tick,
+        max_width: Option<u32>,
+    ) -> anyhow::Result<(u32, u32, Vec<u8>)> {
         let doc = self.store.lock().unwrap().snapshot_cow();
         let rgba = self.render_doc_frame_live(&doc, tick)?;
-        let qoi = encode_qoi(doc.canvas.width, doc.canvas.height, &rgba)?;
-        Ok((doc.canvas.width, doc.canvas.height, qoi))
+        let src_w = doc.canvas.width;
+        let src_h = doc.canvas.height;
+        if let Some(mw) = max_width {
+            if mw > 0 && mw < src_w {
+                let dst_w = mw.max(2) & !1;
+                let dst_h = (((src_h as u64 * dst_w as u64) / src_w.max(1) as u64) as u32)
+                    .max(2)
+                    & !1;
+                let scaled = downscale_rgba_box(&rgba, src_w, src_h, dst_w, dst_h, false);
+                let qoi = encode_qoi(dst_w, dst_h, &scaled)?;
+                return Ok((dst_w, dst_h, qoi));
+            }
+        }
+        let qoi = encode_qoi(src_w, src_h, &rgba)?;
+        Ok((src_w, src_h, qoi))
+    }
+
+    /// Render a crisp downscaled PNG thumbnail for any video or image asset at `source_tick`.
+    /// Transparent pixels (overlays, lower thirds, callouts) are composited over a subtle dark
+    /// studio checkerboard so bright graphics remain unmistakably legible on the timeline.
+    pub fn render_asset_thumbnail_png(
+        &self,
+        asset_id: &str,
+        source_tick: Tick,
+        target_w: u32,
+        target_h: u32,
+    ) -> anyhow::Result<Vec<u8>> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let asset = doc
+            .assets
+            .get(asset_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown asset_id: {asset_id}"))?;
+        if matches!(asset.kind, aethercut_ir::AssetKind::Audio) {
+            anyhow::bail!("asset '{asset_id}' is audio-only");
+        }
+        let clamped_tick = source_tick.clamp(0, asset.duration_ticks.saturating_sub(1).max(0));
+        let frame = {
+            let mut pool = self.decoder_pool.lock().unwrap();
+            let idx = self.index_store.lock().unwrap();
+            let vs = self.video_streams.lock().unwrap();
+            let v_idx = vs.get(&asset.sha256).copied().unwrap_or(0);
+            pool.decode_video_at(&asset.path, &asset.sha256, v_idx, clamped_tick, &idx)?
+        };
+        let out_w = target_w.clamp(32, 480);
+        let out_h = target_h.clamp(18, 270);
+        let thumb_rgba = downscale_rgba_box(&frame.rgba, frame.width, frame.height, out_w, out_h, true);
+        Ok(encode_png(out_w, out_h, &thumb_rgba)?)
+    }
+
+    /// Compute normalized waveform peaks (`0.0..=1.0`) for an audio (or video-with-audio) asset.
+    pub fn render_asset_waveform_peaks(
+        &self,
+        asset_id: &str,
+        bins: usize,
+    ) -> anyhow::Result<Vec<f32>> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let asset = doc
+            .assets
+            .get(asset_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown asset_id: {asset_id}"))?;
+        let audio = decode_audio_pcm_f32(&asset.path)?;
+        let bins = bins.clamp(16, 512);
+        let ch = audio.channels.max(1) as usize;
+        let total_frames = audio.samples.len() / ch;
+        if total_frames == 0 {
+            return Ok(vec![0.0; bins]);
+        }
+        let mut peaks = vec![0.0f32; bins];
+        let mut max_peak = 0.0001f32;
+        for b in 0..bins {
+            let f0 = (b * total_frames) / bins;
+            let f1 = (((b + 1) * total_frames) / bins).max(f0 + 1).min(total_frames);
+            let step = ((f1 - f0) / 256).max(1);
+            let mut p = 0.0f32;
+            let mut f = f0;
+            while f < f1 {
+                let base = f * ch;
+                for c in 0..ch {
+                    p = p.max(audio.samples[base + c].abs());
+                }
+                f += step;
+            }
+            peaks[b] = p;
+            if p > max_peak {
+                max_peak = p;
+            }
+        }
+        for p in &mut peaks {
+            *p = (*p / max_peak).clamp(0.0, 1.0);
+        }
+        Ok(peaks)
+    }
+
+    /// Move a clip to a new timeline position (and optionally a different compatible track).
+    pub fn timeline_move_clip(
+        &self,
+        clip_id: &str,
+        new_timeline_start: Tick,
+        target_track_id: Option<String>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: rev,
+                reason: format!("timeline.move_clip {clip_id}"),
+                ops: vec![IrOp::MoveClip {
+                    clip_id: clip_id.to_string(),
+                    target_track_id,
+                    new_timeline_start: new_timeline_start.max(0),
+                }],
+            },
+            false,
+        )
+    }
+
+    /// Trim a clip's start, duration, and/or source_in in 1 atomic OCC transaction.
+    pub fn timeline_trim_clip(
+        &self,
+        clip_id: &str,
+        new_timeline_start: Option<Tick>,
+        new_duration: Option<Tick>,
+        new_source_in: Option<Tick>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: rev,
+                reason: format!("timeline.trim_clip {clip_id}"),
+                ops: vec![IrOp::TrimClip {
+                    clip_id: clip_id.to_string(),
+                    new_timeline_start,
+                    new_duration,
+                    new_source_in,
+                }],
+            },
+            false,
+        )
+    }
+
+    /// Split a clip at `split_at_tick` into two clips.
+    pub fn timeline_split_clip(
+        &self,
+        clip_id: &str,
+        split_at_tick: Tick,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let mut suffix = 2u32;
+        let mut right_id = format!("{clip_id}_p{suffix}");
+        while doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .any(|c| c.id == right_id)
+        {
+            suffix += 1;
+            right_id = format!("{clip_id}_p{suffix}");
+        }
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!("timeline.split_clip {clip_id}"),
+                ops: vec![IrOp::SplitClip {
+                    clip_id: clip_id.to_string(),
+                    split_at_tick,
+                    right_clip_id: right_id,
+                }],
+            },
+            false,
+        )
+    }
+
+    /// Delete a clip from the timeline in 1 atomic OCC transaction.
+    pub fn timeline_delete_clip(&self, clip_id: &str) -> anyhow::Result<serde_json::Value> {
+        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: rev,
+                reason: format!("timeline.delete_clip {clip_id}"),
+                ops: vec![IrOp::RemoveClip {
+                    clip_id: clip_id.to_string(),
+                }],
+            },
+            false,
+        )
+    }
+
+    /// Place an existing media pool asset onto a track at `timeline_start`.
+    pub fn timeline_place_asset(
+        &self,
+        track_id: &str,
+        asset_id: &str,
+        timeline_start: Tick,
+        duration: Option<Tick>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let asset = doc
+            .assets
+            .get(asset_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown asset_id: {asset_id}"))?;
+        let dur = duration
+            .unwrap_or_else(|| {
+                if asset.duration_ticks > 0 {
+                    asset.duration_ticks.min(4 * aethercut_ir::TICKS_PER_SEC)
+                } else {
+                    3 * aethercut_ir::TICKS_PER_SEC
+                }
+            })
+            .max(aethercut_ir::TICKS_PER_MS * 100);
+        let mut idx = 1u32;
+        let mut clip_id = format!("c_{asset_id}_{idx}");
+        while doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .any(|c| c.id == clip_id)
+        {
+            idx += 1;
+            clip_id = format!("c_{asset_id}_{idx}");
+        }
+        let clip = aethercut_ir::Clip {
+            id: clip_id,
+            asset_id: asset_id.to_string(),
+            timeline_start: timeline_start.max(0),
+            duration: dur,
+            source_in: 0,
+            speed: Default::default(),
+            transform: Default::default(),
+            blend_mode: Default::default(),
+            fx_graph: Default::default(),
+            audio: Default::default(),
+            transition_in: None,
+            transition_out: None,
+            trigger_anchor: None,
+        };
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!("timeline.place_asset {asset_id} on {track_id}"),
+                ops: vec![IrOp::PlaceClip {
+                    track_id: track_id.to_string(),
+                    clip,
+                }],
+            },
+            false,
+        )
+    }
+
+    /// Mute or unmute a track in 1 atomic OCC transaction.
+    pub fn track_set_muted(&self, track_id: &str, muted: bool) -> anyhow::Result<serde_json::Value> {
+        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: rev,
+                reason: format!("track.set_muted {track_id}={muted}"),
+                ops: vec![IrOp::SetTrackMuted {
+                    track_id: track_id.to_string(),
+                    muted,
+                }],
+            },
+            false,
+        )
+    }
+
+    /// Update a clip's static 2D transform parameters (Position, Scale, Rotation, Opacity).
+    pub fn clip_set_transform_simple(
+        &self,
+        clip_id: &str,
+        pos_x: f32,
+        pos_y: f32,
+        scale_x: f32,
+        scale_y: f32,
+        rotation_deg: f32,
+        opacity: f32,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let existing = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == clip_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown clip_id: {clip_id}"))?;
+        let mut transform = existing.transform.clone();
+        transform.position = aethercut_ir::Animatable::Static([pos_x, pos_y]);
+        transform.scale = aethercut_ir::Animatable::Static([scale_x.clamp(0.05, 8.0), scale_y.clamp(0.05, 8.0)]);
+        transform.rotation_deg = aethercut_ir::Animatable::Static(rotation_deg);
+        transform.opacity = aethercut_ir::Animatable::Static(opacity.clamp(0.0, 1.0));
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!("clip.set_transform {clip_id}"),
+                ops: vec![IrOp::SetClipTransform {
+                    clip_id: clip_id.to_string(),
+                    transform,
+                }],
+            },
+            false,
+        )
     }
 
     /// Phase 2: Multi-stream VAD + GCC-PHAT + RANSAC audio sync between two registered assets.
@@ -1066,4 +1371,97 @@ impl AetherEngine {
         let _font_locks = self.gfx_native.fonts.bundle_into_project(archive_dir)?;
         collect_project_archive(&doc, archive_dir, &locale)
     }
+}
+
+/// Fast area-averaged RGBA8 downscaler for preview frames and timeline thumbnails.
+/// When `checkerboard_bg` is true, semi-/fully-transparent pixels are composited over a subtle
+/// dark studio grid so white/bright motion-graphics overlays stay clearly recognizable.
+fn downscale_rgba_box(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    checkerboard_bg: bool,
+) -> Vec<u8> {
+    let sw = src_w.max(1) as usize;
+    let sh = src_h.max(1) as usize;
+    let dw = dst_w.max(1) as usize;
+    let dh = dst_h.max(1) as usize;
+    let mut out = vec![0u8; dw * dh * 4];
+
+    // Fast path: exact 2x2 downscale without alpha compositing (1080p -> 540p draft preview)
+    if !checkerboard_bg && sw == dw * 2 && sh == dh * 2 && src.len() >= sw * sh * 4 {
+        for dy in 0..dh {
+            let sy0 = (dy * 2) * sw * 4;
+            let sy1 = (dy * 2 + 1) * sw * 4;
+            let drow = dy * dw * 4;
+            for dx in 0..dw {
+                let i00 = sy0 + (dx * 2) * 4;
+                let i10 = i00 + 4;
+                let i01 = sy1 + (dx * 2) * 4;
+                let i11 = i01 + 4;
+                let d = drow + dx * 4;
+                out[d] = ((src[i00] as u16 + src[i10] as u16 + src[i01] as u16 + src[i11] as u16 + 2) >> 2) as u8;
+                out[d + 1] = ((src[i00 + 1] as u16 + src[i10 + 1] as u16 + src[i01 + 1] as u16 + src[i11 + 1] as u16 + 2) >> 2) as u8;
+                out[d + 2] = ((src[i00 + 2] as u16 + src[i10 + 2] as u16 + src[i01 + 2] as u16 + src[i11 + 2] as u16 + 2) >> 2) as u8;
+                out[d + 3] = 255;
+            }
+        }
+        return out;
+    }
+
+    for dy in 0..dh {
+        let y0 = (dy * sh) / dh;
+        let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+        let y_step = ((y1 - y0) / 4).max(1);
+        for dx in 0..dw {
+            let x0 = (dx * sw) / dw;
+            let x1 = (((dx + 1) * sw) / dw).max(x0 + 1).min(sw);
+            let x_step = ((x1 - x0) / 4).max(1);
+
+            let (mut sr, mut sg, mut sb, mut sa, mut cnt) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            let mut sy = y0;
+            while sy < y1 {
+                let row_off = sy * sw * 4;
+                let mut sx = x0;
+                while sx < x1 {
+                    let off = row_off + sx * 4;
+                    if off + 4 <= src.len() {
+                        sr += src[off] as u32;
+                        sg += src[off + 1] as u32;
+                        sb += src[off + 2] as u32;
+                        sa += src[off + 3] as u32;
+                        cnt += 1;
+                    }
+                    sx += x_step;
+                }
+                sy += y_step;
+            }
+            let d = (dy * dw + dx) * 4;
+            if cnt == 0 {
+                out[d + 3] = 255;
+                continue;
+            }
+            let r = sr / cnt;
+            let g = sg / cnt;
+            let b = sb / cnt;
+            let a = sa / cnt;
+            if checkerboard_bg && a < 255 {
+                let dark = ((dx / 8) ^ (dy / 8)) & 1 == 0;
+                let (br, bg, bb) = if dark { (24u32, 28u32, 36u32) } else { (34u32, 39u32, 50u32) };
+                let inv_a = 255 - a;
+                out[d] = ((r * a + br * inv_a) / 255) as u8;
+                out[d + 1] = ((g * a + bg * inv_a) / 255) as u8;
+                out[d + 2] = ((b * a + bb * inv_a) / 255) as u8;
+                out[d + 3] = 255;
+            } else {
+                out[d] = r as u8;
+                out[d + 1] = g as u8;
+                out[d + 2] = b as u8;
+                out[d + 3] = if checkerboard_bg { 255 } else { a as u8 };
+            }
+        }
+    }
+    out
 }

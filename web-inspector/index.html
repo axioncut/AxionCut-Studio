@@ -27,6 +27,19 @@
 
     <div class="topbar-right">
       <div class="control-group">
+        <button id="btn-undo" class="icon-btn" title="Rückgängig (Ctrl+Z)">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>
+          </svg>
+        </button>
+        <button id="btn-redo" class="icon-btn" title="Wiederholen (Ctrl+Y)">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/>
+          </svg>
+        </button>
+      </div>
+      <div class="sep-v"></div>
+      <div class="control-group">
         <span class="micro-lbl">BRANCH</span>
         <select id="branch-select" class="studio-select"></select>
       </div>
@@ -115,7 +128,7 @@
         <!-- VIEWER JOG SCRUBBER + RESOLVE TRANSPORT CONTROLS -->
         <div class="viewer-footer">
           <div class="jog-wrap">
-            <input type="range" id="scrubber" class="resolve-jog" min="0" max="1000" value="0" />
+            <input type="range" id="scrubber" class="resolve-jog" min="0" max="299" step="1" value="0" />
           </div>
           <div class="transport-bar">
             <div class="transport-left">
@@ -172,7 +185,7 @@
         <div id="tab-video" class="inspector-panel">
           <div class="insp-section">
             <div class="insp-section-hdr">CLIP METADATA</div>
-            <div id="clip-inspector-empty" class="empty-hint">Klicke einen Clip in der Timeline, um Transform, FX-Graph und Medien-Details zu inspizieren.</div>
+            <div id="clip-inspector-empty" class="empty-hint">Klicke einen Clip in der Timeline, um Transform, Timing und FX-Details zu bearbeiten.</div>
             <div id="clip-inspector-body" class="kv-grid hidden">
               <span class="k">Clip ID</span><span id="ci-id" class="v mono">--</span>
               <span class="k">Asset</span><span id="ci-asset" class="v mono">--</span>
@@ -183,12 +196,27 @@
             </div>
           </div>
 
-          <div class="insp-section">
-            <div class="insp-section-hdr">TRANSFORM (READOUT)</div>
-            <div class="kv-grid">
-              <span class="k">Position X / Y</span><span id="ci-pos" class="v mono">0.0 , 0.0 px</span>
-              <span class="k">Zoom X / Y</span><span id="ci-scale" class="v mono">1.000 × 1.000</span>
-              <span class="k">Opacity</span><span id="ci-opacity" class="v mono">100.0%</span>
+          <div class="insp-section" id="transform-editor-section">
+            <div class="insp-section-hdr">
+              <span>TRANSFORM</span>
+              <button id="btn-reset-transform" class="mini-btn" title="Transform zurücksetzen">Reset</button>
+            </div>
+            <div id="ci-transform-note" class="micro-status hidden">Keyframed — Bearbeiten ersetzt Keyframes durch statischen Wert.</div>
+            <div class="transform-grid">
+              <label class="t-lbl">Pos X (px)</label>
+              <input type="number" id="in-pos-x" class="studio-num" step="5" value="0" disabled />
+              <label class="t-lbl">Pos Y (px)</label>
+              <input type="number" id="in-pos-y" class="studio-num" step="5" value="0" disabled />
+              <label class="t-lbl">Zoom X</label>
+              <input type="number" id="in-scale-x" class="studio-num" step="0.05" min="0.05" max="8" value="1" disabled />
+              <label class="t-lbl">Zoom Y</label>
+              <input type="number" id="in-scale-y" class="studio-num" step="0.05" min="0.05" max="8" value="1" disabled />
+              <label class="t-lbl">Rotation (°)</label>
+              <input type="number" id="in-rot" class="studio-num" step="1" min="-360" max="360" value="0" disabled />
+              <label class="t-lbl">Opacity (%)</label>
+              <input type="number" id="in-opacity" class="studio-num" step="5" min="0" max="100" value="100" disabled />
+            </div>
+            <div class="kv-grid" style="margin-top:4px">
               <span class="k">Blend Mode</span><span id="ci-blend" class="v">Normal</span>
             </div>
           </div>
@@ -338,14 +366,25 @@
     <section class="timeline-deck" id="timeline-deck">
       <div class="timeline-toolbar">
         <div class="tl-tools-left">
-          <button class="tl-tool active" title="Auswahl-Werkzeug (A)">
+          <button id="tl-tool-select" class="tl-tool active" title="Auswahl- &amp; Verschiebe-Werkzeug (A)">
             <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><polygon points="5 3 19 12 12 13.5 9 20"/></svg>
           </button>
-          <button class="tl-tool" title="Snapping aktiv">
+          <button id="tl-tool-blade" class="tl-tool" title="Rasierklinge / Clip schneiden (B)">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/>
+            </svg>
+          </button>
+          <button id="tl-tool-snap" class="tl-tool active" title="Magnetisches Snapping umschalten (N)">
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 4v7a6 6 0 0 0 12 0V4"/><line x1="6" y1="7" x2="9" y2="7"/><line x1="15" y1="7" x2="18" y2="7"/></svg>
+          </button>
+          <button id="tl-btn-delete" class="tl-tool" title="Ausgewählten Clip löschen (Entf)">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/>
+            </svg>
           </button>
           <div class="sep-v"></div>
           <span class="tl-title" id="tl-project-label">Main Timeline</span>
+          <span id="tl-status-hint" class="tl-hint">Clip ziehen = Verschieben · Rand ziehen = Trimmen · Ruler = Scrubben</span>
         </div>
         <div class="tl-tools-right">
           <span class="micro-lbl">ZOOM</span>
@@ -366,8 +405,9 @@
           <div class="timeline-lanes-inner" id="timeline-lanes-inner">
             <div class="timecode-ruler" id="timecode-ruler"></div>
             <div class="tracks-lanes" id="tracks-container"></div>
+            <div class="snap-guide hidden" id="snap-guide"></div>
             <div class="playhead" id="timeline-playhead">
-              <div class="playhead-cap"></div>
+              <div class="playhead-cap" id="playhead-cap" title="Playhead ziehen"></div>
               <div class="playhead-line"></div>
             </div>
           </div>
@@ -375,6 +415,9 @@
       </div>
     </section>
   </div>
+
+  <!-- FLOATING TIMELINE DRAG HUD -->
+  <div id="drag-hud" class="drag-hud hidden"></div>
 
   <!-- BOTTOM DAVINCI RESOLVE STUDIO PAGE SWITCHER BAR -->
   <footer class="resolve-page-bar">

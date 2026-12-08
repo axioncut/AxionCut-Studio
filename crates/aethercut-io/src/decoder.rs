@@ -36,6 +36,7 @@ struct OpenVideoDecoder {
     decoder: ffmpeg_next::decoder::Video,
     scaler: Option<SwsContext>,
     last_frame: Option<DecodedVideoFrame>,
+    at_eof: bool,
 }
 
 impl OpenVideoDecoder {
@@ -59,6 +60,7 @@ impl OpenVideoDecoder {
             decoder,
             scaler: None,
             last_frame: None,
+            at_eof: false,
         })
     }
 
@@ -70,21 +72,24 @@ impl OpenVideoDecoder {
             }
         }
 
-        // Decide whether we can decode forward sequentially or must seek back to keyframe
-        let need_seek = match &self.last_frame {
-            Some(last) => {
-                // Seek if target is earlier than current OR jumps past a newer keyframe
-                target_pts_tick < last.pts_tick || seek_keyframe_tick > last.pts_tick
-            }
-            None => seek_keyframe_tick > 0,
-        };
+        // Decide whether we can decode forward sequentially or must seek back to keyframe.
+        // Always seek + flush if the decoder previously drained at EOF!
+        let need_seek = self.at_eof
+            || match &self.last_frame {
+                Some(last) => {
+                    // Seek if target is earlier than current OR jumps past a newer keyframe
+                    target_pts_tick < last.pts_tick || seek_keyframe_tick > last.pts_tick
+                }
+                None => seek_keyframe_tick > 0,
+            };
 
         if need_seek {
             // Convert seek_keyframe_tick -> AV_TIME_BASE (microseconds) for ictx.seek
-            let seek_us = aethercut_ir::ticks_to_micros(seek_keyframe_tick);
+            let seek_us = aethercut_ir::ticks_to_micros(seek_keyframe_tick).max(0);
             let _ = self.ictx.seek(seek_us, ..seek_us.saturating_add(1));
             self.decoder.flush();
             self.last_frame = None;
+            self.at_eof = false;
         }
 
         let mut decoded = ffmpeg_next::util::frame::video::Video::empty();
@@ -122,6 +127,7 @@ impl OpenVideoDecoder {
         }
 
         // Flush remaining delayed frames at EOF
+        self.at_eof = true;
         let _ = self.decoder.send_eof();
         while self.decoder.receive_frame(&mut decoded).is_ok() {
             let raw_pts = decoded.pts().or_else(|| decoded.timestamp()).unwrap_or(0);
@@ -196,7 +202,7 @@ unsafe impl Send for DecoderPool {}
 impl DecoderPool {
     pub fn new(max_open: usize) -> Self {
         let cap = NonZeroUsize::new(max_open.max(1)).unwrap();
-        let still_cap = NonZeroUsize::new(16).unwrap();
+        let still_cap = NonZeroUsize::new(64).unwrap();
         Self {
             cache: LruCache::new(cap),
             still_cache: LruCache::new(still_cap),
