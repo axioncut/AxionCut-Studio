@@ -40,7 +40,7 @@
 | `d69023e` | **Session Handoff** | `README.md` aktualisiert und `HANDOFF.md` für nahtlose Session-Übergabe angelegt |
 | `edb8aa4` | **Studio UI v2 + Release** | Interaktives Timeline-Editing (Drag&Drop-Move, Cross-Track, Left/Right-Trim, Blade-Split, Delete, Magnetic Snap, Track Mute/Solo, Transform-Editor, Undo/Redo), Filmstrip-Minibilder (`/api/thumbnail`) & Audio-Wellenformen (`/api/waveform`), synchronisierter Frame-Scrubber & Latest-Seek-Coalescing im WS-Server, FFmpeg-EOF-Decoder-Fix (`at_eof`), `IrOp::MoveClip` + `IrOp::SetTrackMuted` inkl. Unit-Test (**40/40 Tests grün**) & optimierter Release-Build (~`70 ms` Frame-Latenz) |
 | `fc40988` | **Studio UI v3 (Audio, Tracks, Color Wheels, Node-Graph, Deliver)** | Synchronisierte 48-kHz-WebAudio-Wiedergabe (`/api/audio/mix` + Master-Mute/Volume/VU-Meter), `+ Video-Spur` / `+ Audio-Spur` & Spur-Löschung (`/api/track/add`, `/api/track/delete`), Medien-Upload & Drag&Drop auf Spuren (`/api/media/upload`, `/api/media/import_path`), Live-GPU-Color-Grading (`shaders/vfx/color_grade.wgsl` im `GpuCompositor`) mit interaktiven **3-Wege Color Wheels** (Lift/Gamma/Gain + Exposure/Contrast/Saturation/Temp/Tint, `/api/color/preview` & `/api/color/commit`), visueller **Fusion FX Node-Graph** (`/api/fx/toggle`, `/api/fx/remove`), **Deliver-Page** mit asynchronem MP4-Export, Live-Fortschrittsbalken, Abbrechen & Download (`/api/export/*`) (**42/42 Tests grün**) |
-| *aktuell* | **Admin & KI-Konfigurations-Center** | Vollbild-Adminbereich (`web-inspector/src/admin.ts` + `crates/aethercut-daemon/src/admin_config.rs`, gitignored `aethercut.admin.json`): Verwaltung lokaler (Whisper, Silero, DeepFilterNet, Ollama, LM Studio, GGUF/ONNX) & Cloud-KI-Provider (Gemini, OpenAI, Anthropic, OpenRouter, Deepgram, ElevenLabs, Custom) inkl. Secret-Masking, Env-Var-Prüfung & Live-Verbindungstest (`/api/admin/test_provider`), 6-Rollen-Aufgaben-Routing, Hardware/GPU/Vorschau-Tuning, Broadcast-Standards (Rec.709, LUFS, Auto-Duck, QC) sowie DSGVO-Offline-Modus („Nur lokale KI“) & `--strict-commercial-licenses` (**44/44 Tests grün**) |
+| `9d8982f` | **Admin & KI-Konfigurations-Center** | Vollbild-Adminbereich (`web-inspector/src/admin.ts` + `crates/aethercut-daemon/src/admin_config.rs`, gitignored `aethercut.admin.json`): Verwaltung lokaler (Whisper, Silero, DeepFilterNet, Ollama, LM Studio, GGUF/ONNX) & Cloud-KI-Provider (Gemini, OpenAI, Anthropic, OpenRouter, Deepgram, ElevenLabs, Custom) inkl. Secret-Masking, Env-Var-Prüfung & Live-Verbindungstest (`/api/admin/test_provider`), 6-Rollen-Aufgaben-Routing, Hardware/GPU/Vorschau-Tuning, Broadcast-Standards (Rec.709, LUFS, Auto-Duck, QC) sowie DSGVO-Offline-Modus („Nur lokale KI“) & `--strict-commercial-licenses` (**44/44 Tests grün**) |
 
 ---
 
@@ -67,14 +67,15 @@
 
 ## 5. Sinnvolle nächste Schritte für die neue Session (Backlog)
 Je nach Benutzerziel kann die neue Session direkt hier ansetzen:
-1. **DaVinci Resolve UI v3 (Color Wheels, Node-Graph, Deliver & Audio-Playback):**
-   - Interaktive **3-Wege Color Wheels** (Lift / Gamma / Gain + Live-GPU-Vorschau über `shaders/vfx/color_grade.wgsl`) auf der *Color & Scopes*-Page.
-   - Visueller **Node-Graph** auf der *Fusion / Keyer*-Page & direkter **Export-Dialog** (*Deliver*-Page mit Live-Fortschrittsbalken).
-   - Optional Live-WebAudio-Playback synchron zum Video-Transport.
-2. **Echte lokale KI-Modelle (kommerziell lizenzsauber):**
-   - Optional Download kommerziell sauberer Modellgewichte (`whisper-large-v3-turbo-q5_0` MIT mit `--features whisper`, `DeepFilterNet 3` MIT/Apache-2.0 ONNX, `chrome-headless-shell` nach `third_party/chromium/`).
+1. **Echte KI-Ausführung über das Admin-Routing & lokale Modell-Downloads:**
+   - Direkter **1-Klick-Downloader** im Admin-Center für kommerziell lizenzsaubere lokale Modelle (`whisper-large-v3-turbo-q5_0` MIT mit `--features whisper`, `silero_vad.onnx`, `DeepFilterNet 3`, `chrome-headless-shell` nach `third_party/chromium/`).
+   - **KI-Regie-Assistent / Auto-Schnitt-Panel** im Web-Inspector, das direkt das im Admin-Center gewählte LLM/STT-Routing (Ollama lokal oder Gemini/OpenAI/Anthropic Cloud) anspricht und Schnittbefehle über `AetherEngine` ausführt.
+2. **Studio UI v4 (Fairlight Audio-Mixer, Übergänge & Projekt-Manager):**
+   - **Projekt-Manager** im Web-Inspector (*Neues Projekt*, *Projekt öffnen*, *Speichern unter* inkl. Anwendung der Broadcast-Defaults aus dem Admin-Center).
+   - **Fairlight-Style Audio-Mixer** (Bus-Fader für Voice/Music/SFX, Live-LUFS-Anzeige, 1-Klick Broadcast-Mastering).
+   - **Übergangs- & Keyframe-Editor** (CrossDissolve / DipToColor / Wipe direkt zwischen Clips per Drag&Drop).
 3. **Praxis-Produktion mit echten Rohdaten des Benutzers:**
-   - Echte Greenscreen-Aufnahmen, PowerPoint/PDF-Folien und Screencasts des Benutzers direkt über AetherCut (CLI/MCP + Firefox Studio Inspector) schneiden und rendern.
+   - Echte Videos/Audio/Overlays des Benutzers (z. B. aus `HÜ05/` oder eigene Greenscreen-/Folien-/Screencast-Aufnahmen) direkt in AetherCut schneiden, graden, mastern und als 1080p30 MP4 exportieren.
 
 ---
 
@@ -86,5 +87,5 @@ Wichtig:
 - Standard-Browser: immer Mozilla Firefox
 - Windows PowerShell 5.1 (kein && / ||) und immer den FFmpeg-PATH-Präfix aus HANDOFF.md für Cargo-Befehle verwenden.
 
-Nächste Aufgabe: <hier dein nächstes Ziel eintragen, z. B. "Erweitere das DaVinci-Resolve-UI um Drag&Drop-Timeline-Editing, Color Wheels und eine Deliver-Export-Page" oder "Schneide mein echtes Video aus Ordner X">.
+Nächste Aufgabe: <hier dein nächstes Ziel eintragen, z. B. "Verbinde das Admin-KI-Routing mit einem Live-KI-Regie-Chat & 1-Klick-Modell-Download" oder "Baue Projekt-Manager & Fairlight-Audio-Mixer (Studio UI v4)" oder "Schneide mein Video aus Ordner HÜ05">.
 ```
