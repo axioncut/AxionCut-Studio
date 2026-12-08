@@ -170,11 +170,28 @@ pub fn probe_and_index(
         vfr_analysis = Some(analysis);
     }
 
-    let kind = if video_stream_idx.is_some() {
+    let is_still_image = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff"
+            )
+        })
+        .unwrap_or(false);
+
+    let kind = if is_still_image {
+        AssetKind::Image
+    } else if video_stream_idx.is_some() {
         AssetKind::Video
     } else {
         AssetKind::Audio
     };
+
+    if is_still_image && duration_ticks < aethercut_ir::TICKS_PER_SEC {
+        duration_ticks = 5 * aethercut_ir::TICKS_PER_SEC;
+    }
 
     let asset = AssetRecord {
         id: asset_id.into(),

@@ -1,6 +1,7 @@
 //! Linear Rec.709 Premultiplied GPU Compositor (Rgba16Float) + QOI/PNG + Contact Sheet + Benchmark.
 
 use crate::context::{GpuContext, GpuError, GpuPhase};
+use crate::vfx::{ColorGradeParams, WGSL_COLOR_GRADE};
 use aethercut_ir::BlendMode;
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,22 @@ struct LayerUniforms {
     _pad1: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct GradeUniforms {
+    exposure_ev: f32,
+    contrast: f32,
+    pivot: f32,
+    saturation: f32,
+    temperature: f32,
+    tint: f32,
+    _pad0: f32,
+    _pad1: f32,
+    lift: [f32; 4],
+    gamma: [f32; 4],
+    gain: [f32; 4],
+}
+
 /// One compositing layer ready for GPU upload and Linear Premultiplied blending.
 pub struct CompositeLayer<'a> {
     pub width: u32,
@@ -39,6 +56,7 @@ pub struct CompositeLayer<'a> {
     pub crop: [f32; 4],
     pub opacity: f32,
     pub blend_mode: BlendMode,
+    pub color_grade: Option<ColorGradeParams>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +72,7 @@ pub struct BenchmarkResult {
 pub struct GpuCompositor {
     pub ctx: GpuContext,
     pipe_to_linear: wgpu::ComputePipeline,
+    pipe_color_grade: wgpu::ComputePipeline,
     pipe_blend: wgpu::ComputePipeline,
     pipe_to_srgb: wgpu::ComputePipeline,
     sampler: wgpu::Sampler,
@@ -77,6 +96,7 @@ impl GpuCompositor {
         };
 
         let pipe_to_linear = make_pipe("rgba_to_linear", WGSL_RGBA_TO_LINEAR);
+        let pipe_color_grade = make_pipe("color_grade", WGSL_COLOR_GRADE);
         let pipe_blend = make_pipe("transform_blend", WGSL_TRANSFORM_BLEND);
         let pipe_to_srgb = make_pipe("linear_to_srgb", WGSL_LINEAR_TO_SRGB);
 
@@ -92,6 +112,7 @@ impl GpuCompositor {
         Self {
             ctx,
             pipe_to_linear,
+            pipe_color_grade,
             pipe_blend,
             pipe_to_srgb,
             sampler,
@@ -264,6 +285,79 @@ impl GpuCompositor {
                 cpass.dispatch_workgroups(layer.width.div_ceil(16), layer.height.div_ceil(16), 1);
             }
 
+            // Optional Pass 1.5: Primary Color Grading in Linear Rec.709 (Lift/Gamma/Gain/Exposure/Temp/Tint)
+            let blend_src_view = if let Some(ref grade) = layer.color_grade {
+                let graded_lin = dev.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("layer_graded_lin_f16"),
+                    size: wgpu::Extent3d {
+                        width: layer.width,
+                        height: layer.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::STORAGE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let graded_view = graded_lin.create_view(&Default::default());
+                let g_uni = GradeUniforms {
+                    exposure_ev: grade.exposure_ev,
+                    contrast: grade.contrast,
+                    pivot: grade.pivot,
+                    saturation: grade.saturation,
+                    temperature: grade.temperature,
+                    tint: grade.tint,
+                    _pad0: 0.0,
+                    _pad1: 0.0,
+                    lift: [grade.lift[0], grade.lift[1], grade.lift[2], 0.0],
+                    gamma: [grade.gamma[0], grade.gamma[1], grade.gamma[2], 1.0],
+                    gain: [grade.gain[0], grade.gain[1], grade.gain[2], 1.0],
+                };
+                let g_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("grade_uniform_buf"),
+                    size: std::mem::size_of::<GradeUniforms>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                queue.write_buffer(&g_buf, 0, bytemuck::bytes_of(&g_uni));
+                let bg_grade = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bg_color_grade"),
+                    layout: &self.pipe_color_grade.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&src_lin_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&graded_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: g_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+                {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("pass_color_grade"),
+                        timestamp_writes: None,
+                    });
+                    cpass.set_pipeline(&self.pipe_color_grade);
+                    cpass.set_bind_group(0, &bg_grade, &[]);
+                    cpass.dispatch_workgroups(layer.width.div_ceil(16), layer.height.div_ceil(16), 1);
+                }
+                _keep_alive_textures.push(graded_lin);
+                _keep_alive_buffers.push(g_buf);
+                graded_view
+            } else {
+                src_lin_view
+            };
+
             // Pass 2: Transform + Crop + Linear Premultiplied Blend over canvas_a -> canvas_b
             let rad = layer.rotation_deg.to_radians();
             let mode_u32 = match layer.blend_mode {
@@ -309,7 +403,7 @@ impl GpuCompositor {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&src_lin_view),
+                        resource: wgpu::BindingResource::TextureView(&blend_src_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -461,6 +555,7 @@ impl GpuCompositor {
                 crop: [0.0; 4],
                 opacity: 1.0,
                 blend_mode: BlendMode::Normal,
+                color_grade: None,
             },
             CompositeLayer {
                 width: w,
@@ -473,6 +568,7 @@ impl GpuCompositor {
                 crop: [0.0; 4],
                 opacity: 0.85,
                 blend_mode: BlendMode::Normal,
+                color_grade: None,
             },
         ];
 
@@ -674,10 +770,36 @@ mod tests {
                     crop: [0.0; 4],
                     opacity: 1.0,
                     blend_mode: BlendMode::Normal,
+                    color_grade: None,
                 }],
             )
             .unwrap();
         assert_eq!(&out[0..4], &[255, 255, 255, 255]);
+
+        // Verify live GPU color_grade.wgsl pass shifts RGB gain accurately
+        let mid_gray = vec![128u8; 64 * 64 * 4];
+        let mut warm_grade = ColorGradeParams::default();
+        warm_grade.gain = [1.5, 1.0, 0.6];
+        let graded = comp
+            .render_layers(
+                64,
+                64,
+                &[CompositeLayer {
+                    width: 64,
+                    height: 64,
+                    rgba8: &mid_gray,
+                    pos_px: [0.0, 0.0],
+                    scale: [1.0, 1.0],
+                    rotation_deg: 0.0,
+                    anchor: [0.5, 0.5],
+                    crop: [0.0; 4],
+                    opacity: 1.0,
+                    blend_mode: BlendMode::Normal,
+                    color_grade: Some(warm_grade),
+                }],
+            )
+            .unwrap();
+        assert!(graded[0] > graded[1] && graded[1] > graded[2], "warm grade did not shift R > G > B: {:?}", &graded[0..4]);
 
         // Run 10-frame 1080p micro-benchmark on real GTX 1660 Ti!
         let bench = comp.run_microbenchmark_10_frames().unwrap();

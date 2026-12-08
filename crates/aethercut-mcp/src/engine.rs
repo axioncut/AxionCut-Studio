@@ -8,8 +8,9 @@ use aethercut_audio::{
 use aethercut_gfx_native::{NativeGfxEngine, NativeOverlayTemplate};
 use aethercut_gfx_web::{OfflineSandboxConfig, WebGfxBridge, WebTemplateSpec};
 use aethercut_gpu::{
-    BenchmarkResult, ColorScopesReport, GpuAdapterInfo, GpuCompositor, GpuContext, VramArbiter,
-    build_contact_sheet, compute_color_scopes, encode_png, encode_qoi, render_timeline_frame_with_fx,
+    BenchmarkResult, ColorGradeParams, ColorScopesReport, GpuAdapterInfo, GpuCompositor, GpuContext,
+    VramArbiter, build_contact_sheet, compute_color_scopes, encode_png, encode_qoi,
+    render_timeline_frame_with_fx,
 };
 use aethercut_keyer::{
     AlphaBoundingBox, ChromaDiagMetrics, ChromaKeyParams, DiagViewMode, GpuChromaKeyer,
@@ -96,6 +97,7 @@ pub struct AetherEngine {
     model_manager: ModelManager,
     decoder_pool: Mutex<DecoderPool>,
     video_streams: Mutex<HashMap<String, i32>>,
+    audio_source_cache: Mutex<HashMap<String, SourceAudio>>,
     compositor: Arc<GpuCompositor>,
     keyer: Arc<GpuChromaKeyer>,
     gfx_native: Arc<NativeGfxEngine>,
@@ -132,6 +134,7 @@ impl AetherEngine {
             model_manager: ModelManager::new("third_party/models", true),
             decoder_pool: Mutex::new(DecoderPool::new(4)),
             video_streams: Mutex::new(HashMap::new()),
+            audio_source_cache: Mutex::new(HashMap::new()),
             compositor,
             keyer,
             gfx_native,
@@ -218,6 +221,14 @@ impl AetherEngine {
 
     pub fn project_snapshot(&self) -> Arc<ProjectDocument> {
         self.store.lock().unwrap().snapshot_cow()
+    }
+
+    pub fn project_dir(&self) -> Option<PathBuf> {
+        self.project_path
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
     }
 
     pub fn project_apply_patch(
@@ -495,6 +506,135 @@ impl AetherEngine {
         Ok(info)
     }
 
+    /// Asynchronously export the active timeline CoW snapshot into a Rec.709 MP4 with live
+    /// per-frame progress updates and cancellation support (used by Studio Deliver Page).
+    pub fn export_video_async(
+        self: &Arc<Self>,
+        out_path: PathBuf,
+        video_bitrate: u64,
+        audio_bitrate: u64,
+    ) -> anyhow::Result<ExportJobInfo> {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let total_ticks = doc.total_duration_ticks();
+        let tpf = doc.canvas.fps.ticks_per_frame()?;
+        let total_frames = ((total_ticks + tpf - 1) / tpf).max(1) as u64;
+        let job_id = Uuid::new_v4().to_string();
+
+        let initial = ExportJobInfo {
+            job_id: job_id.clone(),
+            state: JobState::Working,
+            progress_frames: 0,
+            total_frames,
+            output_path: out_path.to_string_lossy().into_owned(),
+            encoders: None,
+            audio_report: None,
+            elapsed_ms: 0.0,
+            error: None,
+        };
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.jobs
+            .lock()
+            .unwrap()
+            .insert(job_id.clone(), initial.clone());
+        self.cancel_flags
+            .lock()
+            .unwrap()
+            .insert(job_id.clone(), cancel_flag.clone());
+
+        let eng = Arc::clone(self);
+        let jid = job_id.clone();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let run = || -> anyhow::Result<(SelectedEncoders, AudioMixReport)> {
+                let mut audio_sources: HashMap<String, SourceAudio> = HashMap::new();
+                for (aid, asset) in &doc.assets {
+                    if asset.audio_sample_rate.is_some()
+                        || matches!(
+                            asset.kind,
+                            aethercut_ir::AssetKind::Audio | aethercut_ir::AssetKind::Video
+                        )
+                    {
+                        if let Ok(buf) = decode_audio_pcm_f32(&asset.path) {
+                            audio_sources.insert(
+                                aid.clone(),
+                                SourceAudio {
+                                    sample_rate: buf.sample_rate,
+                                    stereo_f32: buf.samples,
+                                },
+                            );
+                        }
+                    }
+                }
+                let (mixed_audio, audio_report) = render_timeline_audio(&doc, &audio_sources)?;
+                let cfg = ExportConfig {
+                    width: doc.canvas.width,
+                    height: doc.canvas.height,
+                    fps: doc.canvas.fps,
+                    video_bitrate: video_bitrate.clamp(1_000_000, 60_000_000) as usize,
+                    audio_sample_rate: doc.canvas.audio_sample_rate,
+                    audio_bitrate: audio_bitrate.clamp(96_000, 512_000) as usize,
+                };
+                let mut exporter = Mp4Exporter::create(&out_path, &cfg)?;
+
+                for f in 0..total_frames {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        anyhow::bail!("__CANCELLED__");
+                    }
+                    let tick = doc.canvas.fps.frame_to_ticks(f as i64)?;
+                    let rgba = eng.render_doc_frame_live(&doc, tick)?;
+                    exporter.write_video_rgba8(&rgba)?;
+                    if let Some(info) = eng.jobs.lock().unwrap().get_mut(&jid) {
+                        info.progress_frames = f + 1;
+                        info.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    }
+                }
+                if cancel_flag.load(Ordering::SeqCst) {
+                    anyhow::bail!("__CANCELLED__");
+                }
+                if !mixed_audio.is_empty() {
+                    exporter.write_audio_stereo_f32(&mixed_audio)?;
+                }
+                let encoders = exporter.finish()?;
+                Ok((encoders, audio_report))
+            };
+
+            match run() {
+                Ok((encoders, audio_report)) => {
+                    if let Some(info) = eng.jobs.lock().unwrap().get_mut(&jid) {
+                        info.state = JobState::Completed;
+                        info.progress_frames = total_frames;
+                        info.encoders = Some(encoders);
+                        info.audio_report = Some(audio_report);
+                        info.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let cancelled = msg == "__CANCELLED__" || cancel_flag.load(Ordering::SeqCst);
+                    if let Some(info) = eng.jobs.lock().unwrap().get_mut(&jid) {
+                        info.state = if cancelled {
+                            JobState::Cancelled
+                        } else {
+                            JobState::Failed
+                        };
+                        info.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        info.error = if cancelled { None } else { Some(msg) };
+                    }
+                    if cancelled {
+                        let _ = std::fs::remove_file(&out_path);
+                    }
+                }
+            }
+        });
+
+        Ok(initial)
+    }
+
     pub fn job_status(&self, job_id: &str) -> Option<ExportJobInfo> {
         self.jobs.lock().unwrap().get(job_id).cloned()
     }
@@ -728,9 +868,9 @@ impl AetherEngine {
         let dur = duration
             .unwrap_or_else(|| {
                 if asset.duration_ticks > 0 {
-                    asset.duration_ticks.min(4 * aethercut_ir::TICKS_PER_SEC)
+                    asset.duration_ticks
                 } else {
-                    3 * aethercut_ir::TICKS_PER_SEC
+                    5 * aethercut_ir::TICKS_PER_SEC
                 }
             })
             .max(aethercut_ir::TICKS_PER_MS * 100);
@@ -787,6 +927,191 @@ impl AetherEngine {
             },
             false,
         )
+    }
+
+    /// Add a new video or audio track to the active timeline in 1 atomic OCC transaction.
+    pub fn track_add(
+        &self,
+        kind: aethercut_ir::TrackKind,
+        name: Option<String>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let is_audio = matches!(kind, aethercut_ir::TrackKind::Audio);
+        let group_count = doc
+            .tracks
+            .iter()
+            .filter(|t| matches!(t.kind, aethercut_ir::TrackKind::Audio) == is_audio)
+            .count();
+        let prefix = if is_audio { "a" } else { "v" };
+        let mut idx = group_count + 1;
+        let mut track_id = format!("{prefix}{idx}");
+        while doc.tracks.iter().any(|t| t.id == track_id) {
+            idx += 1;
+            track_id = format!("{prefix}{idx}");
+        }
+        let final_name = name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if is_audio {
+                    format!("Audio {idx}")
+                } else {
+                    format!("Video {idx}")
+                }
+            });
+        let summary = self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!("track.add {track_id} ({final_name})"),
+                ops: vec![IrOp::AddTrack {
+                    id: track_id.clone(),
+                    name: final_name.clone(),
+                    kind,
+                }],
+            },
+            false,
+        )?;
+        Ok(serde_json::json!({
+            "track_id": track_id,
+            "name": final_name,
+            "kind": kind,
+            "summary": summary
+        }))
+    }
+
+    /// Remove a track (and its clips) from the active timeline in 1 atomic OCC transaction.
+    pub fn track_remove(&self, track_id: &str) -> anyhow::Result<serde_json::Value> {
+        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: rev,
+                reason: format!("track.remove {track_id}"),
+                ops: vec![IrOp::RemoveTrack {
+                    track_id: track_id.to_string(),
+                }],
+            },
+            false,
+        )
+    }
+
+    /// Probe & import a local media file with an automatically generated unique `asset_id`.
+    pub fn media_import_auto(
+        &self,
+        path: &Path,
+        color_branch: Option<ColorBranch>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let raw_stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("media");
+        let clean: String = raw_stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('_')
+            .to_string();
+        let base = if clean.is_empty() {
+            "a_media".to_string()
+        } else {
+            format!("a_{}", &clean[..clean.len().min(28)])
+        };
+        let mut asset_id = base.clone();
+        let mut n = 2u32;
+        while doc.assets.contains_key(&asset_id) {
+            asset_id = format!("{base}_{n}");
+            n += 1;
+        }
+        let branch = color_branch.unwrap_or_else(|| {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp") {
+                ColorBranch::Graphics
+            } else {
+                ColorBranch::Camera
+            }
+        });
+        let imported = self.media_import(path, &asset_id, branch)?;
+        Ok(serde_json::json!({
+            "asset_id": asset_id,
+            "probed": imported["probed"],
+            "project_revision": imported["project_revision"]
+        }))
+    }
+
+    /// Mix all active (unmuted) audio clips on the timeline to 48 kHz stereo 16-bit PCM WAV
+    /// for live WebAudio playback in the Studio Web-Inspector.
+    pub fn render_timeline_audio_wav(&self) -> anyhow::Result<(u64, AudioMixReport, Vec<u8>)> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let mut sources: HashMap<String, SourceAudio> = HashMap::new();
+
+        // Collect unique asset_ids referenced by active unmuted clips
+        let mut needed_ids: Vec<String> = Vec::new();
+        for track in &doc.tracks {
+            if track.muted {
+                continue;
+            }
+            for clip in &track.clips {
+                if clip.audio.muted {
+                    continue;
+                }
+                if !needed_ids.contains(&clip.asset_id) {
+                    needed_ids.push(clip.asset_id.clone());
+                }
+            }
+        }
+
+        for aid in needed_ids {
+            let Some(asset) = doc.assets.get(&aid) else {
+                continue;
+            };
+            let may_have_audio = asset.audio_sample_rate.is_some()
+                || matches!(
+                    asset.kind,
+                    aethercut_ir::AssetKind::Audio | aethercut_ir::AssetKind::Video
+                );
+            if !may_have_audio {
+                continue;
+            }
+            let cache_key = format!("{}:{}", asset.sha256, asset.path);
+            let cached = self
+                .audio_source_cache
+                .lock()
+                .unwrap()
+                .get(&cache_key)
+                .cloned();
+            if let Some(src) = cached {
+                sources.insert(aid, src);
+                continue;
+            }
+            if let Ok(buf) = decode_audio_pcm_f32(&asset.path) {
+                let src = SourceAudio {
+                    sample_rate: buf.sample_rate,
+                    stereo_f32: buf.samples,
+                };
+                {
+                    let mut cache = self.audio_source_cache.lock().unwrap();
+                    if cache.len() > 32 {
+                        cache.clear();
+                    }
+                    cache.insert(cache_key, src.clone());
+                }
+                sources.insert(aid, src);
+            }
+        }
+
+        let (mixed, report) = render_timeline_audio(&doc, &sources)?;
+        let wav = encode_wav_pcm16_stereo(&mixed, report.sample_rate);
+        Ok((doc.revision_id, report, wav))
     }
 
     /// Update a clip's static 2D transform parameters (Position, Scale, Rotation, Opacity).
@@ -1078,31 +1403,28 @@ impl AetherEngine {
         Ok((out.metrics, qoi))
     }
 
-    /// Phase 3: Write `GpuChromaKey` node into clip's effect DAG atomically.
+    /// Phase 3: Write/upsert `GpuChromaKey` node into clip's effect DAG atomically (preserving other nodes).
     pub fn fx_set_chroma_key(
         &self,
         clip_id: &str,
         params: &ChromaKeyParams,
     ) -> anyhow::Result<serde_json::Value> {
         let doc = self.store.lock().unwrap().snapshot_cow();
-        let dag = aethercut_ir::EffectDag {
-            nodes: vec![aethercut_ir::EffectNode {
-                id: "chroma_key".into(),
-                op: aethercut_ir::EffectOp::GpuChromaKey,
-                enabled: true,
-                params: serde_json::to_value(params)?,
-            }],
-            edges: vec![
-                aethercut_ir::EffectEdge {
-                    from: "source".into(),
-                    to: "chroma_key".into(),
-                },
-                aethercut_ir::EffectEdge {
-                    from: "chroma_key".into(),
-                    to: "output".into(),
-                },
-            ],
-        };
+        let existing_dag = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == clip_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown clip_id: {clip_id}"))?
+            .fx_graph
+            .clone();
+        let dag = upsert_fx_node(
+            existing_dag,
+            "chroma_key",
+            aethercut_ir::EffectOp::GpuChromaKey,
+            serde_json::to_value(params)?,
+            true,
+        );
         self.project_apply_patch(
             IrTransaction {
                 base_revision_id: doc.revision_id,
@@ -1114,6 +1436,156 @@ impl AetherEngine {
             },
             false,
         )
+    }
+
+    /// Studio UI v3: Write/upsert `ColorGradePrimary` node into clip's effect DAG atomically.
+    pub fn fx_set_color_grade(
+        &self,
+        clip_id: &str,
+        params: &ColorGradeParams,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let existing_dag = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == clip_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown clip_id: {clip_id}"))?
+            .fx_graph
+            .clone();
+        let dag = upsert_fx_node(
+            existing_dag,
+            "color_grade",
+            aethercut_ir::EffectOp::ColorGradePrimary,
+            serde_json::to_value(params)?,
+            false,
+        );
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!("fx.set_color_grade {clip_id}"),
+                ops: vec![IrOp::SetClipEffectDag {
+                    clip_id: clip_id.to_string(),
+                    fx_graph: dag,
+                }],
+            },
+            false,
+        )
+    }
+
+    /// Studio UI v3: Toggle (bypass/enable) a specific effect node in a clip's DAG.
+    pub fn fx_toggle_node(
+        &self,
+        clip_id: &str,
+        node_id: &str,
+        enabled: bool,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let mut dag = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == clip_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown clip_id: {clip_id}"))?
+            .fx_graph
+            .clone();
+        let node = dag
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == node_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown fx node_id: {node_id}"))?;
+        node.enabled = enabled;
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!("fx.toggle_node {clip_id}/{node_id}={enabled}"),
+                ops: vec![IrOp::SetClipEffectDag {
+                    clip_id: clip_id.to_string(),
+                    fx_graph: dag,
+                }],
+            },
+            false,
+        )
+    }
+
+    /// Studio UI v3: Remove an effect node from a clip's DAG and relink remaining serial chain cleanly.
+    pub fn fx_remove_node(
+        &self,
+        clip_id: &str,
+        node_id: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let mut dag = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == clip_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown clip_id: {clip_id}"))?
+            .fx_graph
+            .clone();
+        let before = dag.nodes.len();
+        dag.nodes.retain(|n| n.id != node_id);
+        if dag.nodes.len() == before {
+            anyhow::bail!("unknown fx node_id: {node_id}");
+        }
+        rebuild_serial_dag_edges(&mut dag);
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!("fx.remove_node {clip_id}/{node_id}"),
+                ops: vec![IrOp::SetClipEffectDag {
+                    clip_id: clip_id.to_string(),
+                    fx_graph: dag,
+                }],
+            },
+            false,
+        )
+    }
+
+    /// Studio UI v3: Ephemeral GPU live preview of a clip's `ColorGradeParams` (no OCC revision bump!)
+    /// returning both the lossless QOI frame and updated real-time `ColorScopesReport`.
+    pub fn render_color_preview_qoi(
+        &self,
+        tick: Tick,
+        clip_id: &str,
+        params: &ColorGradeParams,
+        max_width: Option<u32>,
+    ) -> anyhow::Result<(u32, u32, ColorScopesReport, Vec<u8>)> {
+        let mut draft_doc = (*self.store.lock().unwrap().snapshot_cow()).clone();
+        let mut found = false;
+        for track in &mut draft_doc.tracks {
+            if let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) {
+                clip.fx_graph = upsert_fx_node(
+                    clip.fx_graph.clone(),
+                    "color_grade",
+                    aethercut_ir::EffectOp::ColorGradePrimary,
+                    serde_json::to_value(params)?,
+                    false,
+                );
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            anyhow::bail!("unknown clip_id: {clip_id}");
+        }
+        let rgba = self.render_doc_frame_live(&draft_doc, tick)?;
+        let scopes = compute_color_scopes(&rgba);
+        let src_w = draft_doc.canvas.width;
+        let src_h = draft_doc.canvas.height;
+        if let Some(mw) = max_width {
+            if mw > 0 && mw < src_w {
+                let dst_w = mw.max(2) & !1;
+                let dst_h = (((src_h as u64 * dst_w as u64) / src_w.max(1) as u64) as u32)
+                    .max(2)
+                    & !1;
+                let scaled = downscale_rgba_box(&rgba, src_w, src_h, dst_w, dst_h, false);
+                let qoi = encode_qoi(dst_w, dst_h, &scaled)?;
+                return Ok((dst_w, dst_h, scopes, qoi));
+            }
+        }
+        let qoi = encode_qoi(src_w, src_h, &rgba)?;
+        Ok((src_w, src_h, scopes, qoi))
     }
 
     /// Phase 3: Apply Presenter Auto-Placement preset computed from GPU AlphaBoundingBox.
@@ -1463,5 +1935,85 @@ fn downscale_rgba_box(
             }
         }
     }
+            out
+}
+
+/// Encode interleaved stereo `f32` PCM (`-1.0..=1.0`) into standard 16-bit signed PCM RIFF WAVE.
+fn encode_wav_pcm16_stereo(samples_f32: &[f32], sample_rate: u32) -> Vec<u8> {
+    let sr = sample_rate.max(8_000);
+    // Guarantee at least 0.1s of valid WAV data so browser AudioContext.decodeAudioData always succeeds
+    let min_samples = (sr as usize / 10) * 2;
+    let total_samples = samples_f32.len().max(min_samples);
+    let data_bytes = (total_samples * 2) as u32;
+    let riff_size = 36u32.saturating_add(data_bytes);
+
+    let mut out = Vec::with_capacity(44 + total_samples * 2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&2u16.to_le_bytes()); // Stereo
+    out.extend_from_slice(&sr.to_le_bytes());
+    out.extend_from_slice(&(sr * 4).to_le_bytes()); // Byte rate = sr * 2ch * 2bytes
+    out.extend_from_slice(&4u16.to_le_bytes()); // Block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // Bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for i in 0..total_samples {
+        let s = samples_f32.get(i).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
+        let v = (s * 32767.0).round() as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
     out
+}
+
+/// Upsert an effect node into a clip's `EffectDag` while preserving all other nodes
+/// and rebuilding clean serial edges `source -> n0 -> n1 -> ... -> output`.
+fn upsert_fx_node(
+    mut dag: aethercut_ir::EffectDag,
+    node_id: &str,
+    op: aethercut_ir::EffectOp,
+    params: serde_json::Value,
+    insert_at_front: bool,
+) -> aethercut_ir::EffectDag {
+    if let Some(existing) = dag.nodes.iter_mut().find(|n| n.id == node_id || n.op == op) {
+        existing.enabled = true;
+        existing.params = params;
+    } else {
+        let node = aethercut_ir::EffectNode {
+            id: node_id.to_string(),
+            op,
+            enabled: true,
+            params,
+        };
+        if insert_at_front {
+            dag.nodes.insert(0, node);
+        } else {
+            dag.nodes.push(node);
+        }
+    }
+    rebuild_serial_dag_edges(&mut dag);
+    dag
+}
+
+fn rebuild_serial_dag_edges(dag: &mut aethercut_ir::EffectDag) {
+    dag.edges.clear();
+    if dag.nodes.is_empty() {
+        return;
+    }
+    let mut prev = "source".to_string();
+    for node in &dag.nodes {
+        dag.edges.push(aethercut_ir::EffectEdge {
+            from: prev,
+            to: node.id.clone(),
+        });
+        prev = node.id.clone();
+    }
+    dag.edges.push(aethercut_ir::EffectEdge {
+        from: prev,
+        to: "output".to_string(),
+    });
 }

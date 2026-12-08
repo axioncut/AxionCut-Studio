@@ -30,6 +30,7 @@ name = "aethercut-daemon"
 version = "0.1.0"
 dependencies = [
  "aethercut-audio",
+ "aethercut-gpu",
  "aethercut-ir",
  "aethercut-keyer",
  "aethercut-mcp",
@@ -87,6 +88,7 @@ dependencies = [
  "pollster",
  "qoi",
  "serde",
+ "serde_json",
  "thiserror",
  "wgpu",
 ]

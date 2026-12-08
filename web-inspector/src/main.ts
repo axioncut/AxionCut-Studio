@@ -111,6 +111,30 @@ interface ColorScopesReport {
   luma_histogram_16: number[];
 }
 
+interface ColorGradeParams {
+  exposure_ev: number;
+  contrast: number;
+  pivot: number;
+  saturation: number;
+  temperature: number;
+  tint: number;
+  lift: [number, number, number];
+  gamma: [number, number, number];
+  gain: [number, number, number];
+}
+
+interface ExportJobInfo {
+  job_id: string;
+  state: "working" | "completed" | "failed" | "cancelled";
+  progress_frames: number;
+  total_frames: number;
+  output_path: string;
+  encoders?: { video_encoder: string; audio_encoder: string; hw_accelerated: boolean } | null;
+  audio_report?: { peak_dbfs: number; sample_rate: number; total_frames: number } | null;
+  elapsed_ms: number;
+  error?: string | null;
+}
+
 interface LintIssue {
   code: string;
   severity: "error" | "warning" | "info";
@@ -174,6 +198,10 @@ const upperDeck = document.getElementById("upper-deck")!;
 const mediaPoolList = document.getElementById("left-tab-media")!;
 const markersList = document.getElementById("left-tab-markers")!;
 const mediaCountEl = document.getElementById("media-count")!;
+const btnImportMedia = document.getElementById("btn-import-media")!;
+const mediaFileInput = document.getElementById("media-file-input") as HTMLInputElement;
+const mediaDropBar = document.getElementById("media-drop-bar")!;
+const chkImportAutoplace = document.getElementById("chk-import-autoplace") as HTMLInputElement;
 
 const safezoneOverlay = document.getElementById("safezone-overlay")!;
 const thirdsOverlay = document.getElementById("thirds-overlay")!;
@@ -190,10 +218,19 @@ const btnLoop = document.getElementById("btn-loop")!;
 const btnUndo = document.getElementById("btn-undo")!;
 const btnRedo = document.getElementById("btn-redo")!;
 
+const btnAudioMute = document.getElementById("btn-audio-mute")!;
+const iconVolOn = document.getElementById("icon-vol-on")!;
+const iconVolOff = document.getElementById("icon-vol-off")!;
+const masterVolumeSlider = document.getElementById("master-volume") as HTMLInputElement;
+const audioVuCanvas = document.getElementById("audio-vu-canvas") as HTMLCanvasElement;
+const audioStatePill = document.getElementById("audio-state-pill")!;
+
 const tlToolSelect = document.getElementById("tl-tool-select")!;
 const tlToolBlade = document.getElementById("tl-tool-blade")!;
 const tlToolSnap = document.getElementById("tl-tool-snap")!;
 const tlBtnDelete = document.getElementById("tl-btn-delete")!;
+const btnAddVideoTrack = document.getElementById("btn-add-video-track")!;
+const btnAddAudioTrack = document.getElementById("btn-add-audio-track")!;
 
 const trackHeadersList = document.getElementById("track-headers-list")!;
 const tracksContainer = document.getElementById("tracks-container")!;
@@ -240,6 +277,43 @@ const lintListEl = document.getElementById("lint-list")!;
 const scopeHistCanvas = document.getElementById("scope-hist-canvas") as HTMLCanvasElement;
 const scopeRgbCanvas = document.getElementById("scope-rgb-canvas") as HTMLCanvasElement;
 
+// Fusion Node-Graph, 3-Way Color Wheels & Deliver Page elements
+const fxNodeGraphEl = document.getElementById("fx-node-graph")!;
+const btnNodeAddKeyer = document.getElementById("btn-node-add-keyer")!;
+const btnNodeAddColor = document.getElementById("btn-node-add-color")!;
+
+const colorClipSelect = document.getElementById("color-clip-select") as HTMLSelectElement;
+const btnResetGrade = document.getElementById("btn-reset-grade")!;
+const colorCommitStatus = document.getElementById("color-commit-status")!;
+const wheelLiftCanvas = document.getElementById("wheel-lift") as HTMLCanvasElement;
+const wheelGammaCanvas = document.getElementById("wheel-gamma") as HTMLCanvasElement;
+const wheelGainCanvas = document.getElementById("wheel-gain") as HTMLCanvasElement;
+const slLiftY = document.getElementById("sl-lift-y") as HTMLInputElement;
+const slGammaY = document.getElementById("sl-gamma-y") as HTMLInputElement;
+const slGainY = document.getElementById("sl-gain-y") as HTMLInputElement;
+const readLiftEl = document.getElementById("read-lift")!;
+const readGammaEl = document.getElementById("read-gamma")!;
+const readGainEl = document.getElementById("read-gain")!;
+const slCgExp = document.getElementById("sl-cg-exp") as HTMLInputElement;
+const slCgCon = document.getElementById("sl-cg-con") as HTMLInputElement;
+const slCgSat = document.getElementById("sl-cg-sat") as HTMLInputElement;
+const slCgTemp = document.getElementById("sl-cg-temp") as HTMLInputElement;
+const slCgTint = document.getElementById("sl-cg-tint") as HTMLInputElement;
+
+const expFilenameIn = document.getElementById("exp-filename") as HTMLInputElement;
+const expBitrateSel = document.getElementById("exp-bitrate") as HTMLSelectElement;
+const expAudioBitrateSel = document.getElementById("exp-audio-bitrate") as HTMLSelectElement;
+const expSpecSummary = document.getElementById("exp-spec-summary")!;
+const expQcPill = document.getElementById("exp-qc-pill")!;
+const btnExportStart = document.getElementById("btn-export-start") as HTMLButtonElement;
+const btnExportCancel = document.getElementById("btn-export-cancel") as HTMLButtonElement;
+const btnExportDownload = document.getElementById("btn-export-download") as HTMLButtonElement;
+const expStateBadge = document.getElementById("exp-state-badge")!;
+const expProgressFill = document.getElementById("exp-progress-fill")!;
+const expFramesTxt = document.getElementById("exp-frames-txt")!;
+const expPctTxt = document.getElementById("exp-pct-txt")!;
+const expDetailLog = document.getElementById("exp-detail-log")!;
+
 // App state
 let summary: ProjectSummary | null = null;
 let details: ProjectDetails | null = null;
@@ -252,6 +326,27 @@ let pinModeActive = false;
 let playRafId: number | null = null;
 let playStartWallMs = 0;
 let playStartTick = 0;
+let playSessionId = 0;
+
+// WebAudio synchronized playback state
+let audioCtx: AudioContext | null = null;
+let audioGainNode: GainNode | null = null;
+let audioAnalyser: AnalyserNode | null = null;
+let audioSourceNode: AudioBufferSourceNode | null = null;
+let audioRawWavRev: number | null = null;
+let audioRawWavBytes: ArrayBuffer | null = null;
+let audioRawWavPromise: Promise<ArrayBuffer | null> | null = null;
+let audioDecodedRev: number | null = null;
+let audioBuffer: AudioBuffer | null = null;
+let masterMuted = false;
+let masterVolume = 1.0;
+let audioPlaybackActive = false;
+let playStartCtxTime = 0;
+const vuDataBuf = new Float32Array(512);
+
+// Target track & Media Pool Drag-and-Drop state
+let selectedTargetTrackId: string | null = null;
+let draggedPoolAsset: AssetRecord | null = null;
 
 let ws: WebSocket | null = null;
 let wsReady = false;
@@ -277,6 +372,21 @@ let chromaUseIbk = true;
 let chromaPreviewInFlight = false;
 let chromaPreviewDirty = false;
 let scopeTimer: number | null = null;
+
+// 3-Way Color Wheel state (unit disk dx/dy + master Y per wheel)
+const wheelState = {
+  lift: { dx: 0, dy: 0, y: 0 },
+  gamma: { dx: 0, dy: 0, y: 1 },
+  gain: { dx: 0, dy: 0, y: 1 },
+};
+let colorPreviewInFlight = false;
+let colorPreviewDirty = false;
+
+// Async Export / Deliver Page state
+let activeExportJobId: string | null = null;
+let exportPollTimer: number | null = null;
+let completedExportJobId: string | null = null;
+let completedExportFilename = "aethercut_export.mp4";
 
 // Caches for zero-flicker timeline thumbnails & audio waveforms
 const thumbUrlCache = new Map<string, string>();
@@ -507,14 +617,229 @@ async function refreshState() {
   currentTick = snapTickToFrame(currentTick);
 
   populateChromaClips();
+  populateColorClips();
+  renderFxNodeGraph();
   renderMediaPool();
   renderMarkers();
   renderTimeline();
   refreshSelectedClipInspector();
   renderComments();
+  expSpecSummary.textContent = `${summary.resolution[0]}×${summary.resolution[1]} · ${fpsStr} fps · ${summary.duration_sec.toFixed(1)}s`;
   void runLinter();
   updatePlayheadUi(currentTick);
   requestFrame(currentTick, { draft: false });
+  void preloadAudioMixBytes(summary.revision_id);
+}
+
+// ============================================================================
+// LIVE WEBAUDIO PLAYBACK ENGINE (48 kHz Multi-Track Mix synced to Timeline)
+// ============================================================================
+
+function ensureAudioContext(): AudioContext {
+  if (!audioCtx) {
+    const AudioCtxCtor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    audioCtx = new AudioCtxCtor();
+    audioGainNode = audioCtx.createGain();
+    audioAnalyser = audioCtx.createAnalyser();
+    audioAnalyser.fftSize = 512;
+    audioAnalyser.smoothingTimeConstant = 0.65;
+    audioGainNode.gain.value = masterMuted ? 0 : masterVolume;
+    audioGainNode.connect(audioAnalyser);
+    audioAnalyser.connect(audioCtx.destination);
+  }
+  return audioCtx;
+}
+
+function updateAudioUiIndicators(loading = false) {
+  btnAudioMute.classList.toggle("muted", masterMuted);
+  iconVolOn.classList.toggle("hidden", masterMuted);
+  iconVolOff.classList.toggle("hidden", !masterMuted);
+  audioStatePill.classList.remove("muted", "loading");
+  if (masterMuted) {
+    audioStatePill.textContent = "STUMM";
+    audioStatePill.classList.add("muted");
+  } else if (loading) {
+    audioStatePill.textContent = "MIX…";
+    audioStatePill.classList.add("loading");
+  } else if (audioBuffer || audioRawWavBytes) {
+    audioStatePill.textContent = "48kHz";
+  } else {
+    audioStatePill.textContent = "AUDIO";
+  }
+}
+
+function applyMasterGain() {
+  if (audioGainNode && audioCtx) {
+    const target = masterMuted ? 0 : masterVolume;
+    audioGainNode.gain.setTargetAtTime(target, audioCtx.currentTime, 0.015);
+  }
+  updateAudioUiIndicators(false);
+}
+
+async function preloadAudioMixBytes(rev: number): Promise<ArrayBuffer | null> {
+  if (audioRawWavRev === rev && audioRawWavBytes) {
+    return audioRawWavBytes;
+  }
+  if (audioRawWavPromise && audioRawWavRev === rev) {
+    return audioRawWavPromise;
+  }
+  audioRawWavRev = rev;
+  audioRawWavBytes = null;
+  if (audioDecodedRev !== rev) {
+    audioBuffer = null;
+    audioDecodedRev = null;
+  }
+  updateAudioUiIndicators(true);
+
+  const p = fetch(`/api/audio/mix?rev=${rev}`, {
+    headers: sessionToken ? { "X-AetherCut-Token": sessionToken } : {},
+  })
+    .then(async (res) => {
+      if (!res.ok) return null;
+      const buf = await res.arrayBuffer();
+      if (audioRawWavRev === rev) {
+        audioRawWavBytes = buf;
+        // If AudioContext already exists, decode right away so next Play is instant
+        if (audioCtx) {
+          try {
+            audioBuffer = await audioCtx.decodeAudioData(buf.slice(0));
+            audioDecodedRev = rev;
+          } catch {
+            // decode will be retried on Play
+          }
+        }
+        updateAudioUiIndicators(false);
+      }
+      return buf;
+    })
+    .catch(() => {
+      updateAudioUiIndicators(false);
+      return null;
+    })
+    .finally(() => {
+      if (audioRawWavRev === rev) {
+        audioRawWavPromise = null;
+      }
+    });
+  audioRawWavPromise = p;
+  return p;
+}
+
+async function ensureDecodedAudioBuffer(): Promise<AudioBuffer | null> {
+  if (!summary) return null;
+  const rev = summary.revision_id;
+  if (audioBuffer && audioDecodedRev === rev) {
+    return audioBuffer;
+  }
+  const ctxAudio = ensureAudioContext();
+  const raw = await preloadAudioMixBytes(rev);
+  if (!raw) return null;
+  try {
+    const decoded = await ctxAudio.decodeAudioData(raw.slice(0));
+    audioBuffer = decoded;
+    audioDecodedRev = rev;
+    updateAudioUiIndicators(false);
+    return decoded;
+  } catch (err) {
+    setStatusHint(`Audio-Dekodierung fehlgeschlagen: ${String(err)}`);
+    return null;
+  }
+}
+
+function stopAudioSource() {
+  audioPlaybackActive = false;
+  if (audioSourceNode) {
+    try {
+      audioSourceNode.onended = null;
+      audioSourceNode.stop();
+      audioSourceNode.disconnect();
+    } catch {
+      // already stopped
+    }
+    audioSourceNode = null;
+  }
+  drawVuMeter(0);
+}
+
+async function startSyncedAudio(sessionId: number, explicitStartSec?: number) {
+  const ctxAudio = ensureAudioContext();
+  if (ctxAudio.state === "suspended") {
+    try {
+      await ctxAudio.resume();
+    } catch {
+      // ignore
+    }
+  }
+  const buf = await ensureDecodedAudioBuffer();
+  if (!playing || sessionId !== playSessionId || !buf || !audioGainNode) return;
+
+  stopAudioSource();
+  const offsetSec = Math.max(0, explicitStartSec ?? (currentTick / TICKS_PER_SEC));
+  if (offsetSec >= buf.duration - 0.005) {
+    return;
+  }
+
+  const src = ctxAudio.createBufferSource();
+  src.buffer = buf;
+  src.connect(audioGainNode);
+  src.onended = () => {
+    if (audioSourceNode === src) {
+      audioSourceNode = null;
+      audioPlaybackActive = false;
+    }
+  };
+
+  try {
+    src.start(0, offsetSec);
+    audioSourceNode = src;
+    playStartCtxTime = ctxAudio.currentTime;
+    playStartTick = Math.round(offsetSec * TICKS_PER_SEC);
+    playStartWallMs = performance.now();
+    audioPlaybackActive = true;
+  } catch {
+    audioPlaybackActive = false;
+  }
+}
+
+function drawVuMeter(level01: number) {
+  const g = audioVuCanvas.getContext("2d");
+  if (!g) return;
+  const w = audioVuCanvas.width;
+  const h = audioVuCanvas.height;
+  g.fillStyle = "#07080a";
+  g.fillRect(0, 0, w, h);
+
+  const clamped = Math.max(0, Math.min(1, level01));
+  const segs = 12;
+  const gap = 1;
+  const segW = (w - gap * (segs + 1)) / segs;
+  const lit = Math.round(clamped * segs);
+  for (let i = 0; i < segs; i++) {
+    const x = gap + i * (segW + gap);
+    if (i < lit) {
+      g.fillStyle = i >= 10 ? "#ef4444" : i >= 7 ? "#f59e0b" : "#34c77b";
+    } else {
+      g.fillStyle = "#191c22";
+    }
+    g.fillRect(x, 2, segW, h - 4);
+  }
+}
+
+function updateLiveVuMeter() {
+  if (!audioAnalyser || !audioPlaybackActive || masterMuted) {
+    drawVuMeter(0);
+    return;
+  }
+  audioAnalyser.getFloatTimeDomainData(vuDataBuf);
+  let peak = 0;
+  for (let i = 0; i < vuDataBuf.length; i++) {
+    const a = Math.abs(vuDataBuf[i]);
+    if (a > peak) peak = a;
+  }
+  // Map dBFS (-48..0 dB) smoothly to 0..1
+  const db = peak > 1e-6 ? 20 * Math.log10(peak) : -60;
+  const norm = Math.max(0, Math.min(1, (db + 48) / 48));
+  drawVuMeter(norm);
 }
 
 function findClipAndTrack(clipId: string | null): { clip: FullClip; track: FullTrack } | null {
@@ -535,9 +860,28 @@ function renderMediaPool() {
     const item = document.createElement("div");
     const k = asset.kind.toLowerCase();
     item.className = `media-item kind-${k}`;
+    item.draggable = true;
     const fname = basenameOf(asset.path);
     const dim = asset.width && asset.height ? `${asset.width}×${asset.height}` : "Audio 48kHz";
     const dur = `${(asset.duration_ticks / TICKS_PER_SEC).toFixed(1)}s`;
+
+    item.addEventListener("dragstart", (e) => {
+      draggedPoolAsset = asset;
+      item.classList.add("dragging-asset");
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "copy";
+        e.dataTransfer.setData("application/x-aethercut-asset", asset.id);
+        e.dataTransfer.setData("text/plain", asset.id);
+      }
+      setStatusHint(`„${fname}“ auf eine ${k === "audio" ? "Audio-Spur (A)" : "Video-Spur (V)"} ziehen`);
+    });
+    item.addEventListener("dragend", () => {
+      draggedPoolAsset = null;
+      item.classList.remove("dragging-asset");
+      document.querySelectorAll(".track-lane.drop-target, .track-lane.drop-target-audio").forEach((el) => {
+        el.classList.remove("drop-target", "drop-target-audio");
+      });
+    });
 
     const thumbBox = document.createElement("div");
     thumbBox.className = "media-thumb-box";
@@ -606,28 +950,137 @@ function renderMediaPool() {
   }
 }
 
-async function placeAssetOnTimeline(asset: AssetRecord) {
+async function placeAssetOnTimeline(asset: AssetRecord, explicitTrackId?: string, explicitStartTick?: number) {
   if (!details) return;
   const isAudio = asset.kind.toLowerCase() === "audio";
-  const targetTrack = details.tracks.find((t) => (t.kind === "audio") === isAudio);
-  if (!targetTrack) {
-    setStatusHint(`Kein passender ${isAudio ? "Audio" : "Video"}-Track gefunden`);
-    return;
-  }
+  let targetTrack =
+    (explicitTrackId ? details.tracks.find((t) => t.id === explicitTrackId) : undefined) ??
+    (selectedTargetTrackId
+      ? details.tracks.find((t) => t.id === selectedTargetTrackId && (t.kind === "audio") === isAudio)
+      : undefined) ??
+    details.tracks.find((t) => (t.kind === "audio") === isAudio);
+
   stopPlayback();
   try {
+    let trackId = targetTrack?.id;
+    let trackName = targetTrack?.name ?? (isAudio ? "Audio" : "Video");
+    if (!trackId) {
+      const added = await fetchJson<{ track_id: string; name: string }>("/api/track/add", {
+        method: "POST",
+        body: JSON.stringify({ kind: isAudio ? "audio" : "video" }),
+      });
+      trackId = added.track_id;
+      trackName = added.name;
+    }
+    const startTick = explicitStartTick !== undefined ? Math.max(0, explicitStartTick) : currentTick;
     await fetchJson("/api/timeline/place", {
       method: "POST",
       body: JSON.stringify({
-        track_id: targetTrack.id,
+        track_id: trackId,
         asset_id: asset.id,
-        timeline_start: currentTick,
+        timeline_start: startTick,
       }),
     });
-    setStatusHint(`Asset ${asset.id} auf ${targetTrack.name} @ ${formatTc(currentTick)} eingefügt`);
+    selectedTargetTrackId = trackId;
+    setStatusHint(`„${basenameOf(asset.path)}“ auf ${trackName} @ ${formatTc(startTick)} eingefügt`);
     await refreshState();
   } catch (err) {
     setStatusHint(`Einfügen fehlgeschlagen: ${String(err)}`);
+  }
+}
+
+async function addTrack(kind: "video" | "audio") {
+  stopPlayback();
+  try {
+    const res = await fetchJson<{ track_id: string; name: string }>("/api/track/add", {
+      method: "POST",
+      body: JSON.stringify({ kind }),
+    });
+    selectedTargetTrackId = res.track_id;
+    setStatusHint(`Neue ${kind === "audio" ? "Audio" : "Video"}-Spur „${res.name}“ angelegt`);
+    await refreshState();
+  } catch (err) {
+    setStatusHint(`Spur anlegen fehlgeschlagen: ${String(err)}`);
+  }
+}
+
+async function deleteTrack(track: FullTrack) {
+  if (track.clips.length > 0) {
+    const ok = window.confirm(
+      `Spur „${track.name}“ enthält ${track.clips.length} Clip(s). Wirklich löschen? (Mit Ctrl+Z rückgängig machbar)`,
+    );
+    if (!ok) return;
+  }
+  stopPlayback();
+  try {
+    await fetchJson("/api/track/delete", {
+      method: "POST",
+      body: JSON.stringify({ track_id: track.id }),
+    });
+    if (selectedTargetTrackId === track.id) selectedTargetTrackId = null;
+    setStatusHint(`Spur „${track.name}“ gelöscht (Ctrl+Z zum Rückgängigmachen)`);
+    await refreshState();
+  } catch (err) {
+    setStatusHint(`Spur löschen fehlgeschlagen: ${String(err)}`);
+  }
+}
+
+async function uploadMediaFiles(
+  files: FileList | File[],
+  opts?: { autoPlace?: boolean; targetTrackId?: string; timelineStart?: number },
+) {
+  const list = Array.from(files);
+  if (list.length === 0) return;
+  stopPlayback();
+  const autoPlace = opts?.autoPlace ?? chkImportAutoplace.checked;
+  let importedCount = 0;
+  let lastError: string | null = null;
+
+  for (const file of list) {
+    setStatusHint(`Importiere „${file.name}“…`);
+    try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/octet-stream",
+        "X-File-Name": encodeURIComponent(file.name),
+        "X-Auto-Place": autoPlace ? "true" : "false",
+        "X-Timeline-Start": String(opts?.timelineStart ?? currentTick),
+        ...(sessionToken ? { "X-AetherCut-Token": sessionToken } : {}),
+      };
+      if (opts?.targetTrackId) {
+        headers["X-Target-Track"] = opts.targetTrackId;
+      } else if (selectedTargetTrackId && details) {
+        // Let backend check target track only when kind matches; otherwise let backend auto-pick
+        const tr = details.tracks.find((t) => t.id === selectedTargetTrackId);
+        const lower = file.name.toLowerCase();
+        const fileLooksAudio = /\.(wav|mp3|flac|ogg|m4a|aac|opus)$/.test(lower);
+        if (tr && (tr.kind === "audio") === fileLooksAudio) {
+          headers["X-Target-Track"] = tr.id;
+        }
+      }
+      const res = await fetch("/api/media/upload", {
+        method: "POST",
+        headers,
+        body: file,
+      });
+      if (!res.ok) {
+        throw new Error(await res.text());
+      }
+      importedCount += 1;
+    } catch (err) {
+      lastError = `${file.name}: ${String(err)}`;
+    }
+  }
+
+  if (importedCount > 0) {
+    setStatusHint(
+      importedCount === 1
+        ? `„${list[0].name}“ importiert${autoPlace ? " & auf Timeline gelegt" : " (im Media Pool)"}`
+        : `${importedCount} Dateien importiert${autoPlace ? " & auf Timeline gelegt" : ""}`,
+    );
+    await refreshState();
+  }
+  if (lastError) {
+    setStatusHint(`Import-Fehler: ${lastError}`);
   }
 }
 
@@ -797,19 +1250,31 @@ function renderTimeline() {
 
     // Left Header Row
     const hdr = document.createElement("div");
-    hdr.className = `track-hdr-row ${isAudio ? "audio-row" : ""} ${track.muted ? "muted" : ""}`;
+    hdr.className = `track-hdr-row ${isAudio ? "audio-row" : ""} ${track.muted ? "muted" : ""} ${selectedTargetTrackId === track.id ? "target-track" : ""}`;
+    hdr.title = `Klicken, um „${track.name}“ als Zielspur für neue Clips zu wählen`;
     hdr.innerHTML = `
       <span class="track-badge ${isAudio ? "audio" : ""}">${badge}</span>
       <span class="track-hdr-name" title="${track.name}">${track.name}</span>
       <div class="track-ms">
-        <button class="ms-pill ${track.muted ? "active-m" : ""}" data-act="mute" title="Track stumm/ausblenden (M)">M</button>
-        <button class="ms-pill ${soloed ? "active-s" : ""}" data-act="solo" title="Track Solo (S)">S</button>
+        <button class="ms-pill ${track.muted ? "active-m" : ""}" data-act="mute" title="Track stumm/ausblenden">M</button>
+        <button class="ms-pill ${soloed ? "active-s" : ""}" data-act="solo" title="Track Solo">S</button>
+        <button class="ms-pill del-pill" data-act="delete" title="Spur entfernen">×</button>
       </div>
     `;
     const btnM = hdr.querySelector<HTMLButtonElement>('[data-act="mute"]')!;
     const btnS = hdr.querySelector<HTMLButtonElement>('[data-act="solo"]')!;
+    const btnDel = hdr.querySelector<HTMLButtonElement>('[data-act="delete"]')!;
 
-    btnM.addEventListener("click", async () => {
+    hdr.addEventListener("click", (e) => {
+      if ((e.target as HTMLElement).closest("button")) return;
+      selectedTargetTrackId = track.id;
+      document.querySelectorAll<HTMLElement>(".track-hdr-row").forEach((r) => r.classList.remove("target-track"));
+      hdr.classList.add("target-track");
+      setStatusHint(`Zielspur gewählt: ${badge} · ${track.name}`);
+    });
+
+    btnM.addEventListener("click", async (e) => {
+      e.stopPropagation();
       stopPlayback();
       await fetchJson("/api/track/mute", {
         method: "POST",
@@ -819,7 +1284,8 @@ function renderTimeline() {
       await refreshState();
     });
 
-    btnS.addEventListener("click", async () => {
+    btnS.addEventListener("click", async (e) => {
+      e.stopPropagation();
       if (!details) return;
       stopPlayback();
       const group = details.tracks.filter((t) => (t.kind === "audio") === isAudio);
@@ -848,13 +1314,63 @@ function renderTimeline() {
       await refreshState();
     });
 
+    btnDel.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      await deleteTrack(track);
+    });
+
     trackHeadersList.appendChild(hdr);
 
-    // Right Clip Lane
+    // Right Clip Lane (accepts Media Pool Drag & Drop + external Explorer file drops!)
     const lane = document.createElement("div");
     lane.className = `track-lane ${isAudio ? "audio-lane" : ""} ${track.muted ? "muted" : ""}`;
     lane.dataset.trackId = track.id;
     lane.dataset.trackKind = isAudio ? "audio" : "video";
+
+    lane.addEventListener("dragover", (e) => {
+      const hasFiles = e.dataTransfer?.types?.includes("Files") ?? false;
+      const poolAsset = draggedPoolAsset;
+      if (poolAsset) {
+        const assetIsAudio = poolAsset.kind.toLowerCase() === "audio";
+        if (assetIsAudio !== isAudio) return;
+      } else if (!hasFiles) {
+        return;
+      }
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      lane.classList.add(isAudio ? "drop-target-audio" : "drop-target");
+    });
+    lane.addEventListener("dragleave", () => {
+      lane.classList.remove("drop-target", "drop-target-audio");
+    });
+    lane.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      lane.classList.remove("drop-target", "drop-target-audio");
+      const rect = timelineLanesInner.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const dropTick = snapTickToFrame(Math.round(ratio * totalTicks));
+
+      if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+        await uploadMediaFiles(e.dataTransfer.files, {
+          autoPlace: true,
+          targetTrackId: track.id,
+          timelineStart: dropTick,
+        });
+        return;
+      }
+      const assetId = e.dataTransfer?.getData("application/x-aethercut-asset") || draggedPoolAsset?.id;
+      if (!assetId || !details) return;
+      const asset = details.assets.find((a) => a.id === assetId);
+      if (!asset) return;
+      const assetIsAudio = asset.kind.toLowerCase() === "audio";
+      if (assetIsAudio !== isAudio) {
+        setStatusHint(
+          `Inkompatible Spur: ${assetIsAudio ? "Audio-Clips gehören auf Audio-Spuren (A)" : "Video/Bild-Clips gehören auf Video-Spuren (V)"}`,
+        );
+        return;
+      }
+      await placeAssetOnTimeline(asset, track.id, dropTick);
+    });
 
     for (const clip of track.clips) {
       const startPct = (clip.timeline_start / totalTicks) * 100;
@@ -989,6 +1505,23 @@ function renderTimeline() {
     }
     tracksContainer.appendChild(lane);
   }
+
+  // Place "+ Video" / "+ Audio" cleanly BELOW the last track row (never covering A1!)
+  const footer = document.createElement("div");
+  footer.className = "track-headers-footer";
+  const fBtnV = document.createElement("button");
+  fBtnV.className = "hdr-add-btn video";
+  fBtnV.textContent = "+ Video";
+  fBtnV.title = "Neue Video-Spur (V) anlegen";
+  fBtnV.addEventListener("click", () => void addTrack("video"));
+  const fBtnA = document.createElement("button");
+  fBtnA.className = "hdr-add-btn audio";
+  fBtnA.textContent = "+ Audio";
+  fBtnA.title = "Neue Audio-Spur (A) anlegen";
+  fBtnA.addEventListener("click", () => void addTrack("audio"));
+  footer.appendChild(fBtnV);
+  footer.appendChild(fBtnA);
+  trackHeadersList.appendChild(footer);
 
   tracksContainer.classList.toggle("blade-mode", activeTool === "blade");
 }
@@ -1335,6 +1868,17 @@ function populateInspectorForClip(clip: FullClip, track: FullTrack, asset: Asset
 function selectClip(clip: FullClip, track: FullTrack, asset: AssetRecord | null) {
   selectedClipId = clip.id;
   populateInspectorForClip(clip, track, asset);
+  if (track.kind !== "audio") {
+    if (Array.from(colorClipSelect.options).some((o) => o.value === clip.id)) {
+      colorClipSelect.value = clip.id;
+      loadColorGradeFromClip(clip.id);
+    }
+    const keyVal = `${clip.id}::${clip.asset_id}`;
+    if (Array.from(chromaClipSelect.options).some((o) => o.value === keyVal)) {
+      chromaClipSelect.value = keyVal;
+    }
+  }
+  renderFxNodeGraph();
   document.querySelectorAll<HTMLElement>(".nle-clip").forEach((el) => {
     el.classList.toggle("selected", el.dataset.clipId === selectedClipId);
   });
@@ -1518,16 +2062,540 @@ async function commitChromaParams() {
   }
 }
 
+// ============================================================================
+// STUDIO UI v3: FUSION FX NODE-GRAPH, 3-WAY COLOR WHEELS & DELIVER EXPORT
+// ============================================================================
+
+function resolveActiveFxClip(): FullClip | null {
+  if (!details) return null;
+  if (selectedClipId) {
+    const f = findClipAndTrack(selectedClipId);
+    if (f && f.track.kind !== "audio") return f.clip;
+  }
+  const chTarget = getSelectedChromaTarget();
+  if (chTarget) {
+    const f = findClipAndTrack(chTarget.clipId);
+    if (f) return f.clip;
+  }
+  if (colorClipSelect.value) {
+    const f = findClipAndTrack(colorClipSelect.value);
+    if (f) return f.clip;
+  }
+  for (const tr of details.tracks) {
+    if (tr.kind !== "audio" && tr.clips.length > 0) return tr.clips[0];
+  }
+  return null;
+}
+
+function renderFxNodeGraph() {
+  fxNodeGraphEl.innerHTML = "";
+  const clip = resolveActiveFxClip();
+  if (!clip) {
+    fxNodeGraphEl.innerHTML = `<span class="empty-hint">Kein Video-Clip für FX Node-Graph vorhanden.</span>`;
+    return;
+  }
+
+  const mkIo = (lbl: string) => {
+    const el = document.createElement("div");
+    el.className = "dag-node io";
+    el.textContent = lbl;
+    return el;
+  };
+  const mkArrow = () => {
+    const ar = document.createElement("span");
+    ar.className = "dag-arrow";
+    ar.textContent = "→";
+    return ar;
+  };
+
+  fxNodeGraphEl.appendChild(mkIo(`In:${clip.id}`));
+
+  for (const node of clip.fx_graph.nodes) {
+    fxNodeGraphEl.appendChild(mkArrow());
+    const opLow = node.op.toLowerCase();
+    const isKeyer = opLow.includes("chroma");
+    const isColor = opLow.includes("color");
+    const el = document.createElement("div");
+    el.className = `dag-node ${isKeyer ? "fx-keyer" : isColor ? "fx-color" : ""} ${node.enabled ? "" : "bypassed"}`;
+    el.title = `${node.id} (${node.op}) — Klick zum Bearbeiten, LED = Bypass`;
+
+    const led = document.createElement("button");
+    led.className = "dag-led";
+    led.title = node.enabled ? "Node deaktivieren (Bypass)" : "Node aktivieren";
+    led.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      stopPlayback();
+      await fetchJson("/api/fx/toggle", {
+        method: "POST",
+        body: JSON.stringify({ clip_id: clip.id, node_id: node.id, enabled: !node.enabled }),
+      });
+      setStatusHint(`FX Node ${node.id}: ${!node.enabled ? "Aktiv" : "Bypass"}`);
+      await refreshState();
+    });
+
+    const lbl = document.createElement("span");
+    lbl.textContent = isKeyer ? "ChromaKey" : isColor ? "ColorGrade" : node.op;
+
+    const del = document.createElement("button");
+    del.className = "dag-del";
+    del.textContent = "×";
+    del.title = `Node „${node.id}“ entfernen`;
+    del.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      stopPlayback();
+      await fetchJson("/api/fx/remove", {
+        method: "POST",
+        body: JSON.stringify({ clip_id: clip.id, node_id: node.id }),
+      });
+      setStatusHint(`FX Node ${node.id} entfernt (Ctrl+Z zum Rückgängigmachen)`);
+      await refreshState();
+    });
+
+    el.addEventListener("click", () => {
+      if (isColor) {
+        colorClipSelect.value = clip.id;
+        loadColorGradeFromClip(clip.id);
+        setChromaLive(false);
+        switchRightTab("scopes");
+      } else if (isKeyer) {
+        chromaClipSelect.value = `${clip.id}::${clip.asset_id}`;
+        switchRightTab("chroma");
+      }
+    });
+
+    el.appendChild(led);
+    el.appendChild(lbl);
+    el.appendChild(del);
+    fxNodeGraphEl.appendChild(el);
+  }
+
+  fxNodeGraphEl.appendChild(mkArrow());
+  fxNodeGraphEl.appendChild(mkIo("Out"));
+}
+
+function populateColorClips() {
+  if (!details) return;
+  const prev = colorClipSelect.value;
+  colorClipSelect.innerHTML = "";
+  let defaultId = "";
+  for (const track of details.tracks) {
+    if (track.kind === "audio") continue;
+    for (const clip of track.clips) {
+      const opt = document.createElement("option");
+      opt.value = clip.id;
+      const hasGrade = clip.fx_graph.nodes.some((n) => n.enabled && n.op.toLowerCase().includes("color"));
+      const asset = details.assets.find((a) => a.id === clip.asset_id);
+      const isCam = asset?.color_branch.toLowerCase() === "camera";
+      opt.textContent = `${hasGrade ? "● " : ""}${clip.id} (${asset ? basenameOf(asset.path) : clip.asset_id})`;
+      colorClipSelect.appendChild(opt);
+      if (hasGrade && !defaultId) defaultId = clip.id;
+      else if (isCam && !defaultId) defaultId = clip.id;
+    }
+  }
+  if (prev && Array.from(colorClipSelect.options).some((o) => o.value === prev)) {
+    colorClipSelect.value = prev;
+  } else if (selectedClipId && Array.from(colorClipSelect.options).some((o) => o.value === selectedClipId)) {
+    colorClipSelect.value = selectedClipId;
+  } else if (defaultId) {
+    colorClipSelect.value = defaultId;
+  }
+  if (colorClipSelect.value) {
+    loadColorGradeFromClip(colorClipSelect.value);
+  } else {
+    drawAllColorWheels();
+  }
+}
+
+function wheelDiskToRgb(dx: number, dy: number, y: number, chromaScale: number, minVal: number, maxVal: number): [number, number, number] {
+  const r = Math.min(1, Math.hypot(dx, dy));
+  const theta = Math.atan2(-dy, dx);
+  const dR = r * Math.cos(theta) * chromaScale;
+  const dG = r * Math.cos(theta - (2 * Math.PI) / 3) * chromaScale;
+  const dB = r * Math.cos(theta - (4 * Math.PI) / 3) * chromaScale;
+  const clamp = (v: number) => Math.max(minVal, Math.min(maxVal, v));
+  return [clamp(y + dR), clamp(y + dG), clamp(y + dB)];
+}
+
+function rgbToWheelDisk(rgb: [number, number, number], chromaScale: number): { dx: number; dy: number; y: number } {
+  const y = (rgb[0] + rgb[1] + rgb[2]) / 3;
+  const r0 = rgb[0] - y;
+  const g0 = rgb[1] - y;
+  const b0 = rgb[2] - y;
+  let dx = ((2 / 3) * (r0 - 0.5 * g0 - 0.5 * b0)) / chromaScale;
+  let dy = -((g0 - b0) / Math.sqrt(3)) / chromaScale;
+  const mag = Math.hypot(dx, dy);
+  if (mag > 1) {
+    dx /= mag;
+    dy /= mag;
+  }
+  return { dx, dy, y };
+}
+
+function currentColorGradeParams(): ColorGradeParams {
+  return {
+    exposure_ev: Number(slCgExp.value),
+    contrast: Number(slCgCon.value),
+    pivot: 0.18,
+    saturation: Number(slCgSat.value),
+    temperature: Number(slCgTemp.value),
+    tint: Number(slCgTint.value),
+    lift: wheelDiskToRgb(wheelState.lift.dx, wheelState.lift.dy, wheelState.lift.y, 0.25, -0.5, 0.5),
+    gamma: wheelDiskToRgb(wheelState.gamma.dx, wheelState.gamma.dy, wheelState.gamma.y, 0.45, 0.2, 2.5),
+    gain: wheelDiskToRgb(wheelState.gain.dx, wheelState.gain.dy, wheelState.gain.y, 0.65, 0.2, 2.5),
+  };
+}
+
+function updateColorGradeReadouts() {
+  const p = currentColorGradeParams();
+  document.getElementById("val-cg-exp")!.textContent = p.exposure_ev.toFixed(2);
+  document.getElementById("val-cg-con")!.textContent = p.contrast.toFixed(2);
+  document.getElementById("val-cg-sat")!.textContent = p.saturation.toFixed(2);
+  document.getElementById("val-cg-temp")!.textContent = p.temperature.toFixed(2);
+  document.getElementById("val-cg-tint")!.textContent = p.tint.toFixed(2);
+  const fmt3 = (v: [number, number, number]) => `${v[0].toFixed(2)}·${v[1].toFixed(2)}·${v[2].toFixed(2)}`;
+  readLiftEl.textContent = fmt3(p.lift);
+  readGammaEl.textContent = fmt3(p.gamma);
+  readGainEl.textContent = fmt3(p.gain);
+}
+
+function drawSingleColorWheel(c: HTMLCanvasElement, dx: number, dy: number) {
+  const g = c.getContext("2d");
+  if (!g) return;
+  const w = c.width;
+  const h = c.height;
+  const cx = w / 2;
+  const cy = h / 2;
+  const rad = Math.min(cx, cy) - 5;
+
+  g.clearRect(0, 0, w, h);
+
+  // Dark inner well
+  g.beginPath();
+  g.arc(cx, cy, rad, 0, Math.PI * 2);
+  g.fillStyle = "#0a0c10";
+  g.fill();
+
+  // Spectrum hue ring matching exact wheelDiskToRgb orientation (0=Red, 120=Green, 240=Blue)
+  const steps = 60;
+  for (let i = 0; i < steps; i++) {
+    const a0 = (i / steps) * Math.PI * 2;
+    const a1 = ((i + 1.2) / steps) * Math.PI * 2;
+    const hueDeg = ((a0 * 180) / Math.PI + 360) % 360;
+    g.beginPath();
+    // Canvas Y goes down, our theta = atan2(-dy, dx) goes CCW -> negate angle on canvas
+    g.arc(cx, cy, rad - 2, -a1, -a0);
+    g.strokeStyle = `hsl(${hueDeg}, 78%, 52%)`;
+    g.lineWidth = 4;
+    g.stroke();
+  }
+
+  // Subtle radial color glow inside disk
+  const innerRad = rad - 6;
+  const radial = g.createRadialGradient(cx, cy, 2, cx, cy, innerRad);
+  radial.addColorStop(0, "rgba(255,255,255,0.03)");
+  radial.addColorStop(1, "rgba(255,255,255,0.09)");
+  g.beginPath();
+  g.arc(cx, cy, innerRad, 0, Math.PI * 2);
+  g.fillStyle = radial;
+  g.fill();
+
+  // Crosshair reticle
+  g.strokeStyle = "rgba(148, 163, 184, 0.22)";
+  g.lineWidth = 1;
+  g.beginPath();
+  g.moveTo(cx - innerRad, cy);
+  g.lineTo(cx + innerRad, cy);
+  g.moveTo(cx, cy - innerRad);
+  g.lineTo(cx, cy + innerRad);
+  g.stroke();
+
+  // Offset line + draggable puck
+  const px = cx + dx * (innerRad - 3);
+  const py = cy + dy * (innerRad - 3);
+  if (Math.hypot(dx, dy) > 0.02) {
+    g.strokeStyle = "rgba(217, 155, 56, 0.7)";
+    g.lineWidth = 1.2;
+    g.beginPath();
+    g.moveTo(cx, cy);
+    g.lineTo(px, py);
+    g.stroke();
+  }
+  g.beginPath();
+  g.arc(px, py, 4.5, 0, Math.PI * 2);
+  g.fillStyle = "#f8fafc";
+  g.fill();
+  g.strokeStyle = "#e0483e";
+  g.lineWidth = 1.8;
+  g.stroke();
+}
+
+function drawAllColorWheels() {
+  drawSingleColorWheel(wheelLiftCanvas, wheelState.lift.dx, wheelState.lift.dy);
+  drawSingleColorWheel(wheelGammaCanvas, wheelState.gamma.dx, wheelState.gamma.dy);
+  drawSingleColorWheel(wheelGainCanvas, wheelState.gain.dx, wheelState.gain.dy);
+  updateColorGradeReadouts();
+}
+
+function loadColorGradeFromClip(clipId: string) {
+  const found = findClipAndTrack(clipId);
+  const gradeNode = found?.clip.fx_graph.nodes.find((n) => n.op.toLowerCase().includes("color"));
+  const p = (gradeNode?.params ?? {}) as Partial<ColorGradeParams>;
+
+  slCgExp.value = String(typeof p.exposure_ev === "number" ? p.exposure_ev : 0);
+  slCgCon.value = String(typeof p.contrast === "number" ? p.contrast : 1);
+  slCgSat.value = String(typeof p.saturation === "number" ? p.saturation : 1);
+  slCgTemp.value = String(typeof p.temperature === "number" ? p.temperature : 0);
+  slCgTint.value = String(typeof p.tint === "number" ? p.tint : 0);
+
+  const lift = Array.isArray(p.lift) && p.lift.length === 3 ? (p.lift as [number, number, number]) : ([0, 0, 0] as [number, number, number]);
+  const gamma = Array.isArray(p.gamma) && p.gamma.length === 3 ? (p.gamma as [number, number, number]) : ([1, 1, 1] as [number, number, number]);
+  const gain = Array.isArray(p.gain) && p.gain.length === 3 ? (p.gain as [number, number, number]) : ([1, 1, 1] as [number, number, number]);
+
+  wheelState.lift = rgbToWheelDisk(lift, 0.25);
+  wheelState.gamma = rgbToWheelDisk(gamma, 0.45);
+  wheelState.gain = rgbToWheelDisk(gain, 0.65);
+  slLiftY.value = String(wheelState.lift.y);
+  slGammaY.value = String(wheelState.gamma.y);
+  slGainY.value = String(wheelState.gain.y);
+  drawAllColorWheels();
+}
+
+function applyScopesReportToUi(sc: ColorScopesReport) {
+  document.getElementById("sc-avg-ire")!.textContent = `${sc.avg_luma_ire.toFixed(1)} IRE`;
+  document.getElementById("sc-clip-hi")!.textContent = `${sc.clipped_highlights_pct.toFixed(1)} %`;
+  document.getElementById("sc-crush-blk")!.textContent = `${sc.crushed_blacks_pct.toFixed(1)} %`;
+  document.getElementById("sc-rgb-mean")!.textContent = `${Math.round(sc.mean_rgb[0] * 255)}/${Math.round(sc.mean_rgb[1] * 255)}/${Math.round(sc.mean_rgb[2] * 255)}`;
+  drawLumaHistogram(sc.luma_histogram_16);
+  drawRgbParade(sc.mean_rgb);
+}
+
+async function requestColorPreview() {
+  const clipId = colorClipSelect.value;
+  if (!clipId) return;
+  if (colorPreviewInFlight) {
+    colorPreviewDirty = true;
+    return;
+  }
+  colorPreviewInFlight = true;
+  colorPreviewDirty = false;
+  lastRequestStart = performance.now();
+  try {
+    const res = await fetch("/api/color/preview", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-AetherCut-Token": sessionToken,
+      },
+      body: JSON.stringify({
+        tick: currentTick,
+        clip_id: clipId,
+        params: currentColorGradeParams(),
+        max_w: 960,
+      }),
+    });
+    if (res.ok) {
+      const scHdr = res.headers.get("X-AetherCut-Scopes");
+      if (scHdr) {
+        try {
+          applyScopesReportToUi(JSON.parse(scHdr) as ColorScopesReport);
+        } catch {
+          // ignore
+        }
+      }
+      const qoiBytes = new Uint8Array(await res.arrayBuffer());
+      drawQoiToCanvas(qoiBytes);
+      latencyBadge.textContent = `${(performance.now() - lastRequestStart).toFixed(1)} ms`;
+    }
+  } finally {
+    colorPreviewInFlight = false;
+    if (colorPreviewDirty) void requestColorPreview();
+  }
+}
+
+async function commitColorGrade() {
+  const clipId = colorClipSelect.value;
+  if (!clipId) return;
+  colorCommitStatus.textContent = "Schreibe atomaren Color-Grade OCC-Patch…";
+  try {
+    await fetchJson("/api/color/commit", {
+      method: "POST",
+      body: JSON.stringify({
+        clip_id: clipId,
+        params: currentColorGradeParams(),
+      }),
+    });
+    colorCommitStatus.textContent = `Color Grade gespeichert für ${clipId} (1 atomarer Patch)`;
+    await refreshState();
+  } catch (err) {
+    colorCommitStatus.textContent = `Fehler: ${String(err)}`;
+  }
+}
+
+function bindColorWheel(
+  c: HTMLCanvasElement,
+  key: "lift" | "gamma" | "gain",
+  ySlider: HTMLInputElement,
+  neutralY: number,
+) {
+  let dragging = false;
+  const updateFromPointer = (ev: PointerEvent) => {
+    const rect = c.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const rad = Math.max(10, Math.min(rect.width, rect.height) / 2 - 11);
+    let dx = (ev.clientX - cx) / rad;
+    let dy = (ev.clientY - cy) / rad;
+    const mag = Math.hypot(dx, dy);
+    if (mag > 1) {
+      dx /= mag;
+      dy /= mag;
+    }
+    wheelState[key].dx = dx;
+    wheelState[key].dy = dy;
+    drawAllColorWheels();
+    void requestColorPreview();
+  };
+
+  c.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    stopPlayback();
+    dragging = true;
+    try {
+      c.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    updateFromPointer(e);
+  });
+  c.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    updateFromPointer(e);
+  });
+  c.addEventListener("pointerup", () => {
+    if (!dragging) return;
+    dragging = false;
+    void commitColorGrade();
+  });
+  c.addEventListener("dblclick", () => {
+    wheelState[key] = { dx: 0, dy: 0, y: neutralY };
+    ySlider.value = String(neutralY);
+    drawAllColorWheels();
+    void requestColorPreview();
+    void commitColorGrade();
+  });
+
+  ySlider.addEventListener("input", () => {
+    wheelState[key].y = Number(ySlider.value);
+    updateColorGradeReadouts();
+    void requestColorPreview();
+  });
+  ySlider.addEventListener("change", () => void commitColorGrade());
+  ySlider.addEventListener("dblclick", () => {
+    wheelState[key].y = neutralY;
+    ySlider.value = String(neutralY);
+    updateColorGradeReadouts();
+    void requestColorPreview();
+    void commitColorGrade();
+  });
+}
+
+// Deliver / Async MP4 Export helpers
+function stopExportPolling() {
+  if (exportPollTimer !== null) {
+    window.clearInterval(exportPollTimer);
+    exportPollTimer = null;
+  }
+}
+
+function updateExportUi(info: ExportJobInfo) {
+  const total = Math.max(1, info.total_frames);
+  const pct = Math.min(100, Math.round((info.progress_frames / total) * 100));
+  expProgressFill.style.width = `${pct}%`;
+  expFramesTxt.textContent = `${info.progress_frames} / ${info.total_frames} Frames`;
+  expPctTxt.textContent = `${pct}%`;
+  const sec = (info.elapsed_ms / 1000).toFixed(1);
+
+  if (info.state === "working") {
+    expStateBadge.textContent = "RENDERT…";
+    expStateBadge.style.color = "var(--resolve-gold)";
+    expDetailLog.textContent = `GPU Compositing + Rec.709 H.264 Encoding läuft (${sec}s)…`;
+    btnExportStart.disabled = true;
+    btnExportCancel.classList.remove("hidden");
+    btnExportDownload.classList.add("hidden");
+  } else if (info.state === "completed") {
+    stopExportPolling();
+    activeExportJobId = null;
+    completedExportJobId = info.job_id;
+    completedExportFilename = basenameOf(info.output_path);
+    expStateBadge.textContent = "FERTIG";
+    expStateBadge.style.color = "var(--ok)";
+    const enc = info.encoders ? `${info.encoders.video_encoder} + ${info.encoders.audio_encoder}` : "MP4";
+    const peak = info.audio_report ? ` · Peak ${info.audio_report.peak_dbfs.toFixed(1)} dBFS` : "";
+    expDetailLog.textContent = `Export abgeschlossen in ${sec}s (${enc}${peak}) → ${info.output_path}`;
+    btnExportStart.disabled = false;
+    btnExportCancel.classList.add("hidden");
+    btnExportDownload.classList.remove("hidden");
+    setStatusHint(`MP4-Export fertig: ${completedExportFilename} (${sec}s)`);
+  } else if (info.state === "cancelled") {
+    stopExportPolling();
+    activeExportJobId = null;
+    expStateBadge.textContent = "ABGEBROCHEN";
+    expStateBadge.style.color = "var(--warn)";
+    expDetailLog.textContent = `Export nach ${sec}s abgebrochen.`;
+    btnExportStart.disabled = false;
+    btnExportCancel.classList.add("hidden");
+  } else {
+    stopExportPolling();
+    activeExportJobId = null;
+    expStateBadge.textContent = "FEHLER";
+    expStateBadge.style.color = "var(--err)";
+    expDetailLog.textContent = `Export fehlgeschlagen: ${info.error ?? "Unbekannter Fehler"}`;
+    btnExportStart.disabled = false;
+    btnExportCancel.classList.add("hidden");
+  }
+}
+
+async function startMp4Export() {
+  stopPlayback();
+  btnExportStart.disabled = true;
+  btnExportDownload.classList.add("hidden");
+  expStateBadge.textContent = "STARTET…";
+  try {
+    const info = await fetchJson<ExportJobInfo>("/api/export/start", {
+      method: "POST",
+      body: JSON.stringify({
+        filename: expFilenameIn.value.trim() || "aethercut_export.mp4",
+        video_bitrate_mbps: Number(expBitrateSel.value) || 8,
+        audio_bitrate_kbps: Number(expAudioBitrateSel.value) || 192,
+      }),
+    });
+    activeExportJobId = info.job_id;
+    updateExportUi(info);
+    stopExportPolling();
+    exportPollTimer = window.setInterval(async () => {
+      if (!activeExportJobId) {
+        stopExportPolling();
+        return;
+      }
+      try {
+        const st = await fetchJson<ExportJobInfo>(`/api/export/status/${activeExportJobId}`);
+        updateExportUi(st);
+      } catch {
+        // ignore transient poll error
+      }
+    }, 250);
+  } catch (err) {
+    btnExportStart.disabled = false;
+    expStateBadge.textContent = "FEHLER";
+    expDetailLog.textContent = `Start fehlgeschlagen: ${String(err)}`;
+  }
+}
+
 // LIVE COLOR SCOPES RENDERER (DaVinci Resolve Style)
 async function refreshScopes() {
   try {
     const sc = await fetchJson<ColorScopesReport>(`/api/scopes?tick=${currentTick}`);
-    document.getElementById("sc-avg-ire")!.textContent = `${sc.avg_luma_ire.toFixed(1)} IRE`;
-    document.getElementById("sc-clip-hi")!.textContent = `${sc.clipped_highlights_pct.toFixed(1)} %`;
-    document.getElementById("sc-crush-blk")!.textContent = `${sc.crushed_blacks_pct.toFixed(1)} %`;
-    document.getElementById("sc-rgb-mean")!.textContent = `${Math.round(sc.mean_rgb[0] * 255)}/${Math.round(sc.mean_rgb[1] * 255)}/${Math.round(sc.mean_rgb[2] * 255)}`;
-    drawLumaHistogram(sc.luma_histogram_16);
-    drawRgbParade(sc.mean_rgb);
+    applyScopesReportToUi(sc);
   } catch {
     // ignore transient error
   }
@@ -1601,6 +2669,10 @@ async function runLinter() {
       <span>QC: ${report.passed ? "PASS" : "BLOCKED"}</span>
       <span>ERR ${report.error_count} · WARN ${report.warning_count}</span>
     `;
+    expQcPill.className = `exp-qc-pill ${report.passed ? "pass" : "fail"}`;
+    expQcPill.textContent = report.passed
+      ? `QC: PASS (${report.warning_count} W)`
+      : `QC: ${report.error_count} ERR`;
     lintListEl.innerHTML = "";
     if (report.issues.length === 0) {
       lintListEl.innerHTML = `<div class="empty-hint">Keine technischen Fehler oder Warnungen erkannt.</div>`;
@@ -1868,6 +2940,11 @@ document.querySelectorAll<HTMLButtonElement>(".page-btn").forEach((btn) => {
       upperDeck.classList.remove("hide-left");
       setChromaLive(false);
       switchRightTab("linter");
+    } else if (page === "deliver") {
+      upperDeck.classList.add("hide-left");
+      setChromaLive(false);
+      switchRightTab("deliver");
+      void runLinter();
     }
   });
 });
@@ -1970,10 +3047,17 @@ document.getElementById("btn-chroma-prescan")!.addEventListener("click", async (
   await commitChromaParams();
 });
 
-// Sync vertical scroll between track headers and clip lanes
+// Sync vertical scroll between track headers and clip lanes (both directions via wheel)
 timelineLanesScroll.addEventListener("scroll", () => {
   trackHeadersList.scrollTop = timelineLanesScroll.scrollTop;
 });
+trackHeadersList.addEventListener(
+  "wheel",
+  (e) => {
+    timelineLanesScroll.scrollTop += e.deltaY;
+  },
+  { passive: true },
+);
 
 // Timeline scrubbing (Ruler + Playhead Cap + Empty Lanes click & drag)
 function startTimelineScrub(ev: PointerEvent, captureEl: HTMLElement) {
@@ -2135,6 +3219,8 @@ branchSelect.addEventListener("change", async () => {
 });
 
 function stopPlayback() {
+  playSessionId += 1;
+  stopAudioSource();
   if (!playing) return;
   playing = false;
   btnPlay.classList.remove("playing");
@@ -2148,7 +3234,13 @@ function stopPlayback() {
 
 function playbackLoop(nowMs: number) {
   if (!playing) return;
-  const elapsedSec = (nowMs - playStartWallMs) / 1000;
+  updateLiveVuMeter();
+
+  const elapsedSec =
+    audioPlaybackActive && audioCtx && audioCtx.state === "running"
+      ? Math.max(0, audioCtx.currentTime - playStartCtxTime)
+      : (nowMs - playStartWallMs) / 1000;
+
   let target = playStartTick + Math.round(elapsedSec * TICKS_PER_SEC);
   const maxTick = maxPlayableTick();
 
@@ -2157,6 +3249,8 @@ function playbackLoop(nowMs: number) {
       playStartWallMs = nowMs;
       playStartTick = 0;
       target = 0;
+      stopAudioSource();
+      void startSyncedAudio(playSessionId, 0);
     } else {
       stopPlayback();
       requestFrame(maxTick, { draft: false });
@@ -2177,7 +3271,16 @@ function togglePlay() {
     requestFrame(currentTick, { draft: false });
     return;
   }
+
+  // Unlock/resume AudioContext synchronously inside user gesture (critical for Firefox!)
+  const ctxAudio = ensureAudioContext();
+  if (ctxAudio.state === "suspended") {
+    void ctxAudio.resume();
+  }
+
   playing = true;
+  playSessionId += 1;
+  const mySession = playSessionId;
   btnPlay.classList.add("playing");
   iconPlay.classList.add("hidden");
   iconPause.classList.remove("hidden");
@@ -2187,10 +3290,59 @@ function togglePlay() {
   }
   playStartWallMs = performance.now();
   playStartTick = currentTick;
+  void startSyncedAudio(mySession, currentTick / TICKS_PER_SEC);
   playRafId = requestAnimationFrame(playbackLoop);
 }
 
 btnPlay.addEventListener("click", togglePlay);
+
+// Master Audio Controls (Mute + Volume Slider)
+btnAudioMute.addEventListener("click", () => {
+  ensureAudioContext();
+  masterMuted = !masterMuted;
+  applyMasterGain();
+  setStatusHint(masterMuted ? "Master-Audio stummgeschaltet" : `Master-Audio aktiv (${Math.round(masterVolume * 100)}%)`);
+});
+masterVolumeSlider.addEventListener("input", () => {
+  ensureAudioContext();
+  masterVolume = Math.max(0, Math.min(1, Number(masterVolumeSlider.value) / 100));
+  if (masterVolume > 0 && masterMuted) masterMuted = false;
+  applyMasterGain();
+});
+
+// Add Track Buttons (Timeline Toolbar)
+btnAddVideoTrack.addEventListener("click", () => void addTrack("video"));
+btnAddAudioTrack.addEventListener("click", () => void addTrack("audio"));
+
+// Media Import Button + File Picker + Drag & Drop from Explorer
+btnImportMedia.addEventListener("click", () => mediaFileInput.click());
+mediaDropBar.addEventListener("click", (e) => {
+  if ((e.target as HTMLElement).closest(".drop-autoplace")) return;
+  mediaFileInput.click();
+});
+mediaFileInput.addEventListener("change", () => {
+  if (mediaFileInput.files && mediaFileInput.files.length > 0) {
+    void uploadMediaFiles(mediaFileInput.files);
+    mediaFileInput.value = "";
+  }
+});
+
+for (const dropEl of [mediaDropBar, mediaPoolList]) {
+  dropEl.addEventListener("dragover", (e) => {
+    if (!(e.dataTransfer?.types?.includes("Files") ?? false)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    dropEl.classList.add("drag-over");
+  });
+  dropEl.addEventListener("dragleave", () => dropEl.classList.remove("drag-over"));
+  dropEl.addEventListener("drop", async (e) => {
+    dropEl.classList.remove("drag-over");
+    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      e.preventDefault();
+      await uploadMediaFiles(e.dataTransfer.files);
+    }
+  });
+}
 
 // Keyboard Shortcuts (DaVinci Resolve Studio conventions)
 window.addEventListener("keydown", (e) => {
@@ -2237,6 +3389,11 @@ window.addEventListener("keydown", (e) => {
   } else if (e.key === "n" || e.key === "N") {
     snappingEnabled = !snappingEnabled;
     updateToolButtons();
+  } else if (e.shiftKey && e.key.toLowerCase() === "m") {
+    e.preventDefault();
+    ensureAudioContext();
+    masterMuted = !masterMuted;
+    applyMasterGain();
   } else if (e.key === "Delete" || e.key === "Backspace") {
     if (selectedClipId) {
       e.preventDefault();
@@ -2256,4 +3413,113 @@ window.addEventListener("resize", () => {
 });
 
 updateSliderLabels();
+drawVuMeter(0);
+updateAudioUiIndicators(false);
+
+// Bind 3-Way Color Wheels, Primary Sliders, Fusion Node-Graph Buttons & Deliver Export
+bindColorWheel(wheelLiftCanvas, "lift", slLiftY, 0);
+bindColorWheel(wheelGammaCanvas, "gamma", slGammaY, 1);
+bindColorWheel(wheelGainCanvas, "gain", slGainY, 1);
+drawAllColorWheels();
+
+const cgSliders: Array<[HTMLInputElement, number]> = [
+  [slCgExp, 0],
+  [slCgCon, 1],
+  [slCgSat, 1],
+  [slCgTemp, 0],
+  [slCgTint, 0],
+];
+for (const [sl, defVal] of cgSliders) {
+  sl.addEventListener("input", () => {
+    updateColorGradeReadouts();
+    void requestColorPreview();
+  });
+  sl.addEventListener("change", () => void commitColorGrade());
+  sl.addEventListener("dblclick", () => {
+    sl.value = String(defVal);
+    updateColorGradeReadouts();
+    void requestColorPreview();
+    void commitColorGrade();
+  });
+}
+
+colorClipSelect.addEventListener("change", () => {
+  if (colorClipSelect.value) {
+    loadColorGradeFromClip(colorClipSelect.value);
+    const f = findClipAndTrack(colorClipSelect.value);
+    if (f) {
+      selectedClipId = f.clip.id;
+      renderFxNodeGraph();
+    }
+  }
+});
+
+chromaClipSelect.addEventListener("change", () => {
+  const t = getSelectedChromaTarget();
+  if (t) {
+    selectedClipId = t.clipId;
+    renderFxNodeGraph();
+  }
+});
+
+btnResetGrade.addEventListener("click", () => {
+  wheelState.lift = { dx: 0, dy: 0, y: 0 };
+  wheelState.gamma = { dx: 0, dy: 0, y: 1 };
+  wheelState.gain = { dx: 0, dy: 0, y: 1 };
+  slLiftY.value = "0";
+  slGammaY.value = "1";
+  slGainY.value = "1";
+  slCgExp.value = "0";
+  slCgCon.value = "1";
+  slCgSat.value = "1";
+  slCgTemp.value = "0";
+  slCgTint.value = "0";
+  drawAllColorWheels();
+  void requestColorPreview();
+  void commitColorGrade();
+});
+
+btnNodeAddKeyer.addEventListener("click", async () => {
+  const clip = resolveActiveFxClip();
+  if (!clip) return;
+  chromaClipSelect.value = `${clip.id}::${clip.asset_id}`;
+  await commitChromaParams();
+  await refreshState();
+});
+
+btnNodeAddColor.addEventListener("click", async () => {
+  const clip = resolveActiveFxClip();
+  if (!clip) return;
+  colorClipSelect.value = clip.id;
+  await commitColorGrade();
+  setChromaLive(false);
+  switchRightTab("scopes");
+});
+
+btnExportStart.addEventListener("click", () => void startMp4Export());
+btnExportCancel.addEventListener("click", async () => {
+  if (!activeExportJobId) return;
+  await fetchJson(`/api/export/cancel/${activeExportJobId}`, { method: "POST" });
+});
+btnExportDownload.addEventListener("click", async () => {
+  if (!completedExportJobId) return;
+  try {
+    const res = await fetch(`/api/export/download/${completedExportJobId}`, {
+      headers: { "X-AetherCut-Token": sessionToken },
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = completedExportFilename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+  } catch (err) {
+    expDetailLog.textContent = `Download fehlgeschlagen: ${String(err)}`;
+  }
+});
+
 void bootstrap();

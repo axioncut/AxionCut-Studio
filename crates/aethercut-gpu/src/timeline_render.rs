@@ -2,8 +2,9 @@
 
 use crate::context::GpuError;
 use crate::renderer::{CompositeLayer, GpuCompositor};
+use crate::vfx::ColorGradeParams;
 use aethercut_io::{DecodedVideoFrame, DecoderPool, FrameIndexStore};
-use aethercut_ir::{Clip, ProjectDocument, Tick, TrackKind, TransitionKind};
+use aethercut_ir::{Clip, EffectOp, ProjectDocument, Tick, TrackKind, TransitionKind};
 use std::collections::HashMap;
 
 /// Evaluate all visible video tracks at `tick` and composite them on the GPU into sRGB RGBA8.
@@ -37,8 +38,17 @@ pub fn render_timeline_frame_with_fx(
     video_stream_map: &HashMap<String, i32>,
     fx_hook: &mut dyn FnMut(&Clip, &mut DecodedVideoFrame),
 ) -> Result<Vec<u8>, GpuError> {
-    let mut decoded_frames: Vec<(DecodedVideoFrame, [f32; 2], [f32; 2], f32, [f32; 2], [f32; 4], f32, aethercut_ir::BlendMode)> =
-        Vec::new();
+    let mut decoded_frames: Vec<(
+        DecodedVideoFrame,
+        [f32; 2],
+        [f32; 2],
+        f32,
+        [f32; 2],
+        [f32; 4],
+        f32,
+        aethercut_ir::BlendMode,
+        Option<ColorGradeParams>,
+    )> = Vec::new();
 
     for track in &doc.tracks {
         if track.muted || matches!(track.kind, TrackKind::Audio) {
@@ -93,6 +103,13 @@ pub fn render_timeline_frame_with_fx(
                 }
             }
 
+            let color_grade = clip
+                .fx_graph
+                .nodes
+                .iter()
+                .find(|n| n.enabled && matches!(n.op, EffectOp::ColorGradePrimary))
+                .and_then(|n| serde_json::from_value::<ColorGradeParams>(n.params.clone()).ok());
+
             decoded_frames.push((
                 frame,
                 clip.transform.position.evaluate(local_tick),
@@ -102,13 +119,14 @@ pub fn render_timeline_frame_with_fx(
                 clip.transform.crop,
                 opacity,
                 clip.blend_mode,
+                color_grade,
             ));
         }
     }
 
     let layers: Vec<CompositeLayer<'_>> = decoded_frames
         .iter()
-        .map(|(f, pos, scale, rot, anchor, crop, opacity, blend)| CompositeLayer {
+        .map(|(f, pos, scale, rot, anchor, crop, opacity, blend, grade)| CompositeLayer {
             width: f.width,
             height: f.height,
             rgba8: &f.rgba,
@@ -119,6 +137,7 @@ pub fn render_timeline_frame_with_fx(
             crop: *crop,
             opacity: *opacity,
             blend_mode: *blend,
+            color_grade: grade.clone(),
         })
         .collect();
 

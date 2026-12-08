@@ -7,11 +7,13 @@
 //!   (never exposed in URL query parameters!)
 //! - Binary 20-byte header + lossless QOI frame stream (< 25 ms pause/scrub) for 100% Firefox stability.
 
-use aethercut_ir::Tick;
+use aethercut_gpu::ColorGradeParams;
+use aethercut_ir::{ColorBranch, Tick, TrackKind};
 use aethercut_keyer::{ChromaKeyParams, DiagViewMode};
 use aethercut_mcp::AetherEngine;
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -32,6 +34,7 @@ pub struct WebState {
     pub port: u16,
     pub thumb_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     pub waveform_cache: Arc<Mutex<HashMap<String, Vec<f32>>>>,
+    pub audio_mix_cache: Arc<Mutex<Option<(u64, f32, Vec<u8>)>>>,
 }
 
 impl WebState {
@@ -43,6 +46,7 @@ impl WebState {
             port,
             thumb_cache: Arc::new(Mutex::new(HashMap::new())),
             waveform_cache: Arc::new(Mutex::new(HashMap::new())),
+            audio_mix_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -77,12 +81,20 @@ pub fn build_router(state: WebState, static_dist_dir: PathBuf) -> Router {
         .route("/api/frame", get(api_frame))
         .route("/api/thumbnail", get(api_thumbnail))
         .route("/api/waveform", get(api_waveform))
+        .route("/api/audio/mix", get(api_audio_mix))
         .route("/api/timeline/move", post(api_timeline_move))
         .route("/api/timeline/trim", post(api_timeline_trim))
         .route("/api/timeline/split", post(api_timeline_split))
         .route("/api/timeline/delete", post(api_timeline_delete))
         .route("/api/timeline/place", post(api_timeline_place))
+        .route("/api/track/add", post(api_track_add))
+        .route("/api/track/delete", post(api_track_delete))
         .route("/api/track/mute", post(api_track_mute))
+        .route(
+            "/api/media/upload",
+            post(api_media_upload).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
+        )
+        .route("/api/media/import_path", post(api_media_import_path))
         .route("/api/clip/transform", post(api_clip_transform))
         .route("/api/project/undo", post(api_project_undo))
         .route("/api/project/redo", post(api_project_redo))
@@ -93,6 +105,14 @@ pub fn build_router(state: WebState, static_dist_dir: PathBuf) -> Router {
         .route("/api/chroma/prescan", post(api_chroma_prescan))
         .route("/api/chroma/preview", post(api_chroma_preview))
         .route("/api/chroma/commit", post(api_chroma_commit))
+        .route("/api/color/preview", post(api_color_preview))
+        .route("/api/color/commit", post(api_color_commit))
+        .route("/api/fx/toggle", post(api_fx_toggle))
+        .route("/api/fx/remove", post(api_fx_remove))
+        .route("/api/export/start", post(api_export_start))
+        .route("/api/export/status/{job_id}", get(api_export_status))
+        .route("/api/export/cancel/{job_id}", post(api_export_cancel))
+        .route("/api/export/download/{job_id}", get(api_export_download))
         .route("/ws", get(ws_handler))
         .with_state(state);
 
@@ -443,6 +463,341 @@ async fn api_track_mute(
     }
 }
 
+async fn api_audio_mix(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let current_rev = st.engine.project_snapshot().revision_id;
+    if let Some((cached_rev, peak_db, wav)) = st.audio_mix_cache.lock().unwrap().as_ref() {
+        if *cached_rev == current_rev {
+            return (
+                [
+                    (header::CONTENT_TYPE, "audio/wav".to_string()),
+                    (header::CACHE_CONTROL, "no-store".to_string()),
+                    (
+                        header::HeaderName::from_static("x-aethercut-revision"),
+                        cached_rev.to_string(),
+                    ),
+                    (
+                        header::HeaderName::from_static("x-aethercut-peak-dbfs"),
+                        format!("{peak_db:.2}"),
+                    ),
+                ],
+                wav.clone(),
+            )
+                .into_response();
+        }
+    }
+
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.render_timeline_audio_wav()).await {
+        Ok(Ok((rev, report, wav))) => {
+            *st.audio_mix_cache.lock().unwrap() = Some((rev, report.peak_dbfs, wav.clone()));
+            (
+                [
+                    (header::CONTENT_TYPE, "audio/wav".to_string()),
+                    (header::CACHE_CONTROL, "no-store".to_string()),
+                    (
+                        header::HeaderName::from_static("x-aethercut-revision"),
+                        rev.to_string(),
+                    ),
+                    (
+                        header::HeaderName::from_static("x-aethercut-peak-dbfs"),
+                        format!("{:.2}", report.peak_dbfs),
+                    ),
+                ],
+                wav,
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AddTrackReq {
+    kind: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn api_track_add(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<AddTrackReq>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let kind = match body.kind.to_ascii_lowercase().as_str() {
+        "audio" => TrackKind::Audio,
+        "graphics_native" => TrackKind::GraphicsNative,
+        "graphics_web" => TrackKind::GraphicsWeb,
+        "adjustment" => TrackKind::Adjustment,
+        _ => TrackKind::Video,
+    };
+    match st.engine.track_add(kind, body.name) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteTrackReq {
+    track_id: String,
+}
+
+async fn api_track_delete(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<DeleteTrackReq>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    match st.engine.track_remove(&body.track_id) {
+        Ok(summary) => Json(summary).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn sanitize_upload_filename(raw: &str) -> String {
+    let decoded = percent_decode_lossy(raw);
+    let base = decoded
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or("upload.bin");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "upload.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_color_branch_opt(raw: Option<&str>) -> Option<ColorBranch> {
+    match raw?.to_ascii_lowercase().as_str() {
+        "graphics" => Some(ColorBranch::Graphics),
+        "camera" => Some(ColorBranch::Camera),
+        _ => None,
+    }
+}
+
+async fn api_media_upload(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    if body.is_empty() {
+        return (StatusCode::BAD_REQUEST, "Leere Datei hochgeladen").into_response();
+    }
+    let raw_name = headers
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("media.bin");
+    let safe_name = sanitize_upload_filename(raw_name);
+    let color_branch = parse_color_branch_opt(
+        headers
+            .get("x-color-branch")
+            .and_then(|v| v.to_str().ok()),
+    );
+    let auto_place = headers
+        .get("x-auto-place")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let target_track = headers
+        .get("x-target-track")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty());
+    let timeline_start: Tick = headers
+        .get("x-timeline-start")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<Tick>().ok())
+        .unwrap_or(0)
+        .max(0);
+
+    let base_dir = st
+        .engine
+        .project_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("imported_media");
+
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+        std::fs::create_dir_all(&base_dir)?;
+        let mut dest = base_dir.join(&safe_name);
+        if dest.exists() {
+            let stem = dest
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("media")
+                .to_string();
+            let ext = dest
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{e}"))
+                .unwrap_or_default();
+            let short_id = &Uuid::new_v4().simple().to_string()[..6];
+            dest = base_dir.join(format!("{stem}_{short_id}{ext}"));
+        }
+        std::fs::write(&dest, &body)?;
+        let mut imported = eng.media_import_auto(&dest, color_branch)?;
+        let asset_id = imported["asset_id"].as_str().unwrap_or("").to_string();
+        let kind_str = imported["probed"]["asset"]["kind"]
+            .as_str()
+            .unwrap_or("video")
+            .to_string();
+
+        if auto_place && !asset_id.is_empty() {
+            let is_audio = kind_str.eq_ignore_ascii_case("audio");
+            let track_id = if let Some(tid) = target_track {
+                tid
+            } else {
+                let doc = eng.project_snapshot();
+                if let Some(existing) = doc
+                    .tracks
+                    .iter()
+                    .find(|t| matches!(t.kind, TrackKind::Audio) == is_audio)
+                {
+                    existing.id.clone()
+                } else {
+                    let added = eng.track_add(
+                        if is_audio {
+                            TrackKind::Audio
+                        } else {
+                            TrackKind::Video
+                        },
+                        None,
+                    )?;
+                    added["track_id"].as_str().unwrap_or("v1").to_string()
+                }
+            };
+            let _ = eng.timeline_place_asset(&track_id, &asset_id, timeline_start, None)?;
+            imported["placed_track_id"] = json!(track_id);
+        }
+        Ok(imported)
+    })
+    .await
+    {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ImportPathReq {
+    path: String,
+    #[serde(default)]
+    color_branch: Option<String>,
+    #[serde(default)]
+    auto_place: bool,
+    #[serde(default)]
+    target_track_id: Option<String>,
+    #[serde(default)]
+    timeline_start: Tick,
+}
+
+async fn api_media_import_path(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ImportPathReq>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let path = PathBuf::from(body.path.trim().trim_matches('"'));
+    if !path.exists() {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("Datei nicht gefunden: {}", path.display()),
+        )
+            .into_response();
+    }
+    let color_branch = parse_color_branch_opt(body.color_branch.as_deref());
+    let eng = st.engine.clone();
+    let auto_place = body.auto_place;
+    let target_track = body.target_track_id;
+    let timeline_start = body.timeline_start.max(0);
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+        let mut imported = eng.media_import_auto(&path, color_branch)?;
+        let asset_id = imported["asset_id"].as_str().unwrap_or("").to_string();
+        let kind_str = imported["probed"]["asset"]["kind"]
+            .as_str()
+            .unwrap_or("video")
+            .to_string();
+        if auto_place && !asset_id.is_empty() {
+            let is_audio = kind_str.eq_ignore_ascii_case("audio");
+            let track_id = if let Some(tid) = target_track {
+                tid
+            } else {
+                let doc = eng.project_snapshot();
+                if let Some(existing) = doc
+                    .tracks
+                    .iter()
+                    .find(|t| matches!(t.kind, TrackKind::Audio) == is_audio)
+                {
+                    existing.id.clone()
+                } else {
+                    let added = eng.track_add(
+                        if is_audio {
+                            TrackKind::Audio
+                        } else {
+                            TrackKind::Video
+                        },
+                        None,
+                    )?;
+                    added["track_id"].as_str().unwrap_or("v1").to_string()
+                }
+            };
+            let _ = eng.timeline_place_asset(&track_id, &asset_id, timeline_start, None)?;
+            imported["placed_track_id"] = json!(track_id);
+        }
+        Ok(imported)
+    })
+    .await
+    {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 struct ClipTransformReq {
     clip_id: String,
@@ -690,6 +1045,225 @@ async fn api_chroma_commit(
     }
 }
 
+#[derive(Deserialize)]
+struct ColorPreviewReq {
+    tick: Tick,
+    clip_id: String,
+    params: ColorGradeParams,
+    #[serde(default)]
+    max_w: Option<u32>,
+}
+
+async fn api_color_preview(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ColorPreviewReq>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let eng = st.engine.clone();
+    let tick = body.tick;
+    let clip_id = body.clip_id;
+    let params = body.params;
+    let max_w = body.max_w;
+    match tokio::task::spawn_blocking(move || {
+        eng.render_color_preview_qoi(tick, &clip_id, &params, max_w)
+    })
+    .await
+    {
+        Ok(Ok((_w, _h, scopes, qoi))) => {
+            let scopes_json = serde_json::to_string(&scopes).unwrap_or_else(|_| "{}".into());
+            (
+                [
+                    (header::CONTENT_TYPE, "image/qoi".to_string()),
+                    (
+                        header::HeaderName::from_static("x-aethercut-scopes"),
+                        scopes_json,
+                    ),
+                ],
+                qoi,
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ColorCommitReq {
+    clip_id: String,
+    params: ColorGradeParams,
+}
+
+async fn api_color_commit(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ColorCommitReq>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    match st.engine.fx_set_color_grade(&body.clip_id, &body.params) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct FxToggleReq {
+    clip_id: String,
+    node_id: String,
+    enabled: bool,
+}
+
+async fn api_fx_toggle(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<FxToggleReq>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    match st
+        .engine
+        .fx_toggle_node(&body.clip_id, &body.node_id, body.enabled)
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct FxRemoveReq {
+    clip_id: String,
+    node_id: String,
+}
+
+async fn api_fx_remove(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<FxRemoveReq>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    match st.engine.fx_remove_node(&body.clip_id, &body.node_id) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExportStartReq {
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default = "default_video_bitrate_mbps")]
+    video_bitrate_mbps: f32,
+    #[serde(default = "default_audio_bitrate_kbps")]
+    audio_bitrate_kbps: u32,
+}
+
+fn default_video_bitrate_mbps() -> f32 {
+    8.0
+}
+fn default_audio_bitrate_kbps() -> u32 {
+    192
+}
+
+async fn api_export_start(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ExportStartReq>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let raw_name = body
+        .filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("aethercut_export.mp4");
+    let mut safe = sanitize_upload_filename(raw_name);
+    if !safe.to_ascii_lowercase().ends_with(".mp4") {
+        safe.push_str(".mp4");
+    }
+    let out_dir = st
+        .engine
+        .project_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("exports");
+    let out_path = out_dir.join(safe);
+    let v_bps = ((body.video_bitrate_mbps.clamp(1.0, 50.0)) * 1_000_000.0) as u64;
+    let a_bps = (body.audio_bitrate_kbps.clamp(96, 384) as u64) * 1_000;
+
+    match st.engine.export_video_async(out_path, v_bps, a_bps) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn api_export_status(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    AxumPath(job_id): AxumPath<String>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    match st.engine.job_status(&job_id) {
+        Some(info) => Json(info).into_response(),
+        None => (StatusCode::NOT_FOUND, "Unbekannter Export-Job").into_response(),
+    }
+}
+
+async fn api_export_cancel(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    AxumPath(job_id): AxumPath<String>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let ok = st.engine.job_cancel(&job_id);
+    Json(json!({ "cancelled": ok })).into_response()
+}
+
+async fn api_export_download(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    AxumPath(job_id): AxumPath<String>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let Some(info) = st.engine.job_status(&job_id) else {
+        return (StatusCode::NOT_FOUND, "Unbekannter Export-Job").into_response();
+    };
+    let path = PathBuf::from(&info.output_path);
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("aethercut_export.mp4")
+        .to_string();
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, "video/mp4".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{fname}\""),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+    }
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(st): State<WebState>,
@@ -797,5 +1371,84 @@ mod tests {
         let mut good_lh = HeaderMap::new();
         good_lh.insert(header::ORIGIN, HeaderValue::from_static("http://localhost:7842"));
         assert!(st.is_allowed_origin(&good_lh));
+    }
+
+    #[test]
+    fn track_add_remove_and_wav_mix_work_end_to_end() {
+        let engine = Arc::new(AetherEngine::new(None).unwrap());
+        let added_v = engine.track_add(TrackKind::Video, None).unwrap();
+        let added_a = engine
+            .track_add(TrackKind::Audio, Some("Voiceover".into()))
+            .unwrap();
+        let vid = added_v["track_id"].as_str().unwrap().to_string();
+        let aid = added_a["track_id"].as_str().unwrap().to_string();
+        assert_eq!(engine.project_snapshot().tracks.len(), 2);
+
+        let (rev, _rep, wav) = engine.render_timeline_audio_wav().unwrap();
+        assert!(rev >= 2);
+        assert!(wav.len() >= 44);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+
+        engine.track_remove(&aid).unwrap();
+        engine.track_remove(&vid).unwrap();
+        assert_eq!(engine.project_snapshot().tracks.len(), 0);
+    }
+
+    #[test]
+    fn fx_dag_preserves_chroma_and_color_grade_nodes_and_toggles() {
+        use aethercut_ir::{AssetKind, AssetRecord, IrOp, IrTransaction, TICKS_PER_SEC};
+
+        let engine = Arc::new(AetherEngine::new(None).unwrap());
+        let added_v = engine.track_add(TrackKind::Video, None).unwrap();
+        let vid = added_v["track_id"].as_str().unwrap().to_string();
+        let rev = engine.project_snapshot().revision_id;
+        engine
+            .project_apply_patch(
+                IrTransaction {
+                    base_revision_id: rev,
+                    reason: "add dummy asset".into(),
+                    ops: vec![IrOp::UpsertAsset {
+                        asset: AssetRecord {
+                            id: "a1".into(),
+                            path: "dummy.mp4".into(),
+                            sha256: "abc".into(),
+                            kind: AssetKind::Video,
+                            color_branch: ColorBranch::Camera,
+                            duration_ticks: 3 * TICKS_PER_SEC,
+                            width: Some(1920),
+                            height: Some(1080),
+                            fps: None,
+                            is_vfr: false,
+                            audio_sample_rate: None,
+                            audio_channels: None,
+                        },
+                    }],
+                },
+                false,
+            )
+            .unwrap();
+        engine.timeline_place_asset(&vid, "a1", 0, None).unwrap();
+        let clip_id = engine.project_snapshot().tracks[0].clips[0].id.clone();
+
+        engine
+            .fx_set_chroma_key(&clip_id, &ChromaKeyParams::default())
+            .unwrap();
+        let mut grade = ColorGradeParams::default();
+        grade.exposure_ev = 0.5;
+        engine.fx_set_color_grade(&clip_id, &grade).unwrap();
+
+        let snap = engine.project_snapshot();
+        let dag = &snap.tracks[0].clips[0].fx_graph;
+        assert_eq!(dag.nodes.len(), 2);
+        assert_eq!(dag.topological_order().unwrap(), vec!["chroma_key", "color_grade"]);
+
+        engine.fx_toggle_node(&clip_id, "color_grade", false).unwrap();
+        assert!(!engine.project_snapshot().tracks[0].clips[0].fx_graph.nodes[1].enabled);
+
+        engine.fx_remove_node(&clip_id, "chroma_key").unwrap();
+        let dag2 = &engine.project_snapshot().tracks[0].clips[0].fx_graph;
+        assert_eq!(dag2.nodes.len(), 1);
+        assert_eq!(dag2.topological_order().unwrap(), vec!["color_grade"]);
     }
 }

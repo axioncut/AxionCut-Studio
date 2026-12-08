@@ -1,7 +1,7 @@
 # AetherCut — Projekt-Übergabe (Session Handoff)
 
 **Stand:** 2026-12-08 · **Repository:** `D:\A_AI_Experi\antigravity\Aethercut` · **Branch:** `master`  
-**Status:** Alle 4 Must-Have-Phasen (**M0–M14 + Gates 1–4**), Live-8-Pass-GPU-Chroma-Keying im Timeline-Renderer, 1080p30-Demo-Renderer (`aethercut demo`), **Release-Build** (`target/release/aethercut.exe`) und das interaktive **DaVinci Resolve Studio Pro-NLE Web-UI v2** (Drag&Drop-Clips, Trimmen, Filmstrip-Minibilder, Audio-Wellenformen, synchronisierter Coalesced-Scrubber, Blade-Split, Track-Mute/Solo, Transform-Editor, Undo/Redo) sind fertig, live im Browser verifiziert (**40/40 Tests grün, 0 Warnings**) und sauber committet.
+**Status:** Alle 4 Must-Have-Phasen (**M0–M14 + Gates 1–4**), Live-8-Pass-GPU-Chroma-Keying + Live-GPU-Color-Grading (`color_grade.wgsl`) im Timeline-Renderer, 1080p30-Demo-Renderer (`aethercut demo`), **Release-Build** (`target/release/aethercut.exe`) und das interaktive **DaVinci Resolve Studio Pro-NLE Web-UI v3** (synchronisierte 48-kHz-WebAudio-Wiedergabe + Live-VU-Meter, Spur-Erstellung/-Löschung, Medien-Import + Drag&Drop auf Spuren, **3-Wege Color Wheels** Lift/Gamma/Gain mit Live-GPU-Vorschau & Scopes, visueller **Fusion FX Node-Graph**, **Deliver-Page** mit asynchronem MP4-Export, Fortschrittsbalken & Download) sind fertig, live im Browser verifiziert (**42/42 Tests grün, 0 Warnings**) und sauber committet.
 
 ---
 
@@ -39,6 +39,7 @@
 | `7b9dad2` | **Studio UI v1** | Komplettes **DaVinci Resolve Studio Pro-NLE Web-UI** (`web-inspector/`) + Live-API-Endpoints `/api/project` (Media Pool & Marker) und `/api/scopes` (Luma-Histogramm & RGB-Parade) |
 | `d69023e` | **Session Handoff** | `README.md` aktualisiert und `HANDOFF.md` für nahtlose Session-Übergabe angelegt |
 | `edb8aa4` | **Studio UI v2 + Release** | Interaktives Timeline-Editing (Drag&Drop-Move, Cross-Track, Left/Right-Trim, Blade-Split, Delete, Magnetic Snap, Track Mute/Solo, Transform-Editor, Undo/Redo), Filmstrip-Minibilder (`/api/thumbnail`) & Audio-Wellenformen (`/api/waveform`), synchronisierter Frame-Scrubber & Latest-Seek-Coalescing im WS-Server, FFmpeg-EOF-Decoder-Fix (`at_eof`), `IrOp::MoveClip` + `IrOp::SetTrackMuted` inkl. Unit-Test (**40/40 Tests grün**) & optimierter Release-Build (~`70 ms` Frame-Latenz) |
+| *aktuell* | **Studio UI v3 (Audio, Tracks, Color Wheels, Node-Graph, Deliver)** | Synchronisierte 48-kHz-WebAudio-Wiedergabe (`/api/audio/mix` + Master-Mute/Volume/VU-Meter), `+ Video-Spur` / `+ Audio-Spur` & Spur-Löschung (`/api/track/add`, `/api/track/delete`), Medien-Upload & Drag&Drop auf Spuren (`/api/media/upload`, `/api/media/import_path`), Live-GPU-Color-Grading (`shaders/vfx/color_grade.wgsl` im `GpuCompositor`) mit interaktiven **3-Wege Color Wheels** (Lift/Gamma/Gain + Exposure/Contrast/Saturation/Temp/Tint, `/api/color/preview` & `/api/color/commit`), visueller **Fusion FX Node-Graph** (`/api/fx/toggle`, `/api/fx/remove`), **Deliver-Page** mit asynchronem MP4-Export, Live-Fortschrittsbalken, Abbrechen & Download (`/api/export/*`) (**42/42 Tests grün**) |
 
 ---
 
@@ -49,9 +50,12 @@
   - `demo_output/aethercut_demo.srt`, `.vtt`, `.chapters.txt`, `demo_project.json`
 - **Web-Inspector-Endpunkte (`crates/aethercut-daemon/src/web_server.rs`, Port `7842`, Release-Binary `target/release/aethercut.exe`):**
   - `GET /api/bootstrap`, `GET /api/summary`, `GET /api/project`, `GET /api/scopes?tick=`, `GET /api/frame?tick=&max_w=`, `GET /api/lint`
-  - `GET /api/thumbnail?asset_id=&tick=&w=&h=` (PNG-Cache mit dunklem Studio-Checkerboard für transparente Overlays) & `GET /api/waveform?asset_id=&bins=` (gecachte Audio-Peaks)
+  - `GET /api/thumbnail?asset_id=&tick=&w=&h=` (PNG-Cache mit dunklem Studio-Checkerboard für transparente Overlays), `GET /api/waveform?asset_id=&bins=` (gecachte Audio-Peaks) & `GET /api/audio/mix` (revisions-gecachter 48-kHz-Stereo-WAV-Mix)
   - `POST /api/timeline/move`, `POST /api/timeline/trim`, `POST /api/timeline/split`, `POST /api/timeline/delete`, `POST /api/timeline/place`
-  - `POST /api/track/mute`, `POST /api/clip/transform`, `POST /api/project/undo`, `POST /api/project/redo`
+  - `POST /api/track/add`, `POST /api/track/delete`, `POST /api/track/mute`, `POST /api/media/upload`, `POST /api/media/import_path`
+  - `POST /api/clip/transform`, `POST /api/project/undo`, `POST /api/project/redo`
+  - `POST /api/color/preview` (GPU QOI + `X-AetherCut-Scopes`), `POST /api/color/commit`, `POST /api/fx/toggle`, `POST /api/fx/remove`
+  - `POST /api/export/start`, `GET /api/export/status/{id}`, `POST /api/export/cancel/{id}`, `GET /api/export/download/{id}`
   - `GET/POST /api/comments`, `POST /api/comments/{id}/resolve`, `POST /api/branch/checkout`
   - `POST /api/chroma/prescan`, `POST /api/chroma/preview` (QOI + `X-AetherCut-Chroma-Metrics`), `POST /api/chroma/commit` (1 atomarer OCC-Patch)
   - `WS /ws` (Origin-Check gegen CSWSH + Session-Token im 1. Frame + Latest-Seek-Coalescing via `tokio::select!` & `spawn_blocking` + 20-Byte Binary Header + lossless QOI inkl. optionalem 960px Scrub-Draft + 1080p Auto-Settle)

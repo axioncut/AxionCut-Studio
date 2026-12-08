@@ -67,7 +67,20 @@
             <button class="panel-tab active" data-left-tab="media">Media Pool</button>
             <button class="panel-tab" data-left-tab="markers">Chapters</button>
           </div>
-          <span id="media-count" class="panel-count">0</span>
+          <div class="panel-hdr-right">
+            <button id="btn-import-media" class="mini-btn accent" title="Video-, Audio- oder Bilddateien importieren">
+              + Import
+            </button>
+            <span id="media-count" class="panel-count">0</span>
+          </div>
+          <input type="file" id="media-file-input" class="hidden" multiple accept="video/*,audio/*,image/*,.mp4,.mkv,.mov,.webm,.wav,.mp3,.flac,.ogg,.m4a,.png,.jpg,.jpeg,.webp" />
+        </div>
+        <div id="media-drop-bar" class="media-drop-bar" title="Dateien aus dem Explorer hierher ziehen oder klicken zum Importieren">
+          <span class="drop-bar-txt">Video / Audio hier ablegen oder <strong>+ Import</strong></span>
+          <label class="drop-autoplace" title="Importierte Dateien automatisch auf die Timeline legen">
+            <input type="checkbox" id="chk-import-autoplace" checked />
+            <span>Auf Timeline</span>
+          </label>
         </div>
         <div id="left-tab-media" class="panel-scroll media-pool-list"></div>
         <div id="left-tab-markers" class="panel-scroll markers-list hidden"></div>
@@ -132,7 +145,22 @@
           </div>
           <div class="transport-bar">
             <div class="transport-left">
-              <span id="active-clip-indicator" class="micro-lbl">Kein Clip gewählt</span>
+              <div class="audio-monitor" title="Live-Audio-Wiedergabe (48 kHz Multi-Track Mix)">
+                <button id="btn-audio-mute" class="t-btn audio-btn" title="Master-Audio stummschalten (Shift+M)">
+                  <svg id="icon-vol-on" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor"/>
+                    <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+                  </svg>
+                  <svg id="icon-vol-off" class="hidden" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor"/>
+                    <line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>
+                  </svg>
+                </button>
+                <input type="range" id="master-volume" class="r-range vol-slider" min="0" max="100" step="1" value="100" title="Master-Lautstärke" />
+                <canvas id="audio-vu-canvas" class="audio-vu" width="56" height="12" title="Live Audio-Pegel (dBFS)"></canvas>
+                <span id="audio-state-pill" class="audio-pill">AUDIO</span>
+              </div>
+              <span id="active-clip-indicator" class="micro-lbl clip-ind-trunc">Kein Clip gewählt</span>
             </div>
             <div class="transport-center">
               <button id="btn-start" class="t-btn" title="Zum Anfang (Home)">
@@ -174,8 +202,9 @@
         <div class="panel-header">
           <div class="panel-tabs">
             <button class="panel-tab active" data-tab="video">Video</button>
-            <button class="panel-tab" data-tab="chroma">Keyer</button>
-            <button class="panel-tab" data-tab="scopes">Scopes</button>
+            <button class="panel-tab" data-tab="chroma">Fusion</button>
+            <button class="panel-tab" data-tab="scopes">Color</button>
+            <button class="panel-tab" data-tab="deliver">Deliver</button>
             <button class="panel-tab" data-tab="review">Review <span id="pin-count" class="mini-badge">0</span></button>
             <button class="panel-tab" data-tab="linter">QC <span id="lint-count" class="mini-badge">0</span></button>
           </div>
@@ -231,8 +260,19 @@
           </div>
         </div>
 
-        <!-- TAB: 3D KEYER / CHROMA QUALIFIER -->
+        <!-- TAB: FUSION NODE-GRAPH & 3D CHROMA KEYER -->
         <div id="tab-chroma" class="inspector-panel hidden">
+          <div class="insp-section">
+            <div class="insp-section-hdr">
+              <span>FUSION FX NODE-GRAPH (DAG)</span>
+              <div class="node-add-group">
+                <button id="btn-node-add-keyer" class="mini-btn" title="8-Pass GPU Chroma-Keyer Node hinzufügen">+ Keyer</button>
+                <button id="btn-node-add-color" class="mini-btn" title="Primary Color-Grade Node hinzufügen">+ Color</button>
+              </div>
+            </div>
+            <div id="fx-node-graph" class="fx-node-graph"></div>
+          </div>
+
           <div class="insp-section">
             <div class="insp-section-hdr">
               <span>3D CHROMA KEYER (8-PASS WGSL)</span>
@@ -301,21 +341,74 @@
           </div>
         </div>
 
-        <!-- TAB: LIVE COLOR SCOPES -->
+        <!-- TAB: COLOR WHEELS (LIFT/GAMMA/GAIN) & LIVE SCOPES -->
         <div id="tab-scopes" class="inspector-panel hidden">
+          <div class="insp-section">
+            <div class="insp-section-hdr">
+              <span>3-WEGE COLOR WHEELS (REC.709)</span>
+              <button id="btn-reset-grade" class="mini-btn" title="Color Grade für diesen Clip zurücksetzen">Reset</button>
+            </div>
+            <div class="chroma-target-row">
+              <select id="color-clip-select" class="studio-select full"></select>
+            </div>
+            <div class="color-wheels-grid">
+              <div class="wheel-card">
+                <div class="wheel-title">LIFT</div>
+                <canvas id="wheel-lift" class="color-wheel-canvas" width="94" height="94" title="Schatten (Ziehen = Farbstich, Doppelklick = Reset)"></canvas>
+                <input type="range" id="sl-lift-y" class="r-range wheel-y" min="-0.35" max="0.35" step="0.005" value="0" title="Lift Master (Schatten-Helligkeit)" />
+                <div id="read-lift" class="wheel-readout">0.00 · 0.00 · 0.00</div>
+              </div>
+              <div class="wheel-card">
+                <div class="wheel-title">GAMMA</div>
+                <canvas id="wheel-gamma" class="color-wheel-canvas" width="94" height="94" title="Mitteltöne (Ziehen = Farbstich, Doppelklick = Reset)"></canvas>
+                <input type="range" id="sl-gamma-y" class="r-range wheel-y" min="0.4" max="1.8" step="0.01" value="1" title="Gamma Master (Mittelton-Helligkeit)" />
+                <div id="read-gamma" class="wheel-readout">1.00 · 1.00 · 1.00</div>
+              </div>
+              <div class="wheel-card">
+                <div class="wheel-title">GAIN</div>
+                <canvas id="wheel-gain" class="color-wheel-canvas" width="94" height="94" title="Lichter (Ziehen = Farbstich, Doppelklick = Reset)"></canvas>
+                <input type="range" id="sl-gain-y" class="r-range wheel-y" min="0.3" max="2.0" step="0.01" value="1" title="Gain Master (Lichter-Helligkeit)" />
+                <div id="read-gain" class="wheel-readout">1.00 · 1.00 · 1.00</div>
+              </div>
+            </div>
+            <div class="resolve-sliders compact-sliders">
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Exposure (EV)</span><span id="val-cg-exp" class="num-val">0.00</span></div>
+                <input type="range" id="sl-cg-exp" class="r-range" min="-2.0" max="2.0" step="0.05" value="0" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Contrast</span><span id="val-cg-con" class="num-val">1.00</span></div>
+                <input type="range" id="sl-cg-con" class="r-range" min="0.4" max="2.0" step="0.02" value="1.0" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Saturation</span><span id="val-cg-sat" class="num-val">1.00</span></div>
+                <input type="range" id="sl-cg-sat" class="r-range" min="0.0" max="2.0" step="0.02" value="1.0" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Temp (Warm/Kalt)</span><span id="val-cg-temp" class="num-val">0.00</span></div>
+                <input type="range" id="sl-cg-temp" class="r-range" min="-1.0" max="1.0" step="0.02" value="0" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Tint (Grün/Magenta)</span><span id="val-cg-tint" class="num-val">0.00</span></div>
+                <input type="range" id="sl-cg-tint" class="r-range" min="-1.0" max="1.0" step="0.02" value="0" />
+              </div>
+            </div>
+            <div id="color-commit-status" class="micro-status">Ziehen = GPU Live-Preview · Loslassen = 1 atomarer OCC-Patch</div>
+          </div>
+
           <div class="insp-section">
             <div class="insp-section-hdr">
               <span>LUMA HISTOGRAM (REC.709 IRE)</span>
               <button id="btn-refresh-scopes" class="mini-btn">Messen</button>
             </div>
             <div class="scope-box">
-              <canvas id="scope-hist-canvas" width="300" height="130"></canvas>
+              <canvas id="scope-hist-canvas" width="300" height="110"></canvas>
             </div>
           </div>
           <div class="insp-section">
             <div class="insp-section-hdr">RGB PARADE BALANCE</div>
             <div class="scope-box">
-              <canvas id="scope-rgb-canvas" width="300" height="90"></canvas>
+              <canvas id="scope-rgb-canvas" width="300" height="76"></canvas>
             </div>
           </div>
           <div class="insp-section">
@@ -326,6 +419,66 @@
               <div class="tele-card"><span class="tele-lbl">BLACKS &lt;1</span><strong id="sc-crush-blk" class="tele-val">-- %</strong></div>
               <div class="tele-card"><span class="tele-lbl">RGB MEAN</span><strong id="sc-rgb-mean" class="tele-val">--</strong></div>
             </div>
+          </div>
+        </div>
+
+        <!-- TAB: DELIVER / MP4 EXPORT -->
+        <div id="tab-deliver" class="inspector-panel hidden">
+          <div class="insp-section">
+            <div class="insp-section-hdr">
+              <span>RENDER SETTINGS (H.264 REC.709)</span>
+              <span id="exp-qc-pill" class="exp-qc-pill">QC: --</span>
+            </div>
+            <div class="deliver-form">
+              <label class="t-lbl">Dateiname (.mp4)</label>
+              <input type="text" id="exp-filename" class="studio-text-input" value="aethercut_export.mp4" />
+
+              <label class="t-lbl">Video-Qualität (Bitrate)</label>
+              <select id="exp-bitrate" class="studio-select full">
+                <option value="4">Draft / Schnell — 4 Mbps</option>
+                <option value="8" selected>YouTube / Web 1080p — 8 Mbps</option>
+                <option value="16">Studio High — 16 Mbps</option>
+                <option value="25">Master Archive — 25 Mbps</option>
+              </select>
+
+              <label class="t-lbl">Audio (48 kHz Stereo AAC)</label>
+              <select id="exp-audio-bitrate" class="studio-select full">
+                <option value="192" selected>Broadcast Standard — 192 kbps</option>
+                <option value="320">Master Audio — 320 kbps</option>
+              </select>
+            </div>
+            <div class="kv-grid" style="margin-top:4px">
+              <span class="k">Format</span><span id="exp-spec-summary" class="v mono">1920×1080 · 30 fps</span>
+              <span class="k">Farbraum</span><span class="v">Rec.709 (1-1-1 TV)</span>
+              <span class="k">Zielordner</span><span class="v mono">exports/</span>
+            </div>
+            <div class="deliver-actions">
+              <button id="btn-export-start" class="studio-btn accent full-btn">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+                </svg>
+                Render MP4 starten
+              </button>
+              <button id="btn-export-cancel" class="studio-btn danger hidden">Abbrechen</button>
+            </div>
+          </div>
+
+          <div class="insp-section" id="exp-progress-section">
+            <div class="insp-section-hdr">
+              <span>RENDER QUEUE / FORTSCHRITT</span>
+              <span id="exp-state-badge" class="mono micro-lbl">BEREIT</span>
+            </div>
+            <div class="exp-progress-track">
+              <div id="exp-progress-fill" class="exp-progress-fill" style="width:0%"></div>
+            </div>
+            <div class="exp-progress-meta">
+              <span id="exp-frames-txt" class="mono">0 / 0 Frames</span>
+              <span id="exp-pct-txt" class="mono">0%</span>
+            </div>
+            <div id="exp-detail-log" class="micro-status">Wähle oben die Einstellungen und klicke auf „Render MP4 starten“.</div>
+            <button id="btn-export-download" class="studio-btn ok-btn hidden">
+              MP4 herunterladen
+            </button>
           </div>
         </div>
 
@@ -383,8 +536,15 @@
             </svg>
           </button>
           <div class="sep-v"></div>
+          <button id="btn-add-video-track" class="tl-add-track-btn video" title="Neue Video-Spur (V) zur Timeline hinzufügen">
+            + Video-Spur
+          </button>
+          <button id="btn-add-audio-track" class="tl-add-track-btn audio" title="Neue Audio-Spur (A) zur Timeline hinzufügen">
+            + Audio-Spur
+          </button>
+          <div class="sep-v"></div>
           <span class="tl-title" id="tl-project-label">Main Timeline</span>
-          <span id="tl-status-hint" class="tl-hint">Clip ziehen = Verschieben · Rand ziehen = Trimmen · Ruler = Scrubben</span>
+          <span id="tl-status-hint" class="tl-hint">+ Video/Audio-Spur · Medien auf Spur ziehen · Rand = Trimmen</span>
         </div>
         <div class="tl-tools-right">
           <span class="micro-lbl">ZOOM</span>
@@ -450,6 +610,14 @@
         <path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
       </svg>
       <span>QC &amp; Review</span>
+    </button>
+    <button class="page-btn" data-page="deliver">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+        <path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/>
+        <path d="M12 15l-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/>
+        <path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/>
+      </svg>
+      <span>Deliver</span>
     </button>
   </footer>
 
