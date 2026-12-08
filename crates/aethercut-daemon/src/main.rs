@@ -1,3 +1,4 @@
+mod admin_config;
 mod demo;
 mod web_server;
 

@@ -26,3 +26,5 @@ Thumbs.db
 *.log
 
 demo_output/
+aethercut.admin.json
+*.admin.json

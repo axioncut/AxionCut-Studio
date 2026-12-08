@@ -7,6 +7,9 @@
 //!   (never exposed in URL query parameters!)
 //! - Binary 20-byte header + lossless QOI frame stream (< 25 ms pause/scrub) for 100% Firefox stability.
 
+use crate::admin_config::{
+    self, AdminConfig, AiModelProfile, KEEP_SECRET_SENTINEL,
+};
 use aethercut_gpu::ColorGradeParams;
 use aethercut_ir::{ColorBranch, Tick, TrackKind};
 use aethercut_keyer::{ChromaKeyParams, DiagViewMode};
@@ -35,11 +38,15 @@ pub struct WebState {
     pub thumb_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     pub waveform_cache: Arc<Mutex<HashMap<String, Vec<f32>>>>,
     pub audio_mix_cache: Arc<Mutex<Option<(u64, f32, Vec<u8>)>>>,
+    pub admin_config: Arc<Mutex<AdminConfig>>,
+    pub admin_config_path: PathBuf,
 }
 
 impl WebState {
     pub fn new(engine: Arc<AetherEngine>, port: u16) -> Self {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let admin_config_path = PathBuf::from("aethercut.admin.json");
+        let admin_config = admin_config::load_or_default(&admin_config_path);
         Self {
             engine,
             session_token: token,
@@ -47,6 +54,8 @@ impl WebState {
             thumb_cache: Arc::new(Mutex::new(HashMap::new())),
             waveform_cache: Arc::new(Mutex::new(HashMap::new())),
             audio_mix_cache: Arc::new(Mutex::new(None)),
+            admin_config: Arc::new(Mutex::new(admin_config)),
+            admin_config_path,
         }
     }
 
@@ -113,6 +122,12 @@ pub fn build_router(state: WebState, static_dist_dir: PathBuf) -> Router {
         .route("/api/export/status/{job_id}", get(api_export_status))
         .route("/api/export/cancel/{job_id}", post(api_export_cancel))
         .route("/api/export/download/{job_id}", get(api_export_download))
+        .route(
+            "/api/admin/config",
+            get(api_admin_get_config).post(api_admin_save_config),
+        )
+        .route("/api/admin/reset", post(api_admin_reset_config))
+        .route("/api/admin/test_provider", post(api_admin_test_provider))
         .route("/ws", get(ws_handler))
         .with_state(state);
 
@@ -1261,6 +1276,139 @@ async fn api_export_download(
         )
             .into_response(),
         Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+    }
+}
+
+fn build_admin_payload(st: &WebState, cfg: &AdminConfig) -> serde_json::Value {
+    let view = admin_config::build_masked_view(cfg, &st.admin_config_path);
+    let doc = st.engine.project_snapshot();
+    let caps = st.engine.system_capabilities().ok();
+    let gpu_name = caps
+        .as_ref()
+        .map(|c| c.gpu.name.clone())
+        .unwrap_or_else(|| "Unbekannte GPU".into());
+    let gpu_backend = caps
+        .as_ref()
+        .map(|c| c.gpu.backend.clone())
+        .unwrap_or_else(|| "wgpu".into());
+    let vram_mb = caps.as_ref().map(|c| c.vram_budget_mb).unwrap_or(3400);
+    let enc_str = caps
+        .as_ref()
+        .map(|c| {
+            format!(
+                "{} + {}",
+                c.encoders_1080p30.video_encoder, c.encoders_1080p30.audio_encoder
+            )
+        })
+        .unwrap_or_else(|| "h264_mf + aac_mf".into());
+
+    json!({
+        "config": view,
+        "system": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "gpu_name": gpu_name,
+            "gpu_backend": gpu_backend,
+            "active_vram_budget_mb": vram_mb,
+            "detected_encoders": enc_str,
+            "active_project": doc.name,
+            "revision_id": doc.revision_id,
+            "lgpl_clean": true,
+        }
+    })
+}
+
+async fn api_admin_get_config(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let st_clone = st.clone();
+    match tokio::task::spawn_blocking(move || {
+        let cfg = st_clone.admin_config.lock().unwrap().clone();
+        build_admin_payload(&st_clone, &cfg)
+    })
+    .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_admin_save_config(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(incoming): Json<AdminConfig>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let st_clone = st.clone();
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+        let merged = {
+            let mut guard = st_clone.admin_config.lock().unwrap();
+            let next = admin_config::merge_preserving_secrets(&guard, incoming);
+            admin_config::save_atomic(&next, &st_clone.admin_config_path)?;
+            *guard = next.clone();
+            next
+        };
+        Ok(build_admin_payload(&st_clone, &merged))
+    })
+    .await
+    {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_admin_reset_config(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let st_clone = st.clone();
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+        let fresh = AdminConfig::default();
+        admin_config::save_atomic(&fresh, &st_clone.admin_config_path)?;
+        *st_clone.admin_config.lock().unwrap() = fresh.clone();
+        Ok(build_admin_payload(&st_clone, &fresh))
+    })
+    .await
+    {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TestProviderReq {
+    profile: AiModelProfile,
+}
+
+async fn api_admin_test_provider(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<TestProviderReq>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let st_clone = st.clone();
+    let mut profile = body.profile;
+    match tokio::task::spawn_blocking(move || {
+        let cfg = st_clone.admin_config.lock().unwrap().clone();
+        if profile.api_key == KEEP_SECRET_SENTINEL {
+            if let Some(prev) = cfg.models.iter().find(|p| p.id == profile.id) {
+                profile.api_key = prev.api_key.clone();
+            } else {
+                profile.api_key.clear();
+            }
+        }
+        admin_config::test_provider_connection(&cfg, &profile)
+    })
+    .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 

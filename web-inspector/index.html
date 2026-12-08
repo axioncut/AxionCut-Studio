@@ -48,6 +48,12 @@
       <span id="ws-status" class="status-chip ws-warn">
         <span class="led"></span><span id="ws-status-txt">OFFLINE</span>
       </span>
+      <button id="btn-open-admin" class="studio-btn admin-top-btn" title="Admin &amp; KI-Modelle konfigurieren">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+        <span>Admin</span>
+      </button>
       <button id="btn-refresh" class="icon-btn" title="Projektstatus aktualisieren">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
           <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
@@ -57,7 +63,7 @@
   </header>
 
   <!-- MAIN NLE WORKSPACE (UPPER DECK + LOWER TIMELINE) -->
-  <div class="studio-body">
+  <div class="studio-body" id="studio-body">
     <!-- UPPER DECK: LEFT MEDIA POOL | CENTER CINEMA VIEWER | RIGHT INSPECTOR -->
     <section class="upper-deck" id="upper-deck">
       <!-- LEFT DOCK: MEDIA POOL & MARKERS -->
@@ -576,6 +582,63 @@
     </section>
   </div>
 
+  <!-- FULL-WORKSPACE ADMIN & KI-SETTINGS CENTER -->
+  <section id="admin-workspace" class="admin-workspace hidden">
+    <aside class="admin-sidebar">
+      <div class="admin-sidebar-hdr">
+        <div class="admin-brand">ADMIN &amp; KONFIGURATION</div>
+        <div class="admin-sub">Lokal, Cloud, Hardware &amp; Standards</div>
+      </div>
+      <nav class="admin-nav">
+        <button class="admin-nav-btn active" data-admin-sec="models">
+          <span class="an-title">1. KI-Modelle &amp; Provider</span>
+          <span class="an-desc" id="admin-nav-models-meta">Lokal &amp; Cloud konfigurieren</span>
+        </button>
+        <button class="admin-nav-btn" data-admin-sec="routing">
+          <span class="an-title">2. Aufgaben-Routing</span>
+          <span class="an-desc">Welche KI erledigt welche Aufgabe?</span>
+        </button>
+        <button class="admin-nav-btn" data-admin-sec="hardware">
+          <span class="an-title">3. Hardware &amp; Performance</span>
+          <span class="an-desc">GPU, VRAM, Vorschau &amp; Export</span>
+        </button>
+        <button class="admin-nav-btn" data-admin-sec="broadcast">
+          <span class="an-title">4. Video, Audio &amp; QC</span>
+          <span class="an-desc">Rec.709, LUFS, Ducking &amp; Sprache</span>
+        </button>
+        <button class="admin-nav-btn" data-admin-sec="security">
+          <span class="an-title">5. Sicherheit, Lizenzen &amp; Pfade</span>
+          <span class="an-desc">Offline-Modus, Lizenzen &amp; Ordner</span>
+        </button>
+      </nav>
+      <div class="admin-sys-box" id="admin-sys-box">
+        <div class="admin-sys-hdr">SYSTEM-STATUS</div>
+        <div class="admin-sys-row"><span>GPU</span><strong id="adm-sys-gpu">--</strong></div>
+        <div class="admin-sys-row"><span>Encoder</span><strong id="adm-sys-enc">--</strong></div>
+        <div class="admin-sys-row"><span>VRAM-Limit</span><strong id="adm-sys-vram">--</strong></div>
+        <div class="admin-sys-row"><span>FFmpeg LGPL</span><strong class="ok-txt">PASS</strong></div>
+      </div>
+    </aside>
+
+    <div class="admin-main">
+      <div class="admin-topbar">
+        <div>
+          <h2 id="admin-section-title" class="admin-sec-title">KI-Modelle &amp; Provider (Lokal &amp; Cloud)</h2>
+          <p id="admin-section-desc" class="admin-sec-desc">Definiere lokale Modelle (Whisper, Ollama, LM Studio) und Cloud-APIs (Gemini, OpenAI, Anthropic, OpenRouter). API-Keys werden lokal gespeichert und niemals ins Projekt exportiert.</p>
+        </div>
+        <div class="admin-topbar-actions">
+          <span id="admin-save-status" class="admin-save-status">Bereit</span>
+          <button id="btn-admin-export-json" class="studio-btn" title="Einstellungen ohne API-Keys als JSON herunterladen">JSON Export</button>
+          <button id="btn-admin-reset" class="studio-btn" title="Auf Werkseinstellungen zurücksetzen">Werkseinstellungen</button>
+          <button id="btn-admin-save" class="studio-btn accent">Änderungen speichern</button>
+          <button id="btn-admin-close" class="studio-btn">Zurück zum Schnitt</button>
+        </div>
+      </div>
+
+      <div id="admin-content" class="admin-content"></div>
+    </div>
+  </section>
+
   <!-- FLOATING TIMELINE DRAG HUD -->
   <div id="drag-hud" class="drag-hud hidden"></div>
 
@@ -618,6 +681,12 @@
         <path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/>
       </svg>
       <span>Deliver</span>
+    </button>
+    <button class="page-btn" data-page="admin">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+        <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+      </svg>
+      <span>Admin</span>
     </button>
   </footer>
 

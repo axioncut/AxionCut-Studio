@@ -1,4 +1,5 @@
 import { decodeQoi } from "./qoi";
+import { initAdminCenter } from "./admin";
 
 interface ProjectSummary {
   name: string;
@@ -577,6 +578,29 @@ function setStatusHint(msg: string) {
   tlStatusHint.textContent = msg;
 }
 
+let scrubPreviewWidth = 960;
+let lastStudioPage = "edit";
+
+const adminCtrl = initAdminCenter({
+  getToken: () => sessionToken,
+  onClose: () => {
+    document.querySelectorAll<HTMLButtonElement>(".page-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.page === lastStudioPage);
+    });
+  },
+  onConfigApplied: (cfg) => {
+    scrubPreviewWidth = cfg.hardware.scrub_preview_width || 960;
+    const vb = String(Math.round(cfg.hardware.default_video_bitrate_mbps));
+    if (Array.from(expBitrateSel.options).some((o) => o.value === vb)) {
+      expBitrateSel.value = vb;
+    }
+    const ab = String(cfg.hardware.default_audio_bitrate_kbps);
+    if (Array.from(expAudioBitrateSel.options).some((o) => o.value === ab)) {
+      expAudioBitrateSel.value = ab;
+    }
+  },
+});
+
 async function bootstrap() {
   const boot = await fetchJson<{ token: string; branches: [string, number][]; active_branch: string }>("/api/bootstrap");
   sessionToken = boot.token;
@@ -591,6 +615,7 @@ async function bootstrap() {
   btnLoop.classList.toggle("active", loopPlayback);
   updateToolButtons();
   await refreshState();
+  void adminCtrl.load();
   connectWebSocket();
 }
 
@@ -2709,7 +2734,7 @@ function sendWsSeek(tick: number, draft: boolean) {
   wsPending = null;
   lastRequestStart = performance.now();
   const payload: Record<string, unknown> = { type: "seek", tick };
-  if (draft) payload.max_w = 960;
+  if (draft && scrubPreviewWidth < 1920) payload.max_w = scrubPreviewWidth;
   ws.send(JSON.stringify(payload));
 }
 
@@ -2809,7 +2834,10 @@ async function fetchFrameHttp(tick: number, draft = false) {
   httpPending = null;
   lastRequestStart = performance.now();
   try {
-    const q = draft ? `/api/frame?tick=${tick}&max_w=960` : `/api/frame?tick=${tick}`;
+    const q =
+      draft && scrubPreviewWidth < 1920
+        ? `/api/frame?tick=${tick}&max_w=${scrubPreviewWidth}`
+        : `/api/frame?tick=${tick}`;
     const res = await fetch(q, {
       headers: { "X-AetherCut-Token": sessionToken },
     });
@@ -2922,6 +2950,17 @@ document.querySelectorAll<HTMLButtonElement>(".page-btn").forEach((btn) => {
     const page = btn.dataset.page!;
     document.querySelectorAll(".page-btn").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
+
+    if (page === "admin") {
+      stopPlayback();
+      void adminCtrl.open();
+      return;
+    }
+
+    lastStudioPage = page;
+    if (adminCtrl.isOpen()) {
+      adminCtrl.close();
+    }
 
     if (page === "media" || page === "edit") {
       upperDeck.classList.remove("hide-left");
@@ -3346,6 +3385,15 @@ for (const dropEl of [mediaDropBar, mediaPoolList]) {
 
 // Keyboard Shortcuts (DaVinci Resolve Studio conventions)
 window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && adminCtrl.isOpen()) {
+    adminCtrl.close();
+    document.querySelectorAll<HTMLButtonElement>(".page-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.page === lastStudioPage);
+    });
+    return;
+  }
+  if (adminCtrl.isOpen()) return;
+
   const tag = (document.activeElement?.tagName ?? "").toLowerCase();
   if (tag === "textarea" || tag === "input" || tag === "select") return;
 

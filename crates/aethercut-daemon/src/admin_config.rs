@@ -1,0 +1,979 @@
+//! Persistent Admin & System Configuration for AetherCut Studio.
+//!
+//! Manages:
+//! - Local & Cloud AI Model Profiles (with secret masking & env-var resolution)
+//! - Per-task AI Routing (Primary + Fallback)
+//! - Hardware, GPU & Performance settings
+//! - Video / Audio Broadcast Standards (Rec.709, EBU R128 LUFS, QC)
+//! - Security, Commercial License Policy (`--strict-commercial-licenses`), Offline Mode & Paths
+//!
+//! Persisted atomically to `aethercut.admin.json` (gitignored so local API keys never leak!).
+
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+pub const KEEP_SECRET_SENTINEL: &str = "__KEEP_EXISTING_KEY__";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelLocation {
+    Local,
+    Cloud,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderKind {
+    LocalFile,
+    Ollama,
+    LmStudio,
+    LlamaCpp,
+    CustomLocal,
+    Gemini,
+    OpenAi,
+    Anthropic,
+    OpenRouter,
+    Deepgram,
+    ElevenLabs,
+    CustomCloud,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiModelProfile {
+    pub id: String,
+    pub label: String,
+    pub location: ModelLocation,
+    pub provider: AiProviderKind,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub model_name: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub local_path: String,
+    #[serde(default)]
+    pub api_key_env: String,
+    /// Stored on disk in gitignored `aethercut.admin.json`; masked before sending to browser!
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_license")]
+    pub license: String,
+    #[serde(default)]
+    pub estimated_vram_mb: u64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub notes: String,
+}
+
+fn default_license() -> String {
+    "MIT".into()
+}
+fn default_true() -> bool {
+    true
+}
+
+impl AiModelProfile {
+    pub fn is_commercial_safe(&self) -> bool {
+        !self.license.to_ascii_lowercase().contains("non-commercial")
+            && !self.license.to_ascii_lowercase().contains("gpl")
+    }
+
+    pub fn resolve_api_key(&self) -> Option<String> {
+        let trimmed = self.api_key.trim();
+        if !trimmed.is_empty() && trimmed != KEEP_SECRET_SENTINEL {
+            return Some(trimmed.to_string());
+        }
+        let env_name = self.api_key_env.trim();
+        if !env_name.is_empty() {
+            if let Ok(val) = std::env::var(env_name) {
+                let vt = val.trim();
+                if !vt.is_empty() {
+                    return Some(vt.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn env_key_present(&self) -> bool {
+        let env_name = self.api_key_env.trim();
+        !env_name.is_empty()
+            && std::env::var(env_name)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+    }
+
+    pub fn masked_key(&self) -> String {
+        let k = self.api_key.trim();
+        if k.is_empty() {
+            return String::new();
+        }
+        let chars: Vec<char> = k.chars().collect();
+        if chars.len() <= 6 {
+            "••••••".into()
+        } else {
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            format!("••••••••{tail}")
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRouteSlot {
+    pub primary_id: String,
+    #[serde(default)]
+    pub fallback_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRoutingConfig {
+    pub llm_director: TaskRouteSlot,
+    pub stt_transcribe: TaskRouteSlot,
+    pub voice_enhance: TaskRouteSlot,
+    pub translate_i18n: TaskRouteSlot,
+    pub vision_pii: TaskRouteSlot,
+    pub tts_voiceover: TaskRouteSlot,
+}
+
+impl Default for TaskRoutingConfig {
+    fn default() -> Self {
+        Self {
+            llm_director: TaskRouteSlot {
+                primary_id: "local-ollama".into(),
+                fallback_id: "cloud-gemini".into(),
+            },
+            stt_transcribe: TaskRouteSlot {
+                primary_id: "whisper-large-v3-turbo-q5_0".into(),
+                fallback_id: "cloud-deepgram".into(),
+            },
+            voice_enhance: TaskRouteSlot {
+                primary_id: "deepfilternet3".into(),
+                fallback_id: String::new(),
+            },
+            translate_i18n: TaskRouteSlot {
+                primary_id: "local-ollama".into(),
+                fallback_id: "cloud-gemini".into(),
+            },
+            vision_pii: TaskRouteSlot {
+                primary_id: "cloud-gemini".into(),
+                fallback_id: "local-ollama".into(),
+            },
+            tts_voiceover: TaskRouteSlot {
+                primary_id: "cloud-elevenlabs".into(),
+                fallback_id: String::new(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareConfig {
+    pub vram_budget_mb: u64,
+    pub decoder_pool_size: usize,
+    pub scrub_preview_width: u32,
+    pub prefer_hw_encoder: bool,
+    pub default_video_bitrate_mbps: f32,
+    pub default_audio_bitrate_kbps: u32,
+}
+
+impl Default for HardwareConfig {
+    fn default() -> Self {
+        Self {
+            vram_budget_mb: 3400,
+            decoder_pool_size: 4,
+            scrub_preview_width: 960,
+            prefer_hw_encoder: true,
+            default_video_bitrate_mbps: 8.0,
+            default_audio_bitrate_kbps: 192,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BroadcastConfig {
+    pub default_resolution: String,
+    pub default_fps: u32,
+    pub output_colorspace: String,
+    pub target_lufs: f32,
+    pub true_peak_dbtp: f32,
+    pub auto_duck_db: f32,
+    pub default_language: String,
+    pub max_subtitle_cps: f32,
+    pub silence_min_ms: u32,
+}
+
+impl Default for BroadcastConfig {
+    fn default() -> Self {
+        Self {
+            default_resolution: "1920x1080".into(),
+            default_fps: 30,
+            output_colorspace: "rec709".into(),
+            target_lufs: -16.0,
+            true_peak_dbtp: -1.0,
+            auto_duck_db: -14.0,
+            default_language: "de".into(),
+            max_subtitle_cps: 22.0,
+            silence_min_ms: 450,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityPathsConfig {
+    pub strict_commercial_licenses: bool,
+    pub offline_local_only: bool,
+    pub require_pii_human_signoff: bool,
+    pub models_dir: String,
+    pub exports_dir: String,
+    pub uploads_dir: String,
+}
+
+impl Default for SecurityPathsConfig {
+    fn default() -> Self {
+        Self {
+            strict_commercial_licenses: true,
+            offline_local_only: false,
+            require_pii_human_signoff: true,
+            models_dir: "third_party/models".into(),
+            exports_dir: "exports".into(),
+            uploads_dir: "imported_media".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminConfig {
+    pub schema_version: u32,
+    pub models: Vec<AiModelProfile>,
+    pub routing: TaskRoutingConfig,
+    pub hardware: HardwareConfig,
+    pub broadcast: BroadcastConfig,
+    pub security: SecurityPathsConfig,
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            models: default_ai_profiles(),
+            routing: TaskRoutingConfig::default(),
+            hardware: HardwareConfig::default(),
+            broadcast: BroadcastConfig::default(),
+            security: SecurityPathsConfig::default(),
+        }
+    }
+}
+
+pub fn default_ai_profiles() -> Vec<AiModelProfile> {
+    vec![
+        // --- BUILTIN LOCAL MODELS ---
+        AiModelProfile {
+            id: "whisper-large-v3-turbo-q5_0".into(),
+            label: "Whisper Large v3 Turbo (Lokal)".into(),
+            location: ModelLocation::Local,
+            provider: AiProviderKind::LocalFile,
+            roles: vec!["stt".into()],
+            model_name: "ggml-large-v3-turbo-q5_0.bin".into(),
+            base_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin".into(),
+            local_path: "ggml-large-v3-turbo-q5_0.bin".into(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            license: "MIT".into(),
+            estimated_vram_mb: 1650,
+            enabled: true,
+            builtin: true,
+            notes: "Lokale Offline-Transkription (DE/EN) über whisper-rs auf GTX 1660 Ti (~1,65 GB VRAM).".into(),
+        },
+        AiModelProfile {
+            id: "silero-vad-v5".into(),
+            label: "Silero VAD v5 (Sprachaktivität)".into(),
+            location: ModelLocation::Local,
+            provider: AiProviderKind::LocalFile,
+            roles: vec!["stt".into()],
+            model_name: "silero_vad.onnx".into(),
+            base_url: "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx".into(),
+            local_path: "silero_vad.onnx".into(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            license: "MIT".into(),
+            estimated_vram_mb: 16,
+            enabled: true,
+            builtin: true,
+            notes: "Erkennt Sprechpausen und aktive Sprachsegmente für Auto-Sync & Stille-Schnitt.".into(),
+        },
+        AiModelProfile {
+            id: "wav2vec2-ctc-align-de".into(),
+            label: "wav2vec2 CTC Alignment DE (Lokal)".into(),
+            location: ModelLocation::Local,
+            provider: AiProviderKind::LocalFile,
+            roles: vec!["stt".into()],
+            model_name: "wav2vec2_ctc_de.onnx".into(),
+            base_url: "https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-german".into(),
+            local_path: "wav2vec2_ctc_de.onnx".into(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            license: "Apache-2.0".into(),
+            estimated_vram_mb: 420,
+            enabled: true,
+            builtin: true,
+            notes: "Millisekunden-genaue Wort-Zeitstempel für Karaoke-Untertitel und Wort-Anker.".into(),
+        },
+        AiModelProfile {
+            id: "deepfilternet3".into(),
+            label: "DeepFilterNet 3 (Audio-Entrauschung)".into(),
+            location: ModelLocation::Local,
+            provider: AiProviderKind::LocalFile,
+            roles: vec!["voice_enhance".into()],
+            model_name: "deepfilternet3.tar.gz".into(),
+            base_url: "https://github.com/Rikorose/DeepFilterNet/releases".into(),
+            local_path: "deepfilternet3.tar.gz".into(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            license: "MIT".into(),
+            estimated_vram_mb: 0,
+            enabled: true,
+            builtin: true,
+            notes: "Läuft auf 1 CPU-Kern schneller als Echtzeit (0 MB VRAM) für klare Studio-Sprache.".into(),
+        },
+        AiModelProfile {
+            id: "crisper-whisper-nc".into(),
+            label: "CrisperWhisper (Forschung / Non-Commercial)".into(),
+            location: ModelLocation::Local,
+            provider: AiProviderKind::LocalFile,
+            roles: vec!["stt".into()],
+            model_name: "crisper_whisper.bin".into(),
+            base_url: "https://huggingface.co/nyrahealth/CrisperWhisper".into(),
+            local_path: "crisper_whisper.bin".into(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            license: "Non-Commercial".into(),
+            estimated_vram_mb: 2800,
+            enabled: false,
+            builtin: true,
+            notes: "Wird durch --strict-commercial-licenses automatisch gesperrt (nur private Forschung).".into(),
+        },
+        // --- LOCAL SERVERS (OLLAMA / LM STUDIO) ---
+        AiModelProfile {
+            id: "local-ollama".into(),
+            label: "Ollama (Lokaler LLM-Server)".into(),
+            location: ModelLocation::Local,
+            provider: AiProviderKind::Ollama,
+            roles: vec!["llm".into(), "translate".into(), "vision_pii".into()],
+            model_name: "qwen2.5:14b".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            local_path: String::new(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            license: "Apache-2.0".into(),
+            estimated_vram_mb: 4500,
+            enabled: true,
+            builtin: false,
+            notes: "100% lokal & DSGVO-sicher. Verbindungstest liest automatisch alle installierten Ollama-Modelle aus.".into(),
+        },
+        AiModelProfile {
+            id: "local-lmstudio".into(),
+            label: "LM Studio (Lokaler OpenAI-Server)".into(),
+            location: ModelLocation::Local,
+            provider: AiProviderKind::LmStudio,
+            roles: vec!["llm".into(), "translate".into()],
+            model_name: "local-model".into(),
+            base_url: "http://127.0.0.1:1234/v1".into(),
+            local_path: String::new(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            license: "MIT".into(),
+            estimated_vram_mb: 4000,
+            enabled: false,
+            builtin: false,
+            notes: "Lokaler Server über LM Studio (Standardport 1234).".into(),
+        },
+        // --- CLOUD PROVIDERS ---
+        AiModelProfile {
+            id: "cloud-gemini".into(),
+            label: "Google Gemini (Cloud)".into(),
+            location: ModelLocation::Cloud,
+            provider: AiProviderKind::Gemini,
+            roles: vec!["llm".into(), "translate".into(), "vision_pii".into()],
+            model_name: "gemini-2.5-flash".into(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
+            local_path: String::new(),
+            api_key_env: "GEMINI_API_KEY".into(),
+            api_key: String::new(),
+            license: "Commercial-API".into(),
+            estimated_vram_mb: 0,
+            enabled: true,
+            builtin: false,
+            notes: "Schnelle multimodale Cloud-KI für Regie, Video-/Bildanalyse, PII-Erkennung & Übersetzungen.".into(),
+        },
+        AiModelProfile {
+            id: "cloud-openai".into(),
+            label: "OpenAI (Cloud)".into(),
+            location: ModelLocation::Cloud,
+            provider: AiProviderKind::OpenAi,
+            roles: vec!["llm".into(), "stt".into(), "translate".into(), "vision_pii".into(), "tts".into()],
+            model_name: "gpt-4.1-mini".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            local_path: String::new(),
+            api_key_env: "OPENAI_API_KEY".into(),
+            api_key: String::new(),
+            license: "Commercial-API".into(),
+            estimated_vram_mb: 0,
+            enabled: false,
+            builtin: false,
+            notes: "OpenAI API für LLM, Whisper-Cloud-STT, Vision und TTS.".into(),
+        },
+        AiModelProfile {
+            id: "cloud-anthropic".into(),
+            label: "Anthropic Claude (Cloud)".into(),
+            location: ModelLocation::Cloud,
+            provider: AiProviderKind::Anthropic,
+            roles: vec!["llm".into(), "translate".into(), "vision_pii".into()],
+            model_name: "claude-sonnet-4-5".into(),
+            base_url: "https://api.anthropic.com/v1".into(),
+            local_path: String::new(),
+            api_key_env: "ANTHROPIC_API_KEY".into(),
+            api_key: String::new(),
+            license: "Commercial-API".into(),
+            estimated_vram_mb: 0,
+            enabled: false,
+            builtin: false,
+            notes: "Anthropic Claude für präzise Skript-Bearbeitung, Strukturierung und Übersetzungen.".into(),
+        },
+        AiModelProfile {
+            id: "cloud-openrouter".into(),
+            label: "OpenRouter (Multi-Cloud Gateway)".into(),
+            location: ModelLocation::Cloud,
+            provider: AiProviderKind::OpenRouter,
+            roles: vec!["llm".into(), "translate".into(), "vision_pii".into()],
+            model_name: "google/gemini-2.5-flash".into(),
+            base_url: "https://openrouter.ai/api/v1".into(),
+            local_path: String::new(),
+            api_key_env: "OPENROUTER_API_KEY".into(),
+            api_key: String::new(),
+            license: "Commercial-API".into(),
+            estimated_vram_mb: 0,
+            enabled: false,
+            builtin: false,
+            notes: "Ein API-Key für hunderte Cloud-Modelle (Gemini, Claude, GPT, Llama, DeepSeek).".into(),
+        },
+        AiModelProfile {
+            id: "cloud-deepgram".into(),
+            label: "Deepgram Nova-3 (Cloud STT)".into(),
+            location: ModelLocation::Cloud,
+            provider: AiProviderKind::Deepgram,
+            roles: vec!["stt".into()],
+            model_name: "nova-3".into(),
+            base_url: "https://api.deepgram.com/v1".into(),
+            local_path: String::new(),
+            api_key_env: "DEEPGRAM_API_KEY".into(),
+            api_key: String::new(),
+            license: "Commercial-API".into(),
+            estimated_vram_mb: 0,
+            enabled: false,
+            builtin: false,
+            notes: "Sehr schnelle Cloud-Transkription inkl. Sprechererkennung (Diarization).".into(),
+        },
+        AiModelProfile {
+            id: "cloud-elevenlabs".into(),
+            label: "ElevenLabs (Cloud Voiceover / TTS)".into(),
+            location: ModelLocation::Cloud,
+            provider: AiProviderKind::ElevenLabs,
+            roles: vec!["tts".into()],
+            model_name: "eleven_multilingual_v2".into(),
+            base_url: "https://api.elevenlabs.io/v1".into(),
+            local_path: String::new(),
+            api_key_env: "ELEVENLABS_API_KEY".into(),
+            api_key: String::new(),
+            license: "Commercial-API".into(),
+            estimated_vram_mb: 0,
+            enabled: false,
+            builtin: false,
+            notes: "Natürliche KI-Sprecherstimmen für mehrsprachige Erklärvideos (DE/EN).".into(),
+        },
+    ]
+}
+
+/// Sanitized view of an `AiModelProfile` sent to the browser (never leaks raw API keys!).
+#[derive(Debug, Clone, Serialize)]
+pub struct AiModelProfileView {
+    pub id: String,
+    pub label: String,
+    pub location: ModelLocation,
+    pub provider: AiProviderKind,
+    pub roles: Vec<String>,
+    pub model_name: String,
+    pub base_url: String,
+    pub local_path: String,
+    pub api_key_env: String,
+    pub api_key_masked: String,
+    pub has_saved_key: bool,
+    pub env_key_present: bool,
+    pub license: String,
+    pub commercial_safe: bool,
+    pub blocked_by_policy: bool,
+    pub estimated_vram_mb: u64,
+    pub enabled: bool,
+    pub builtin: bool,
+    pub notes: String,
+    pub file_installed: Option<bool>,
+    pub file_size_mb: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminConfigResponse {
+    pub schema_version: u32,
+    pub config_path: String,
+    pub models: Vec<AiModelProfileView>,
+    pub routing: TaskRoutingConfig,
+    pub hardware: HardwareConfig,
+    pub broadcast: BroadcastConfig,
+    pub security: SecurityPathsConfig,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderTestResult {
+    pub ok: bool,
+    pub latency_ms: f64,
+    pub status_code: Option<u16>,
+    pub message: String,
+    pub discovered_models: Vec<String>,
+}
+
+pub fn load_or_default(path: &Path) -> AdminConfig {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if let Ok(cfg) = serde_json::from_str::<AdminConfig>(&text) {
+            return cfg;
+        }
+    }
+    AdminConfig::default()
+}
+
+pub fn save_atomic(cfg: &AdminConfig, path: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = path.with_extension("json.tmp");
+    let json = serde_json::to_string_pretty(cfg)?;
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Merge an incoming UI config update while preserving existing API keys whenever
+/// `api_key == KEEP_SECRET_SENTINEL` (so masked keys are never overwritten by accident).
+pub fn merge_preserving_secrets(existing: &AdminConfig, mut incoming: AdminConfig) -> AdminConfig {
+    for m in &mut incoming.models {
+        if m.api_key == KEEP_SECRET_SENTINEL {
+            if let Some(prev) = existing.models.iter().find(|p| p.id == m.id) {
+                m.api_key = prev.api_key.clone();
+            } else {
+                m.api_key.clear();
+            }
+        }
+    }
+    incoming
+}
+
+pub fn build_masked_view(cfg: &AdminConfig, config_path: &Path) -> AdminConfigResponse {
+    let models_root = PathBuf::from(&cfg.security.models_dir);
+    let models = cfg
+        .models
+        .iter()
+        .map(|m| {
+            let commercial_safe = m.is_commercial_safe();
+            let blocked_by_policy = (cfg.security.strict_commercial_licenses && !commercial_safe)
+                || (cfg.security.offline_local_only && m.location == ModelLocation::Cloud);
+
+            let (file_installed, file_size_mb) = if m.provider == AiProviderKind::LocalFile {
+                let p = resolve_local_model_path(&models_root, &m.local_path);
+                if p.is_file() {
+                    let mb = std::fs::metadata(&p)
+                        .map(|md| md.len() as f64 / (1024.0 * 1024.0))
+                        .unwrap_or(0.0);
+                    (Some(true), Some((mb * 10.0).round() / 10.0))
+                } else {
+                    (Some(false), None)
+                }
+            } else {
+                (None, None)
+            };
+
+            AiModelProfileView {
+                id: m.id.clone(),
+                label: m.label.clone(),
+                location: m.location,
+                provider: m.provider,
+                roles: m.roles.clone(),
+                model_name: m.model_name.clone(),
+                base_url: m.base_url.clone(),
+                local_path: m.local_path.clone(),
+                api_key_env: m.api_key_env.clone(),
+                api_key_masked: m.masked_key(),
+                has_saved_key: !m.api_key.trim().is_empty(),
+                env_key_present: m.env_key_present(),
+                license: m.license.clone(),
+                commercial_safe,
+                blocked_by_policy,
+                estimated_vram_mb: m.estimated_vram_mb,
+                enabled: m.enabled,
+                builtin: m.builtin,
+                notes: m.notes.clone(),
+                file_installed,
+                file_size_mb,
+            }
+        })
+        .collect();
+
+    AdminConfigResponse {
+        schema_version: cfg.schema_version,
+        config_path: config_path.to_string_lossy().into_owned(),
+        models,
+        routing: cfg.routing.clone(),
+        hardware: cfg.hardware.clone(),
+        broadcast: cfg.broadcast.clone(),
+        security: cfg.security.clone(),
+    }
+}
+
+fn resolve_local_model_path(models_root: &Path, raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw.trim());
+    if p.is_absolute() {
+        p
+    } else {
+        models_root.join(p)
+    }
+}
+
+/// Live connection / installation check for any local or cloud AI profile.
+/// Passes secrets to `curl.exe` exclusively via stdin (`--config -`) so keys never appear
+/// in OS process command lines!
+pub fn test_provider_connection(cfg: &AdminConfig, profile: &AiModelProfile) -> ProviderTestResult {
+    let t0 = Instant::now();
+
+    if cfg.security.strict_commercial_licenses && !profile.is_commercial_safe() {
+        return ProviderTestResult {
+            ok: false,
+            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            status_code: None,
+            message: format!(
+                "Gesperrt durch --strict-commercial-licenses (Lizenz: {}).",
+                profile.license
+            ),
+            discovered_models: Vec::new(),
+        };
+    }
+
+    if cfg.security.offline_local_only && profile.location == ModelLocation::Cloud {
+        return ProviderTestResult {
+            ok: false,
+            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            status_code: None,
+            message: "Offline-Modus („Nur lokale KI“) ist aktiv — Cloud-Verbindungen sind gesperrt.".into(),
+            discovered_models: Vec::new(),
+        };
+    }
+
+    if profile.provider == AiProviderKind::LocalFile {
+        let models_root = PathBuf::from(&cfg.security.models_dir);
+        let full = resolve_local_model_path(&models_root, &profile.local_path);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if full.is_file() {
+            let mb = std::fs::metadata(&full)
+                .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+                .unwrap_or(0.0);
+            return ProviderTestResult {
+                ok: true,
+                latency_ms: ms,
+                status_code: None,
+                message: format!("Datei gefunden ({mb:.1} MB): {}", full.display()),
+                discovered_models: vec![profile.model_name.clone()],
+            };
+        } else {
+            return ProviderTestResult {
+                ok: false,
+                latency_ms: ms,
+                status_code: None,
+                message: format!(
+                    "Lokale Modelldatei noch nicht vorhanden: {}",
+                    full.display()
+                ),
+                discovered_models: Vec::new(),
+            };
+        }
+    }
+
+    let base = profile.base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return ProviderTestResult {
+            ok: false,
+            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            status_code: None,
+            message: "Keine Base-URL konfiguriert.".into(),
+            discovered_models: Vec::new(),
+        };
+    }
+
+    let api_key = profile.resolve_api_key();
+    if profile.location == ModelLocation::Cloud && api_key.is_none() {
+        let hint = if !profile.api_key_env.trim().is_empty() {
+            format!(
+                "Kein API-Key eingetragen und Umgebungsvariable {} ist nicht gesetzt.",
+                profile.api_key_env
+            )
+        } else {
+            "Kein API-Key eingetragen.".into()
+        };
+        return ProviderTestResult {
+            ok: false,
+            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            status_code: None,
+            message: hint,
+            discovered_models: Vec::new(),
+        };
+    }
+
+    let (probe_url, extra_headers): (String, Vec<String>) = match profile.provider {
+        AiProviderKind::Ollama => (format!("{base}/api/tags"), vec![]),
+        AiProviderKind::LmStudio | AiProviderKind::LlamaCpp | AiProviderKind::CustomLocal => {
+            let url = if base.ends_with("/v1") {
+                format!("{base}/models")
+            } else {
+                format!("{base}/v1/models")
+            };
+            (url, vec![])
+        }
+        AiProviderKind::Gemini => {
+            let key = api_key.unwrap_or_default();
+            (
+                format!("{base}/models?pageSize=20"),
+                vec![format!("x-goog-api-key: {key}")],
+            )
+        }
+        AiProviderKind::Anthropic => {
+            let key = api_key.unwrap_or_default();
+            (
+                format!("{base}/models"),
+                vec![
+                    format!("x-api-key: {key}"),
+                    "anthropic-version: 2023-06-01".into(),
+                ],
+            )
+        }
+        AiProviderKind::Deepgram => {
+            let key = api_key.unwrap_or_default();
+            (
+                format!("{base}/projects"),
+                vec![format!("Authorization: Token {key}")],
+            )
+        }
+        AiProviderKind::ElevenLabs => {
+            let key = api_key.unwrap_or_default();
+            (
+                format!("{base}/models"),
+                vec![format!("xi-api-key: {key}")],
+            )
+        }
+        AiProviderKind::OpenAi | AiProviderKind::OpenRouter | AiProviderKind::CustomCloud => {
+            let key = api_key.unwrap_or_default();
+            (
+                format!("{base}/models"),
+                vec![format!("Authorization: Bearer {key}")],
+            )
+        }
+        AiProviderKind::LocalFile => unreachable!(),
+    };
+
+    let timeout_sec = if profile.location == ModelLocation::Local {
+        4
+    } else {
+        8
+    };
+    let mut cfg_stdin = String::new();
+    cfg_stdin.push_str(&format!("url = \"{}\"\n", escape_curl_val(&probe_url)));
+    cfg_stdin.push_str(&format!("max-time = {timeout_sec}\n"));
+    cfg_stdin.push_str("silent\nshow-error\n");
+    cfg_stdin.push_str("write-out = \"\\n__HTTP_STATUS__:%{http_code}\"\n");
+    for h in &extra_headers {
+        cfg_stdin.push_str(&format!("header = \"{}\"\n", escape_curl_val(h)));
+    }
+
+    let child = Command::new("curl.exe")
+        .args(["--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            return ProviderTestResult {
+                ok: false,
+                latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                status_code: None,
+                message: format!("curl.exe konnte nicht gestartet werden: {e}"),
+                discovered_models: Vec::new(),
+            };
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg_stdin.as_bytes());
+    }
+    let output = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => {
+            return ProviderTestResult {
+                ok: false,
+                latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                status_code: None,
+                message: format!("Verbindungstest fehlgeschlagen: {e}"),
+                discovered_models: Vec::new(),
+            };
+        }
+    };
+
+    let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    let (body, status_code) = match stdout.rsplit_once("__HTTP_STATUS__:") {
+        Some((b, code_str)) => (b.trim(), code_str.trim().parse::<u16>().ok()),
+        None => (stdout.trim(), None),
+    };
+
+    if !output.status.success() && status_code.unwrap_or(0) == 0 {
+        let msg = if profile.location == ModelLocation::Local {
+            format!("Lokaler Server nicht erreichbar unter {base} ({stderr}). Läuft der Dienst?")
+        } else {
+            format!("Netzwerkfehler: {stderr}")
+        };
+        return ProviderTestResult {
+            ok: false,
+            latency_ms,
+            status_code: None,
+            message: msg,
+            discovered_models: Vec::new(),
+        };
+    }
+
+    let code = status_code.unwrap_or(0);
+    let ok = (200..300).contains(&code);
+    let discovered = extract_model_names(body);
+
+    let message = if ok {
+        if discovered.is_empty() {
+            format!("Verbindung erfolgreich (HTTP {code}, {latency_ms:.0} ms).")
+        } else {
+            format!(
+                "Verbunden (HTTP {code}, {latency_ms:.0} ms) — {} Modell(e) erkannt.",
+                discovered.len()
+            )
+        }
+    } else if code == 401 || code == 403 {
+        format!("Authentifizierung fehlgeschlagen (HTTP {code}) — bitte API-Key prüfen.")
+    } else {
+        format!("Server antwortete mit HTTP {code}.")
+    };
+
+    ProviderTestResult {
+        ok,
+        latency_ms,
+        status_code: Some(code),
+        message,
+        discovered_models: discovered.into_iter().take(24).collect(),
+    }
+}
+
+fn escape_curl_val(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn extract_model_names(body: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = v.get("models").and_then(|m| m.as_array()) {
+        for item in arr {
+            if let Some(name) = item.get("name").and_then(|s| s.as_str()) {
+                out.push(name.trim_start_matches("models/").to_string());
+            } else if let Some(id) = item.get("model_id").and_then(|s| s.as_str()) {
+                out.push(id.to_string());
+            }
+        }
+    }
+    if let Some(arr) = v.get("data").and_then(|m| m.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|s| s.as_str()) {
+                out.push(id.to_string());
+            }
+        }
+    }
+    if let Some(arr) = v.as_array() {
+        for item in arr {
+            if let Some(id) = item.get("model_id").and_then(|s| s.as_str()) {
+                out.push(id.to_string());
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_masking_and_sentinel_preservation_work() {
+        let mut cfg = AdminConfig::default();
+        cfg.models[7].api_key = "AIzaSySecretKey123456".into();
+
+        let view = build_masked_view(&cfg, Path::new("aethercut.admin.json"));
+        assert_eq!(view.models[7].api_key_masked, "••••••••3456");
+        assert!(view.models[7].has_saved_key);
+
+        let mut incoming = cfg.clone();
+        incoming.models[7].api_key = KEEP_SECRET_SENTINEL.into();
+        incoming.broadcast.target_lufs = -23.0;
+        let merged = merge_preserving_secrets(&cfg, incoming);
+        assert_eq!(merged.models[7].api_key, "AIzaSySecretKey123456");
+        assert_eq!(merged.broadcast.target_lufs, -23.0);
+    }
+
+    #[test]
+    fn offline_mode_and_commercial_policy_block_disallowed_providers() {
+        let mut cfg = AdminConfig::default();
+        // CrisperWhisper is Non-Commercial -> blocked by default strict_commercial_licenses
+        let nc = cfg
+            .models
+            .iter()
+            .find(|m| m.id == "crisper-whisper-nc")
+            .unwrap()
+            .clone();
+        let res_nc = test_provider_connection(&cfg, &nc);
+        assert!(!res_nc.ok);
+        assert!(res_nc.message.contains("strict-commercial-licenses"));
+
+        // Enable offline mode -> cloud provider must be blocked immediately
+        cfg.security.offline_local_only = true;
+        let cloud = cfg
+            .models
+            .iter()
+            .find(|m| m.id == "cloud-gemini")
+            .unwrap()
+            .clone();
+        let res_cloud = test_provider_connection(&cfg, &cloud);
+        assert!(!res_cloud.ok);
+        assert!(res_cloud.message.contains("Offline-Modus"));
+    }
+}
