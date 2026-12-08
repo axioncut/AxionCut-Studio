@@ -1,7 +1,7 @@
 # AetherCut — Projekt-Übergabe (Session Handoff)
 
-**Stand:** 2026-12-07 · **Repository:** `D:\A_AI_Experi\antigravity\Aethercut` · **Branch:** `master`  
-**Status:** Alle 4 Must-Have-Phasen (**M0–M14 + Gates 1–4**), Live-8-Pass-GPU-Chroma-Keying im Timeline-Renderer, 1080p30-Demo-Renderer (`aethercut demo`) und das **DaVinci Resolve Studio Pro-NLE Web-UI** sind fertig, getestet (**39/39 Tests grün, 0 Warnings**) und sauber committet.
+**Stand:** 2026-12-08 · **Repository:** `D:\A_AI_Experi\antigravity\Aethercut` · **Branch:** `master`  
+**Status:** Alle 4 Must-Have-Phasen (**M0–M14 + Gates 1–4**), Live-8-Pass-GPU-Chroma-Keying im Timeline-Renderer, 1080p30-Demo-Renderer (`aethercut demo`), **Release-Build** (`target/release/aethercut.exe`) und das interaktive **DaVinci Resolve Studio Pro-NLE Web-UI v2** (Drag&Drop-Clips, Trimmen, Filmstrip-Minibilder, Audio-Wellenformen, synchronisierter Coalesced-Scrubber, Blade-Split, Track-Mute/Solo, Transform-Editor, Undo/Redo) sind fertig, live im Browser verifiziert (**40/40 Tests grün, 0 Warnings**) und sauber committet.
 
 ---
 
@@ -36,7 +36,9 @@
 | `607304c` | **Phase 3 (M8–M10 + Gate 3)** | `aethercut-keyer` (8-Pass WGSL GPU Chroma Keyer: `bg_noise=0.000%`, `fg_holes=0.018%`, `35–42 fps` @ 1080p Debug), Color Grading + `.cube` 3D-LUT + Scopes + KLT-Tracker, `aethercut-linter`, Chroma-Inspector v1.1 |
 | `8c30495` | **Phase 4 (M11–M14 + Gate 4)** | `aethercut-gfx-native` (`vello_cpu 0.3` + `skrifa 0.49`, 9 Templates, Font-Bundler), `aethercut-gfx-web` (Offline-Isolation + State-Hash-Cache `3 Renders / 297 Hits`), EBU R128 Broadcast Audio (`-16.00 LUFS`, `-14.00 dB` Auto-Duck), Smart-Zoom, PII-Human-Signoff-Gate, i18n/SRT/WebVTT/Kapitel/`aethercut.lock` |
 | `f0fd3d1` | **Live Keyer + Demo** | Live-8-Pass-GPU-Chroma-Keying (`DiagViewMode::KeyedRgba`) direkt in `render_timeline_frame_with_fx` + CLI `aethercut demo` (rendert 10s 1080p30 Beispielvideo in `demo_output/`) |
-| `7b9dad2` | **Studio UI** | Komplettes **DaVinci Resolve Studio Pro-NLE Web-UI** (`web-inspector/`) + Live-API-Endpoints `/api/project` (Media Pool & Marker) und `/api/scopes` (Luma-Histogramm & RGB-Parade) |
+| `7b9dad2` | **Studio UI v1** | Komplettes **DaVinci Resolve Studio Pro-NLE Web-UI** (`web-inspector/`) + Live-API-Endpoints `/api/project` (Media Pool & Marker) und `/api/scopes` (Luma-Histogramm & RGB-Parade) |
+| `d69023e` | **Session Handoff** | `README.md` aktualisiert und `HANDOFF.md` für nahtlose Session-Übergabe angelegt |
+| `edb8aa4` | **Studio UI v2 + Release** | Interaktives Timeline-Editing (Drag&Drop-Move, Cross-Track, Left/Right-Trim, Blade-Split, Delete, Magnetic Snap, Track Mute/Solo, Transform-Editor, Undo/Redo), Filmstrip-Minibilder (`/api/thumbnail`) & Audio-Wellenformen (`/api/waveform`), synchronisierter Frame-Scrubber & Latest-Seek-Coalescing im WS-Server, FFmpeg-EOF-Decoder-Fix (`at_eof`), `IrOp::MoveClip` + `IrOp::SetTrackMuted` inkl. Unit-Test (**40/40 Tests grün**) & optimierter Release-Build (~`70 ms` Frame-Latenz) |
 
 ---
 
@@ -45,23 +47,25 @@
   - `demo_output/aethercut_demo_1080p30.mp4` (1920×1080, 30 fps, Rec.709 `1-1-1`, 48 kHz AAC, `-16.00 LUFS`, 4,9 MB)
   - `demo_output/contact_sheet_4x3.png` & `demo_output/chroma_4up_diag.png`
   - `demo_output/aethercut_demo.srt`, `.vtt`, `.chapters.txt`, `demo_project.json`
-- **Web-Inspector-Endpunkte (`crates/aethercut-daemon/src/web_server.rs`, Port `7842`):**
-  - `GET /api/bootstrap`, `GET /api/summary`, `GET /api/project`, `GET /api/scopes?tick=`, `GET /api/frame?tick=`, `GET /api/lint`
+- **Web-Inspector-Endpunkte (`crates/aethercut-daemon/src/web_server.rs`, Port `7842`, Release-Binary `target/release/aethercut.exe`):**
+  - `GET /api/bootstrap`, `GET /api/summary`, `GET /api/project`, `GET /api/scopes?tick=`, `GET /api/frame?tick=&max_w=`, `GET /api/lint`
+  - `GET /api/thumbnail?asset_id=&tick=&w=&h=` (PNG-Cache mit dunklem Studio-Checkerboard für transparente Overlays) & `GET /api/waveform?asset_id=&bins=` (gecachte Audio-Peaks)
+  - `POST /api/timeline/move`, `POST /api/timeline/trim`, `POST /api/timeline/split`, `POST /api/timeline/delete`, `POST /api/timeline/place`
+  - `POST /api/track/mute`, `POST /api/clip/transform`, `POST /api/project/undo`, `POST /api/project/redo`
   - `GET/POST /api/comments`, `POST /api/comments/{id}/resolve`, `POST /api/branch/checkout`
   - `POST /api/chroma/prescan`, `POST /api/chroma/preview` (QOI + `X-AetherCut-Chroma-Metrics`), `POST /api/chroma/commit` (1 atomarer OCC-Patch)
-  - `WS /ws` (Origin-Check gegen CSWSH + Session-Token im 1. Frame + 20-Byte Binary Header + lossless QOI)
+  - `WS /ws` (Origin-Check gegen CSWSH + Session-Token im 1. Frame + Latest-Seek-Coalescing via `tokio::select!` & `spawn_blocking` + 20-Byte Binary Header + lossless QOI inkl. optionalem 960px Scrub-Draft + 1080p Auto-Settle)
 - **38 MCP-Tools (`crates/aethercut-mcp/src/server.rs`):** Vollständiger Katalog über `tool_catalog()` (Project/Undo/Branch, Media Import/Sync/Transcribe/Retakes/Slides/Greenscreen, Timeline Cuts/Silences, FX Chroma/Layout/Smart-Zoom, Native & Web Motion Graphics, Broadcast Audio Mastering, Scopes/Chroma-Diag/PII/Lint, Review-Pins, i18n/SRT/Archive, Video Export & Jobs).
 
 ---
 
 ## 5. Sinnvolle nächste Schritte für die neue Session (Backlog)
 Je nach Benutzerziel kann die neue Session direkt hier ansetzen:
-1. **DaVinci Resolve UI v2 (Interaktive NLE-Bearbeitung im Browser):**
-   - Direktes Verschieben & Trimmen von Clips in der Timeline per Drag & Drop (erzeugt atomare OCC-Patches über neue `/api/timeline/move` / `/api/timeline/trim` Endpoints).
+1. **DaVinci Resolve UI v3 (Color Wheels, Node-Graph, Deliver & Audio-Playback):**
    - Interaktive **3-Wege Color Wheels** (Lift / Gamma / Gain + Live-GPU-Vorschau über `shaders/vfx/color_grade.wgsl`) auf der *Color & Scopes*-Page.
    - Visueller **Node-Graph** auf der *Fusion / Keyer*-Page & direkter **Export-Dialog** (*Deliver*-Page mit Live-Fortschrittsbalken).
-2. **Release-Build & echte lokale KI-Modelle:**
-   - `cargo build --release -p aethercut-daemon` (erwartet deutlich > 60 fps auf GTX 1660 Ti im 8-Pass-Keyer & schnelleren 1080p-Export).
+   - Optional Live-WebAudio-Playback synchron zum Video-Transport.
+2. **Echte lokale KI-Modelle (kommerziell lizenzsauber):**
    - Optional Download kommerziell sauberer Modellgewichte (`whisper-large-v3-turbo-q5_0` MIT mit `--features whisper`, `DeepFilterNet 3` MIT/Apache-2.0 ONNX, `chrome-headless-shell` nach `third_party/chromium/`).
 3. **Praxis-Produktion mit echten Rohdaten des Benutzers:**
    - Echte Greenscreen-Aufnahmen, PowerPoint/PDF-Folien und Screencasts des Benutzers direkt über AetherCut (CLI/MCP + Firefox Studio Inspector) schneiden und rendern.

@@ -2,7 +2,7 @@
 
 **100% KI-Agent-Native SOTA GPU Videoeditor- & Compositing-Plattform + DaVinci-Resolve-Style Web-Inspector**
 
-Alle **4 Must-Have-Phasen (M0–M14 + Gates 1–4)** sowie das **DaVinci Resolve Studio Pro-NLE Web-UI** sind vollständig implementiert, auf lokaler NVIDIA-Hardware (GTX 1660 Ti) verifiziert (**39/39 Workspace-Tests grün, 0 Compiler-Warnings**) und strikt **LGPL- & kommerziell lizenzsauber**.
+Alle **4 Must-Have-Phasen (M0–M14 + Gates 1–4)** sowie das interaktive **DaVinci Resolve Studio Pro-NLE Web-UI v2** (Clip-Minibilder/Filmstrips, Audio-Wellenformen, Drag-&-Drop-Verschieben & Trimmen, synchronisierter Coalesced-Scrubber, Blade-Split, Track-Mute/Solo, Transform-Editor, Undo/Redo) sind vollständig implementiert, als optimierter **Release-Build** gebaut, auf lokaler NVIDIA-Hardware (GTX 1660 Ti) & live im Browser verifiziert (**40/40 Workspace-Tests grün, 0 Compiler-Warnings**) und strikt **LGPL- & kommerziell lizenzsauber**.
 
 ---
 
@@ -18,8 +18,8 @@ Alle **4 Must-Have-Phasen (M0–M14 + Gates 1–4)** sowie das **DaVinci Resolve
 
 | Crate / Verzeichnis | Aufgabe |
 |---|---|
-| `crates/aethercut-ir` | Rationale Zeitbasis (`7_056_000_000` Ticks/s, `i128`), Animatable/Spring/Bezier, DAG-Zyklenprüfung, OCC + Undo-Tree/Branching, atomare Persistenz, i18n (`@i18n.*`), SRT/WebVTT/Kapitel, `aethercut.lock` Archiver & Hash-Relinking |
-| `crates/aethercut-io` | LGPL FFmpeg 9.1 Probing, verpflichtender SQLite-WAL VFR-PTS-Index, LRU `DecoderPool` (max. 4 Video-Decoder + Pure-Rust `png` Still-Image-Cache), Hardware-MP4-Exporter (`h264_mf` + `aac_mf`, Rec.709 `1-1-1` TV-Range) |
+| `crates/aethercut-ir` | Rationale Zeitbasis (`7_056_000_000` Ticks/s, `i128`), Animatable/Spring/Bezier, DAG-Zyklenprüfung, atomare Timeline-Ops (`MoveClip`, `TrimClip`, `SplitClip`, `SetTrackMuted` u. a.), OCC + Undo-Tree/Branching, atomare Persistenz, i18n (`@i18n.*`), SRT/WebVTT/Kapitel, `aethercut.lock` Archiver & Hash-Relinking |
+| `crates/aethercut-io` | LGPL FFmpeg 9.1 Probing, verpflichtender SQLite-WAL VFR-PTS-Index, LRU `DecoderPool` (max. 4 Video-Decoder mit EOF-Reset + Pure-Rust `png` Still-Image-Cache für 64 Bilder), Hardware-MP4-Exporter (`h264_mf` + `aac_mf`, Rec.709 `1-1-1` TV-Range) |
 | `crates/aethercut-gpu` | `wgpu 31.0` Linear Rec.709 `Rgba16Float` Premultiplied Compositor, `VramArbiter` (3,4 GB Budget), Live-FX-Hook, Color Grading & `.cube` 3D-LUT (tetraedrisch), JSON Color Scopes, Shot-Color-Match, Pure-Rust KLT 2D-Tracker, QOI/PNG & 4×3 Kontaktbogen |
 | `crates/aethercut-keyer` | 8-Pass WGSL GPU Chroma Keyer (`shaders/keyer/01..07_*.wgsl`), entkoppelter Key-Denoise, FG-isoliertes IBK, Dual-Matte + Highlight-Soft-Knee, Core-Only-Choke, Linear Despill, Inner-Edge Light Wrap, Soft-Shadow, deterministische `u32`-Metriken, Auto-Pre-Scan & Presenter-Auto-Placement |
 | `crates/aethercut-audio` | 48 kHz/32f Bus-Mixer, `rubato 5.1` Sinc-Resampling & Drift-Kompensation, J-/L-Cuts, 5 ms Equal-Power-Crossfades, Broadcast-Voice-Chain (HPF 80 Hz, CPU-Denoise, 4-Band-EQ, Kompressor, De-Esser), Sidechain Auto-Ducking, 2-Pass ITU-R BS.1770-4 / EBU R128 (`-16 LUFS` / `≤ -1.0 dBTP`), Beat-Grid |
@@ -29,8 +29,8 @@ Alle **4 Must-Have-Phasen (M0–M14 + Gates 1–4)** sowie das **DaVinci Resolve
 | `crates/aethercut-gfx-native` | Native SIMD `vello_cpu 0.3` + `skrifa 0.49` Motion-Graphics-Engine (9 Erklär-Templates, Safe-Zone Auto-Wrap/Auto-Fit, Font-Bundler mit SHA-256-Lock, State-Hash-Cache) |
 | `crates/aethercut-gfx-web` | Offline-isolierte deterministische HTML/SVG/Canvas-Bridge (`NetworkGuard`, gehärtete Chromium-Sandbox-Policy, SHA-256 State-Hash-Cache, Offline-Templates `katex_formula`, `code_diff`, `chart_bars`, `data_table`) |
 | `crates/aethercut-mcp` | `AetherEngine` + MCP JSON-RPC 2.0 STDIO-Server mit **38 produktiven MCP-Tools** & Gate 1/3/4 E2E-Tests |
-| `crates/aethercut-daemon` | CLI (`info`, `schema`, `mcp`, `serve`, `export`, `demo`) + Origin-/Token-geschützter Loopback-Server (`127.0.0.1:7842`) |
-| `web-inspector/` | DaVinci-Resolve-Studio-Style Pro-NLE Web-UI (TypeScript + Vite, Pure-TS QOI-Decoder für 100 % Mozilla-Firefox-Stabilität, Media Pool, Multi-Track-Timeline, 3D Keyer, Live Color Scopes, Review-Pins, QC-Linter) |
+| `crates/aethercut-daemon` | CLI (`info`, `schema`, `mcp`, `serve`, `export`, `demo`) + Origin-/Token-geschützter Loopback-Server (`127.0.0.1:7842`) mit Latest-Seek-Coalescing-WebSocket, Thumbnail-/Waveform-Cache & atomaren Timeline-Edit-APIs |
+| `web-inspector/` | DaVinci-Resolve-Studio-Style Pro-NLE Web-UI v2 (TypeScript + Vite, Pure-TS QOI-Decoder für 100 % Mozilla-Firefox-Stabilität, Media Pool mit Thumbnails, Multi-Track-Timeline mit Filmstrip-Minibildern, Audio-Wellenformen, Drag&Drop-Move/Trim/Blade/Snap/Mute/Solo/Undo, editierbarer Transform-Inspector, 3D Keyer, Live Color Scopes, Review-Pins, QC-Linter) |
 
 ---
 
@@ -46,18 +46,21 @@ cd D:\A_AI_Experi\antigravity\Aethercut
 # 2. LGPL-Audit prüfen (erwartet: PASS)
 powershell -ExecutionPolicy Bypass -File .\scripts\audit-lgpl.ps1
 
-# 3. Alle 39 Workspace-Tests inkl. GPU/Keyer/Audio/E2E ausführen
+# 3. Alle 40 Workspace-Tests inkl. GPU/Keyer/Audio/E2E ausführen
 cargo test --workspace -- --nocapture
 
-# 4. Komplettes 10s 1080p30 Beispiel-Erklärvideo rendern (demo_output/)
-cargo run -p aethercut-daemon -- demo --out-dir demo_output
+# 4. Release-Binary bauen (empfohlen für ~70 ms Live-Scrubbing)
+cargo build --release -p aethercut-daemon
 
-# 5. DaVinci Resolve Studio Web-Inspector starten (und in Mozilla Firefox öffnen)
-.\target\debug\aethercut.exe serve --project demo_output/demo_project.json --port 7842 --web-dir web-inspector/dist
+# 5. Komplettes 10s 1080p30 Beispiel-Erklärvideo rendern (demo_output/)
+.\target\release\aethercut.exe demo --out-dir demo_output
+
+# 6. DaVinci Resolve Studio Web-Inspector starten (und in Mozilla Firefox öffnen)
+.\target\release\aethercut.exe serve --project demo_output/demo_project.json --port 7842 --web-dir web-inspector/dist
 Start-Process "C:\Program Files\Mozilla Firefox\firefox.exe" "http://127.0.0.1:7842/"
 
-# 6. Headless MCP JSON-RPC 2.0 Server für KI-Agenten starten
-.\target\debug\aethercut.exe mcp
+# 7. Headless MCP JSON-RPC 2.0 Server für KI-Agenten starten
+.\target\release\aethercut.exe mcp
 ```
 
 ### Web-Inspector neu bauen (nach Änderungen in `web-inspector/`)
