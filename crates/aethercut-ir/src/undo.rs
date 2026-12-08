@@ -339,4 +339,116 @@ mod tests {
         assert_eq!(undone.tracks[0].clips.len(), 1);
         assert_eq!(undone.tracks[1].clips.len(), 0);
     }
+
+    #[test]
+    fn blend_mode_audio_bus_and_transitions_are_undoable() {
+        use crate::anim::Animatable;
+        use crate::schema::{AudioBusId, BlendMode, ClipAudioSpec, TransitionKind, TransitionSpec};
+        use crate::time::TICKS_PER_MS;
+
+        let doc = ProjectDocument::new("StudioV4IrTest", CanvasSpec::default());
+        let mut store = IrStore::new(doc);
+
+        store
+            .apply_transaction(IrTransaction {
+                base_revision_id: 0,
+                reason: "setup".into(),
+                ops: vec![
+                    IrOp::AddTrack {
+                        id: "v1".into(),
+                        name: "V1".into(),
+                        kind: TrackKind::Video,
+                    },
+                    IrOp::UpsertAsset {
+                        asset: AssetRecord {
+                            id: "a1".into(),
+                            path: "clip.mp4".into(),
+                            sha256: "v4hash".into(),
+                            kind: AssetKind::Video,
+                            color_branch: ColorBranch::Camera,
+                            duration_ticks: 10 * TICKS_PER_SEC,
+                            width: Some(1920),
+                            height: Some(1080),
+                            fps: None,
+                            is_vfr: false,
+                            audio_sample_rate: Some(48_000),
+                            audio_channels: Some(2),
+                        },
+                    },
+                    IrOp::PlaceClip {
+                        track_id: "v1".into(),
+                        clip: Clip {
+                            id: "c1".into(),
+                            asset_id: "a1".into(),
+                            timeline_start: 0,
+                            duration: 5 * TICKS_PER_SEC,
+                            source_in: 0,
+                            speed: Default::default(),
+                            transform: Default::default(),
+                            blend_mode: BlendMode::Normal,
+                            fx_graph: Default::default(),
+                            audio: ClipAudioSpec::default(),
+                            transition_in: None,
+                            transition_out: None,
+                            trigger_anchor: None,
+                        },
+                    },
+                ],
+            })
+            .unwrap();
+
+        let mut custom_audio = ClipAudioSpec::default();
+        custom_audio.bus = AudioBusId::Music;
+        custom_audio.gain_db = Animatable::Static(-4.5);
+        custom_audio.fade_in_ticks = 500 * TICKS_PER_MS;
+
+        let rev2 = store
+            .apply_transaction(IrTransaction {
+                base_revision_id: 1,
+                reason: "apply blend, transition & audio bus".into(),
+                ops: vec![
+                    IrOp::SetClipBlendMode {
+                        clip_id: "c1".into(),
+                        blend_mode: BlendMode::Screen,
+                    },
+                    IrOp::SetTransitionIn {
+                        clip_id: "c1".into(),
+                        transition: Some(TransitionSpec {
+                            kind: TransitionKind::CrossDissolve,
+                            duration_ticks: 750 * TICKS_PER_MS,
+                        }),
+                    },
+                    IrOp::SetClipAudio {
+                        clip_id: "c1".into(),
+                        audio: custom_audio,
+                    },
+                    IrOp::SetAudioBus {
+                        bus: AudioBusId::Music,
+                        gain_db: -9.5,
+                        muted: true,
+                    },
+                ],
+            })
+            .unwrap();
+
+        assert_eq!(rev2.tracks[0].clips[0].blend_mode, BlendMode::Screen);
+        assert_eq!(
+            rev2.tracks[0].clips[0]
+                .transition_in
+                .as_ref()
+                .unwrap()
+                .duration_ticks,
+            750 * TICKS_PER_MS
+        );
+        assert_eq!(rev2.tracks[0].clips[0].audio.bus, AudioBusId::Music);
+        let bus = rev2.audio_buses.get(&AudioBusId::Music).unwrap();
+        assert!((bus.gain_db - (-9.5)).abs() < 1e-4);
+        assert!(bus.muted);
+
+        // Undo reverts everything cleanly
+        let undone = store.undo().unwrap();
+        assert_eq!(undone.tracks[0].clips[0].blend_mode, BlendMode::Normal);
+        assert!(undone.tracks[0].clips[0].transition_in.is_none());
+        assert!(!undone.audio_buses.get(&AudioBusId::Music).unwrap().muted);
+    }
 }

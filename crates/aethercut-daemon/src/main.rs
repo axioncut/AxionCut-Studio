@@ -1,4 +1,5 @@
 mod admin_config;
+mod ai_director;
 mod demo;
 mod web_server;
 

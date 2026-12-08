@@ -21,6 +21,12 @@
         <span class="logo-studio">STUDIO</span>
       </div>
       <div class="sep-v"></div>
+      <button id="btn-project-manager" class="studio-btn proj-top-btn" title="Projekt-Manager (Neu · Öffnen · Speichern unter)">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+        </svg>
+        <span>Projekt</span>
+      </button>
       <span id="project-name" class="project-title">Projekt wird geladen…</span>
       <span id="project-spec" class="spec-chip">1920×1080 · 30.00 fps · Rec.709</span>
     </div>
@@ -210,6 +216,8 @@
             <button class="panel-tab active" data-tab="video">Video</button>
             <button class="panel-tab" data-tab="chroma">Fusion</button>
             <button class="panel-tab" data-tab="scopes">Color</button>
+            <button class="panel-tab" data-tab="fairlight">Fairlight</button>
+            <button class="panel-tab" data-tab="ai">KI-Regie</button>
             <button class="panel-tab" data-tab="deliver">Deliver</button>
             <button class="panel-tab" data-tab="review">Review <span id="pin-count" class="mini-badge">0</span></button>
             <button class="panel-tab" data-tab="linter">QC <span id="lint-count" class="mini-badge">0</span></button>
@@ -251,8 +259,66 @@
               <label class="t-lbl">Opacity (%)</label>
               <input type="number" id="in-opacity" class="studio-num" step="5" min="0" max="100" value="100" disabled />
             </div>
-            <div class="kv-grid" style="margin-top:4px">
-              <span class="k">Blend Mode</span><span id="ci-blend" class="v">Normal</span>
+            <div class="transform-grid" style="margin-top:6px">
+              <label class="t-lbl">Blend Mode</label>
+              <select id="in-blend-mode" class="studio-select compact" disabled>
+                <option value="normal">Normal</option>
+                <option value="screen">Screen (Schnee / Glow)</option>
+                <option value="add">Add (Licht / Sparkles)</option>
+                <option value="multiply">Multiply (Schatten)</option>
+                <option value="overlay">Overlay (Kontrast)</option>
+                <option value="soft_light">Soft Light</option>
+              </select>
+              <span class="hidden" id="ci-blend">Normal</span>
+            </div>
+          </div>
+
+          <div class="insp-section" id="transitions-editor-section">
+            <div class="insp-section-hdr"><span>ÜBERGÄNGE (TRANSITIONS)</span></div>
+            <div class="tr-row">
+              <label class="t-lbl">In</label>
+              <select id="in-tr-in-kind" class="studio-select compact" disabled>
+                <option value="none">Kein</option>
+                <option value="cross_dissolve">CrossDissolve</option>
+                <option value="dip_to_color">Dip to Black</option>
+                <option value="wipe">Wipe</option>
+              </select>
+              <input type="number" id="in-tr-in-ms" class="studio-num compact-ms" step="100" min="0" max="10000" value="0" disabled title="Dauer in Millisekunden" />
+              <span class="micro-lbl">ms</span>
+            </div>
+            <div class="tr-row">
+              <label class="t-lbl">Out</label>
+              <select id="in-tr-out-kind" class="studio-select compact" disabled>
+                <option value="none">Kein</option>
+                <option value="cross_dissolve">CrossDissolve</option>
+                <option value="dip_to_color">Dip to Black</option>
+                <option value="wipe">Wipe</option>
+              </select>
+              <input type="number" id="in-tr-out-ms" class="studio-num compact-ms" step="100" min="0" max="10000" value="0" disabled title="Dauer in Millisekunden" />
+              <span class="micro-lbl">ms</span>
+            </div>
+          </div>
+
+          <div class="insp-section" id="clip-audio-section">
+            <div class="insp-section-hdr">
+              <span>CLIP AUDIO</span>
+              <label class="switch-inline"><input type="checkbox" id="in-clip-mute" disabled /><span>Mute</span></label>
+            </div>
+            <div class="transform-grid">
+              <label class="t-lbl">Audio Bus</label>
+              <select id="in-clip-bus" class="studio-select compact" disabled>
+                <option value="voice">Voice</option>
+                <option value="screencast">Screencast</option>
+                <option value="music">Music</option>
+                <option value="sfx">SFX</option>
+                <option value="ambience">Ambience</option>
+              </select>
+              <label class="t-lbl">Gain (dB)</label>
+              <input type="number" id="in-clip-gain" class="studio-num" step="0.5" min="-48" max="24" value="0.0" disabled />
+              <label class="t-lbl">Fade In (ms)</label>
+              <input type="number" id="in-clip-fade-in" class="studio-num" step="50" min="0" max="10000" value="5" disabled />
+              <label class="t-lbl">Fade Out (ms)</label>
+              <input type="number" id="in-clip-fade-out" class="studio-num" step="50" min="0" max="10000" value="5" disabled />
             </div>
           </div>
 
@@ -424,6 +490,68 @@
               <div class="tele-card"><span class="tele-lbl">HIGHLIGHTS &gt;99</span><strong id="sc-clip-hi" class="tele-val">-- %</strong></div>
               <div class="tele-card"><span class="tele-lbl">BLACKS &lt;1</span><strong id="sc-crush-blk" class="tele-val">-- %</strong></div>
               <div class="tele-card"><span class="tele-lbl">RGB MEAN</span><strong id="sc-rgb-mean" class="tele-val">--</strong></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB: FAIRLIGHT AUDIO MIXER & EBU R128 MASTERING -->
+        <div id="tab-fairlight" class="inspector-panel hidden">
+          <div class="insp-section">
+            <div class="insp-section-hdr">
+              <span>EBU R128 BROADCAST LOUDNESS</span>
+              <button id="btn-fl-measure" class="mini-btn" title="Lautheit neu messen">Messen</button>
+            </div>
+            <div class="telemetry-grid">
+              <div class="tele-card"><span class="tele-lbl">INTEGRATED</span><strong id="fl-lufs-val" class="tele-val">-- LUFS</strong></div>
+              <div class="tele-card"><span class="tele-lbl">TRUE PEAK</span><strong id="fl-tp-val" class="tele-val">-- dBTP</strong></div>
+              <div class="tele-card"><span class="tele-lbl">ZIEL (ADMIN)</span><strong id="fl-target-val" class="tele-val">-16.0 LUFS</strong></div>
+              <div class="tele-card"><span class="tele-lbl">CLIPPING</span><strong id="fl-clip-val" class="tele-val">0</strong></div>
+            </div>
+            <div class="fl-meter-track" title="EBU R128 Lautheitspegel (-48 bis 0 LUFS)">
+              <div id="fl-lufs-bar" class="fl-meter-fill" style="width:0%"></div>
+              <div class="fl-meter-target" style="left:66.6%" title="Ziel: -16 LUFS"></div>
+            </div>
+            <button id="btn-fl-master" class="studio-btn accent full-btn" style="margin-top:8px">
+              1-Klick Broadcast-Mastering (EBU R128)
+            </button>
+            <div id="fl-master-status" class="micro-status">Passt aktive Busse atomar (Undo-fähig) auf Ziel-LUFS bei ≤ -1.0 dBTP an.</div>
+          </div>
+
+          <div class="insp-section">
+            <div class="insp-section-hdr"><span>FAIRLIGHT BUS-MIXER (48 KHZ / 32F)</span></div>
+            <div id="fl-bus-rack" class="fl-bus-rack"></div>
+            <div class="micro-status">Doppelklick auf einen Fader = Reset auf 0.0 dB · Änderungen sofort hörbar.</div>
+          </div>
+        </div>
+
+        <!-- TAB: LIVE KI-REGIE-ASSISTENT -->
+        <div id="tab-ai" class="inspector-panel hidden">
+          <div class="insp-section">
+            <div class="insp-section-hdr">
+              <span>KI-REGIE-ROUTING</span>
+              <button id="btn-ai-open-routing" class="mini-btn" title="KI-Provider im Admin-Center umstellen">Routing</button>
+            </div>
+            <div class="ai-route-row">
+              <span id="ai-route-badge" class="ai-route-badge">Prüfe Routing…</span>
+              <span id="ai-offline-pill" class="ai-offline-pill hidden">DSGVO OFFLINE</span>
+            </div>
+            <div id="ai-route-hint" class="micro-status">Verbunden mit Admin-Center Routing…</div>
+            <div class="ai-quick-chips">
+              <button class="ai-quick-chip" data-prompt="Setze 1s CrossDissolve auf den gewählten Clip">1s CrossDissolve</button>
+              <button class="ai-quick-chip" data-prompt="Mach den Clip wärmer im Kino-Look">Warmes Grading</button>
+              <button class="ai-quick-chip" data-prompt="Erstelle Bauchbinde 'Kapitel 01' · 'AetherCut Studio'">+ Bauchbinde</button>
+              <button class="ai-quick-chip" data-prompt="Mastere Audio auf -16 LUFS">EBU R128 Master</button>
+              <button class="ai-quick-chip" data-prompt="Füge Kapitelmarker 'Höhepunkt' ein">+ Marker</button>
+              <button class="ai-quick-chip" data-prompt="Prüfe die Broadcast QC Qualität">QC-Check</button>
+            </div>
+          </div>
+
+          <div class="insp-section ai-chat-section">
+            <div class="insp-section-hdr"><span>REGIE-DIALOG (LIVE ENGINE)</span></div>
+            <div id="ai-chat-log" class="ai-chat-log"></div>
+            <div class="ai-input-row">
+              <textarea id="ai-prompt-input" rows="2" placeholder="z. B. 'Setze 1.2s CrossDissolve', 'Musik auf -8 dB', 'Bauchbinde &quot;Finale&quot;'…"></textarea>
+              <button id="btn-ai-send" class="studio-btn accent">Senden</button>
             </div>
           </div>
         </div>
@@ -639,6 +767,55 @@
     </div>
   </section>
 
+  <!-- PROJECT MANAGER MODAL (STUDIO UI V4) -->
+  <div id="project-modal" class="studio-modal-backdrop hidden">
+    <div class="studio-modal">
+      <div class="studio-modal-hdr">
+        <div>
+          <h3>Projekt-Manager</h3>
+          <span id="pm-defaults-note" class="micro-lbl">Admin-Defaults werden geladen…</span>
+        </div>
+        <button id="btn-proj-modal-close" class="icon-btn" title="Schließen">✕</button>
+      </div>
+      <div class="studio-modal-body">
+        <div class="pm-col">
+          <div class="insp-section-hdr"><span>PROJEKT ÖFFNEN</span></div>
+          <div id="pm-projects-list" class="pm-projects-list"></div>
+          <div class="pm-inline-form">
+            <input type="text" id="pm-open-path" class="studio-text-input" placeholder="Pfad zu beliebiger .json Projektdatei…" />
+            <button id="btn-pm-open" class="studio-btn">Öffnen</button>
+          </div>
+        </div>
+        <div class="pm-col">
+          <div class="insp-section-hdr"><span>NEUES PROJEKT ERSTELLEN</span></div>
+          <div class="pm-form">
+            <label class="t-lbl">Projektname</label>
+            <input type="text" id="pm-new-name" class="studio-text-input" value="Neues Video-Projekt" />
+            <label class="t-lbl">Auflösung &amp; Bildrate</label>
+            <select id="pm-new-preset" class="studio-select full">
+              <option value="1920x1080x30" selected>Full HD 1080p · 30 fps (YouTube / Erklärvideo)</option>
+              <option value="1920x1080x24">Full HD 1080p · 24 fps (Kino / Zeitraffer)</option>
+              <option value="1280x720x24">HD 720p · 24 fps (Schnell / Kompakt)</option>
+              <option value="3840x2160x30">4K UHD 2160p · 30 fps (Master)</option>
+            </select>
+            <label class="t-lbl">Speicherpfad (optional)</label>
+            <input type="text" id="pm-new-path" class="studio-text-input" placeholder="projects/mein_projekt.aethercut.json" />
+            <button id="btn-pm-create" class="studio-btn accent full-btn">Neues Projekt anlegen</button>
+          </div>
+
+          <div class="insp-section-hdr" style="margin-top:14px"><span>SPEICHERN UNTER</span></div>
+          <div class="pm-inline-form">
+            <input type="text" id="pm-save-path" class="studio-text-input" placeholder="projects/kopie.aethercut.json" />
+            <button id="btn-pm-save-as" class="studio-btn">Speichern</button>
+          </div>
+        </div>
+      </div>
+      <div class="studio-modal-ftr">
+        <span id="pm-status" class="micro-status">Bereit</span>
+      </div>
+    </div>
+  </div>
+
   <!-- FLOATING TIMELINE DRAG HUD -->
   <div id="drag-hud" class="drag-hud hidden"></div>
 
@@ -667,6 +844,20 @@
         <circle cx="9.5" cy="10" r="4.5"/><circle cx="14.5" cy="10" r="4.5"/><circle cx="12" cy="14.5" r="4.5"/>
       </svg>
       <span>Color &amp; Scopes</span>
+    </button>
+    <button class="page-btn" data-page="fairlight">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+        <line x1="6" y1="4" x2="6" y2="20"/><rect x="4" y="8" width="4" height="3" fill="currentColor"/>
+        <line x1="12" y1="4" x2="12" y2="20"/><rect x="10" y="13" width="4" height="3" fill="currentColor"/>
+        <line x1="18" y1="4" x2="18" y2="20"/><rect x="16" y="6" width="4" height="3" fill="currentColor"/>
+      </svg>
+      <span>Fairlight</span>
+    </button>
+    <button class="page-btn" data-page="ai">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+        <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z"/>
+      </svg>
+      <span>KI-Regie</span>
     </button>
     <button class="page-btn" data-page="qc">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">

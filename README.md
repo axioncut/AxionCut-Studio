@@ -2,7 +2,7 @@
 
 **100% KI-Agent-Native SOTA GPU Videoeditor- & Compositing-Plattform + DaVinci-Resolve-Style Web-Inspector**
 
-Alle **4 Must-Have-Phasen (M0–M14 + Gates 1–4)** sowie das interaktive **DaVinci Resolve Studio Pro-NLE Web-UI v3 + Admin Center** (synchronisierte 48-kHz-WebAudio-Wiedergabe + Live-VU-Meter, Clip-Filmstrips & Audio-Wellenformen, Drag-&-Drop-Editing/Trimmen/Blade-Split/Snap/Mute/Solo/Undo, `+ Video-Spur` / `+ Audio-Spur`, Medien-Upload & Drag&Drop auf Spuren, **Live-GPU 3-Wege Color Wheels** Lift/Gamma/Gain, visueller **Fusion FX Node-Graph**, **Deliver-Page** mit asynchronem MP4-Export & Download sowie vollständiger **Admin- & KI-Konfigurationsbereich** für lokale & Cloud-Modelle, Aufgaben-Routing, Hardware, Broadcast-Standards & DSGVO-Offline-Modus) sind vollständig implementiert, als optimierter **Release-Build** gebaut, auf lokaler NVIDIA-Hardware (GTX 1660 Ti) & live in Mozilla Firefox verifiziert (**44/44 Workspace-Tests grün, 0 Compiler-Warnings**) und strikt **LGPL- & kommerziell lizenzsauber**.
+Alle **4 Must-Have-Phasen (M0–M14 + Gates 1–4)** sowie das interaktive **DaVinci Resolve Studio Pro-NLE Web-UI v4 + Admin Center** (Projekt-Manager *Neu/Öffnen/Speichern unter*, Fairlight 5-Bus-Audio-Mixer + Live-EBU-R128-LUFS-Meter & 1-Klick-Broadcast-Mastering, Live-KI-Regie-Assistent gekoppelt an das Admin-KI-Routing, Clip-Übergangs- & BlendMode-Editor inkl. Timeline-Fade-Indikatoren, synchronisierte 48-kHz-WebAudio-Wiedergabe + Live-VU-Meter, Clip-Filmstrips & Audio-Wellenformen, Drag-&-Drop-Editing/Trimmen/Blade-Split/Snap/Mute/Solo/Undo, `+ Video-Spur` / `+ Audio-Spur`, Medien-Upload & Drag&Drop auf Spuren, **Live-GPU 3-Wege Color Wheels** Lift/Gamma/Gain, visueller **Fusion FX Node-Graph**, **Deliver-Page** mit asynchronem MP4-Export & Download sowie vollständiger **Admin- & KI-Konfigurationsbereich** für lokale & Cloud-Modelle, Aufgaben-Routing, Hardware, Broadcast-Standards & DSGVO-Offline-Modus) sind vollständig implementiert, als optimierter **Release-Build** gebaut, auf lokaler NVIDIA-Hardware (GTX 1660 Ti) & live in Mozilla Firefox verifiziert (**47/47 Workspace-Tests grün, 0 Compiler-Warnings**) und strikt **LGPL- & kommerziell lizenzsauber**.
 
 ---
 
@@ -18,7 +18,7 @@ Alle **4 Must-Have-Phasen (M0–M14 + Gates 1–4)** sowie das interaktive **DaV
 
 | Crate / Verzeichnis | Aufgabe |
 |---|---|
-| `crates/aethercut-ir` | Rationale Zeitbasis (`7_056_000_000` Ticks/s, `i128`), Animatable/Spring/Bezier, DAG-Zyklenprüfung, atomare Timeline-Ops (`MoveClip`, `TrimClip`, `SplitClip`, `SetTrackMuted` u. a.), OCC + Undo-Tree/Branching, atomare Persistenz, i18n (`@i18n.*`), SRT/WebVTT/Kapitel, `aethercut.lock` Archiver & Hash-Relinking |
+| `crates/aethercut-ir` | Rationale Zeitbasis (`7_056_000_000` Ticks/s, `i128`), Animatable/Spring/Bezier, DAG-Zyklenprüfung, atomare Timeline-Ops (`MoveClip`, `TrimClip`, `SplitClip`, `SetTrackMuted`, `SetClipBlendMode`, `SetClipAudio`, `SetAudioBus` u. a.), OCC + Undo-Tree/Branching, atomare Persistenz, i18n (`@i18n.*`), SRT/WebVTT/Kapitel, `aethercut.lock` Archiver & Hash-Relinking |
 | `crates/aethercut-io` | LGPL FFmpeg 9.1 Probing, verpflichtender SQLite-WAL VFR-PTS-Index, LRU `DecoderPool` (max. 4 Video-Decoder mit EOF-Reset + Pure-Rust `png` Still-Image-Cache für 64 Bilder), Hardware-MP4-Exporter (`h264_mf` + `aac_mf`, Rec.709 `1-1-1` TV-Range) |
 | `crates/aethercut-gpu` | `wgpu 31.0` Linear Rec.709 `Rgba16Float` Premultiplied Compositor inkl. Live-Compute-Pass für `color_grade.wgsl`, `VramArbiter` (3,4 GB Budget), Live-FX-Hook, `.cube` 3D-LUT (tetraedrisch), JSON Color Scopes, Shot-Color-Match, Pure-Rust KLT 2D-Tracker, QOI/PNG & 4×3 Kontaktbogen |
 | `crates/aethercut-keyer` | 8-Pass WGSL GPU Chroma Keyer (`shaders/keyer/01..07_*.wgsl`), entkoppelter Key-Denoise, FG-isoliertes IBK, Dual-Matte + Highlight-Soft-Knee, Core-Only-Choke, Linear Despill, Inner-Edge Light Wrap, Soft-Shadow, deterministische `u32`-Metriken, Auto-Pre-Scan & Presenter-Auto-Placement |
@@ -29,8 +29,8 @@ Alle **4 Must-Have-Phasen (M0–M14 + Gates 1–4)** sowie das interaktive **DaV
 | `crates/aethercut-gfx-native` | Native SIMD `vello_cpu 0.3` + `skrifa 0.49` Motion-Graphics-Engine (9 Erklär-Templates, Safe-Zone Auto-Wrap/Auto-Fit, Font-Bundler mit SHA-256-Lock, State-Hash-Cache) |
 | `crates/aethercut-gfx-web` | Offline-isolierte deterministische HTML/SVG/Canvas-Bridge (`NetworkGuard`, gehärtete Chromium-Sandbox-Policy, SHA-256 State-Hash-Cache, Offline-Templates `katex_formula`, `code_diff`, `chart_bars`, `data_table`) |
 | `crates/aethercut-mcp` | `AetherEngine` + MCP JSON-RPC 2.0 STDIO-Server mit **38 produktiven MCP-Tools** & Gate 1/3/4 E2E-Tests |
-| `crates/aethercut-daemon` | CLI (`info`, `schema`, `mcp`, `serve`, `export`, `demo`), Origin-/Token-geschützter Loopback-Server (`127.0.0.1:7842`) mit Latest-Seek-Coalescing-WebSocket, Thumbnail-/Waveform-/Audio-Mix-Cache, Medien-Upload, Color-Preview, FX-DAG-APIs, asynchronem MP4-Export (`/api/export/*`) & persistentem Admin-Backend (`admin_config.rs`, gitignored `aethercut.admin.json` inkl. Secret-Masking & Live-Provider-Test) |
-| `web-inspector/` | DaVinci-Resolve-Studio-Style Pro-NLE Web-UI v3 + Admin Center (TypeScript + Vite, Pure-TS QOI-Decoder für 100 % Mozilla-Firefox-Stabilität, synchronisierte 48-kHz-WebAudio-Wiedergabe + VU-Meter, Media Pool mit Upload & Drag&Drop auf Spuren, Multi-Track-Timeline mit Filmstrips, Wellenformen, `+ Video`/`+ Audio`-Spur, Drag&Drop-Move/Trim/Blade/Snap/Mute/Solo/Undo, Transform-Editor, Fusion FX Node-Graph, 3D Keyer, 3-Wege Color Wheels + Live Scopes, Deliver MP4-Export, Review-Pins, QC-Linter & Vollbild-Admin-Center) |
+| `crates/aethercut-daemon` | CLI (`info`, `schema`, `mcp`, `serve`, `export`, `demo`), Origin-/Token-geschützter Loopback-Server (`127.0.0.1:7842`) mit Latest-Seek-Coalescing-WebSocket, Projekt-Manager (`/api/project/*`), Fairlight EBU-R128 Audio-Mixer & 1-Klick-Mastering (`/api/audio/*`), Clip-Übergangs-/BlendMode-API (`/api/clip/properties`), Live-KI-Regie-Assistent (`ai_director.rs`, `/api/ai/*` gekoppelt an Admin-Routing + Offline-Fallback), Thumbnail-/Waveform-/Audio-Mix-Cache, Medien-Upload, Color-Preview, FX-DAG-APIs, asynchronem MP4-Export (`/api/export/*`) & persistentem Admin-Backend (`admin_config.rs`, gitignored `aethercut.admin.json` inkl. Secret-Masking & Live-Provider-Test) |
+| `web-inspector/` | DaVinci-Resolve-Studio-Style Pro-NLE Web-UI v4 + Admin Center (TypeScript + Vite, Pure-TS QOI-Decoder für 100 % Mozilla-Firefox-Stabilität, Projekt-Manager Modal, Fairlight 5-Bus-Audio-Mixer + Live-LUFS-Meter & 1-Klick-Mastering, Live-KI-Regie-Chat, Clip-Übergangs- & BlendMode-Editor inkl. Timeline-Fade-Indikatoren, synchronisierte 48-kHz-WebAudio-Wiedergabe + VU-Meter, Media Pool mit Upload & Drag&Drop auf Spuren, Multi-Track-Timeline mit Filmstrips, Wellenformen, `+ Video`/`+ Audio`-Spur, Drag&Drop-Move/Trim/Blade/Snap/Mute/Solo/Undo, Transform-Editor, Fusion FX Node-Graph, 3D Keyer, 3-Wege Color Wheels + Live Scopes, Deliver MP4-Export, Review-Pins, QC-Linter & Vollbild-Admin-Center) |
 
 ---
 
@@ -46,7 +46,7 @@ cd D:\A_AI_Experi\antigravity\Aethercut
 # 2. LGPL-Audit prüfen (erwartet: PASS)
 powershell -ExecutionPolicy Bypass -File .\scripts\audit-lgpl.ps1
 
-# 3. Alle 44 Workspace-Tests inkl. GPU/Keyer/Audio/Admin/E2E ausführen
+# 3. Alle 47 Workspace-Tests inkl. GPU/Keyer/Audio/Admin/Studio-v4/E2E ausführen
 cargo test --workspace -- --nocapture
 
 # 4. Release-Binary bauen (empfohlen für ~70 ms Live-Scrubbing)

@@ -3,7 +3,8 @@
 
 use aethercut_audio::{
     AudioMixReport, BroadcastChainConfig, LoudnessReport, SourceAudio, apply_sidechain_ducking,
-    master_broadcast_ebu_r128, process_voice_chain, render_timeline_audio, resample_stereo_f32,
+    master_broadcast_ebu_r128, measure_ebu_r128_lufs, measure_true_peak_dbtp, process_voice_chain,
+    render_timeline_audio, resample_stereo_f32,
 };
 use aethercut_gfx_native::{NativeGfxEngine, NativeOverlayTemplate};
 use aethercut_gfx_web::{OfflineSandboxConfig, WebGfxBridge, WebTemplateSpec};
@@ -229,6 +230,311 @@ impl AetherEngine {
             .unwrap()
             .as_ref()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    }
+
+    pub fn project_path(&self) -> Option<PathBuf> {
+        self.project_path.lock().unwrap().clone()
+    }
+
+    /// Create a fresh studio project with default V1/A1 tracks and Broadcast LUFS target.
+    pub fn project_create_studio(
+        &self,
+        name: &str,
+        width: u32,
+        height: u32,
+        fps: FrameRate,
+        loudness_target_lufs: f32,
+        save_path: Option<PathBuf>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let mut canvas = CanvasSpec::default();
+        canvas.width = width.clamp(320, 7680) & !1;
+        canvas.height = height.clamp(180, 4320) & !1;
+        canvas.fps = fps;
+        canvas.loudness_target_lufs = loudness_target_lufs.clamp(-30.0, -6.0);
+        let mut doc = ProjectDocument::new(name, canvas);
+        doc.tracks.push(aethercut_ir::Track {
+            id: "v1_main".into(),
+            name: "Video 1".into(),
+            kind: aethercut_ir::TrackKind::Video,
+            muted: false,
+            locked: false,
+            clips: Vec::new(),
+        });
+        doc.tracks.push(aethercut_ir::Track {
+            id: "a1_main".into(),
+            name: "Audio 1".into(),
+            kind: aethercut_ir::TrackKind::Audio,
+            muted: false,
+            locked: false,
+            clips: Vec::new(),
+        });
+        let summary = doc.compact_summary();
+        if let Some(ref p) = save_path {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            save_atomic(&doc, p)?;
+        }
+        *self.store.lock().unwrap() = IrStore::new(doc);
+        *self.project_path.lock().unwrap() = save_path;
+        Ok(summary)
+    }
+
+    /// Atomically save the active project snapshot to a new path and make it active.
+    pub fn project_save_as(&self, path: PathBuf) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        save_atomic(&doc, &path)?;
+        *self.project_path.lock().unwrap() = Some(path.clone());
+        Ok(serde_json::json!({
+            "saved_path": path.to_string_lossy(),
+            "revision_id": doc.revision_id,
+            "name": doc.name
+        }))
+    }
+
+    /// Update a clip's BlendMode, Transitions (In/Out), and/or ClipAudioSpec in 1 atomic OCC patch.
+    pub fn clip_set_properties(
+        &self,
+        clip_id: &str,
+        blend_mode: Option<aethercut_ir::BlendMode>,
+        transition_in: Option<Option<aethercut_ir::TransitionSpec>>,
+        transition_out: Option<Option<aethercut_ir::TransitionSpec>>,
+        audio: Option<aethercut_ir::ClipAudioSpec>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let mut ops = Vec::new();
+        if let Some(bm) = blend_mode {
+            ops.push(IrOp::SetClipBlendMode {
+                clip_id: clip_id.to_string(),
+                blend_mode: bm,
+            });
+        }
+        if let Some(tr_in) = transition_in {
+            ops.push(IrOp::SetTransitionIn {
+                clip_id: clip_id.to_string(),
+                transition: tr_in,
+            });
+        }
+        if let Some(tr_out) = transition_out {
+            ops.push(IrOp::SetTransitionOut {
+                clip_id: clip_id.to_string(),
+                transition: tr_out,
+            });
+        }
+        if let Some(aud) = audio {
+            ops.push(IrOp::SetClipAudio {
+                clip_id: clip_id.to_string(),
+                audio: aud,
+            });
+        }
+        if ops.is_empty() {
+            return Ok(doc.compact_summary());
+        }
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!("clip.set_properties {clip_id}"),
+                ops,
+            },
+            false,
+        )
+    }
+
+    /// Set gain (dB) and mute state of a Fairlight audio bus in 1 atomic OCC patch.
+    pub fn audio_set_bus(
+        &self,
+        bus: aethercut_ir::AudioBusId,
+        gain_db: f32,
+        muted: bool,
+    ) -> anyhow::Result<serde_json::Value> {
+        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: rev,
+                reason: format!("audio.set_bus {bus:?} {gain_db:+.1}dB muted={muted}"),
+                ops: vec![IrOp::SetAudioBus {
+                    bus,
+                    gain_db: gain_db.clamp(-60.0, 24.0),
+                    muted,
+                }],
+            },
+            false,
+        )
+    }
+
+    /// Render the active timeline mix into stereo f32 and measure EBU R128 loudness & true peak.
+    pub fn render_timeline_audio_f32(&self) -> anyhow::Result<(u64, AudioMixReport, Vec<f32>)> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let mut sources: HashMap<String, SourceAudio> = HashMap::new();
+        let mut needed_ids: Vec<String> = Vec::new();
+        for track in &doc.tracks {
+            if track.muted {
+                continue;
+            }
+            for clip in &track.clips {
+                if clip.audio.muted {
+                    continue;
+                }
+                if !needed_ids.contains(&clip.asset_id) {
+                    needed_ids.push(clip.asset_id.clone());
+                }
+            }
+        }
+        for aid in needed_ids {
+            let Some(asset) = doc.assets.get(&aid) else {
+                continue;
+            };
+            let may_have_audio = asset.audio_sample_rate.is_some()
+                || matches!(
+                    asset.kind,
+                    aethercut_ir::AssetKind::Audio | aethercut_ir::AssetKind::Video
+                );
+            if !may_have_audio {
+                continue;
+            }
+            let cache_key = format!("{}:{}", asset.sha256, asset.path);
+            let cached = self
+                .audio_source_cache
+                .lock()
+                .unwrap()
+                .get(&cache_key)
+                .cloned();
+            if let Some(src) = cached {
+                sources.insert(aid, src);
+                continue;
+            }
+            if let Ok(buf) = decode_audio_pcm_f32(&asset.path) {
+                let src = SourceAudio {
+                    sample_rate: buf.sample_rate,
+                    stereo_f32: buf.samples,
+                };
+                {
+                    let mut cache = self.audio_source_cache.lock().unwrap();
+                    if cache.len() > 32 {
+                        cache.clear();
+                    }
+                    cache.insert(cache_key, src.clone());
+                }
+                sources.insert(aid, src);
+            }
+        }
+        let (mixed, report) = render_timeline_audio(&doc, &sources)?;
+        Ok((doc.revision_id, report, mixed))
+    }
+
+    /// Measure real EBU R128 Integrated Loudness (LUFS) & True Peak (dBTP) of the timeline mix.
+    pub fn audio_measure_timeline_ebu_r128(&self) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let (_rev, report, mixed) = self.render_timeline_audio_f32()?;
+        let integrated_lufs = measure_ebu_r128_lufs(&mixed) as f32;
+        let true_peak_dbtp = measure_true_peak_dbtp(&mixed) as f32;
+        Ok(serde_json::json!({
+            "revision_id": doc.revision_id,
+            "target_lufs": doc.canvas.loudness_target_lufs,
+            "integrated_lufs": integrated_lufs,
+            "true_peak_dbtp": true_peak_dbtp,
+            "peak_dbfs": report.peak_dbfs,
+            "clipped_samples": report.clipped_samples,
+            "total_frames": report.total_frames,
+            "sample_rate": report.sample_rate,
+            "audio_buses": doc.audio_buses,
+        }))
+    }
+
+    /// 1-Click Fairlight EBU R128 Auto-Mastering: adjusts active audio buses toward `target_lufs`
+    /// while respecting `-1.0 dBTP` true-peak ceiling in 1 atomic Undo-able OCC patch.
+    pub fn audio_master_timeline_to_lufs(&self, target_lufs: f32) -> anyhow::Result<serde_json::Value> {
+        let target = target_lufs.clamp(-24.0, -10.0);
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let (_rev, report, mixed) = self.render_timeline_audio_f32()?;
+        let before_lufs = measure_ebu_r128_lufs(&mixed) as f32;
+        let before_tp = measure_true_peak_dbtp(&mixed) as f32;
+
+        if before_lufs <= -65.0 || report.total_frames == 0 {
+            return Ok(serde_json::json!({
+                "applied": false,
+                "message": "Keine hörbare Audio-Spur auf der Timeline vorhanden.",
+                "before_lufs": before_lufs,
+                "after_lufs": before_lufs,
+                "before_true_peak_dbtp": before_tp,
+                "after_true_peak_dbtp": before_tp,
+                "delta_db": 0.0,
+            }));
+        }
+
+        // Desired gain shift clamped to protect -1.0 dBTP true-peak ceiling
+        let raw_delta = target - before_lufs;
+        let max_safe_boost = (-1.0 - before_tp).max(-24.0);
+        let delta_db = raw_delta.min(max_safe_boost).clamp(-18.0, 18.0);
+
+        // Apply delta to all unmuted buses that have active clips on the timeline
+        let mut active_buses: Vec<aethercut_ir::AudioBusId> = Vec::new();
+        for track in &doc.tracks {
+            if track.muted {
+                continue;
+            }
+            for clip in &track.clips {
+                if !clip.audio.muted && !active_buses.contains(&clip.audio.bus) {
+                    active_buses.push(clip.audio.bus);
+                }
+            }
+        }
+        if active_buses.is_empty() {
+            active_buses.push(aethercut_ir::AudioBusId::Voice);
+            active_buses.push(aethercut_ir::AudioBusId::Music);
+        }
+
+        let mut ops = Vec::new();
+        for bus in active_buses {
+            let cur = doc.audio_buses.get(&bus);
+            let cur_muted = cur.is_some_and(|b| b.muted);
+            if cur_muted {
+                continue;
+            }
+            let cur_gain = cur.map_or(0.0, |b| b.gain_db);
+            let next_gain = (cur_gain + delta_db).clamp(-60.0, 24.0);
+            ops.push(IrOp::SetAudioBus {
+                bus,
+                gain_db: (next_gain * 10.0).round() / 10.0,
+                muted: false,
+            });
+        }
+
+        if !ops.is_empty() {
+            self.project_apply_patch(
+                IrTransaction {
+                    base_revision_id: doc.revision_id,
+                    reason: format!("fairlight.ebu_r128_master target={target:.1} LUFS ({delta_db:+.1} dB)"),
+                    ops,
+                },
+                false,
+            )?;
+        }
+
+        let (_rev2, _rep2, mix2) = self.render_timeline_audio_f32()?;
+        let after_lufs = measure_ebu_r128_lufs(&mix2) as f32;
+        let after_tp = measure_true_peak_dbtp(&mix2) as f32;
+
+        Ok(serde_json::json!({
+            "applied": true,
+            "target_lufs": target,
+            "delta_db": (delta_db * 10.0).round() / 10.0,
+            "before_lufs": before_lufs,
+            "after_lufs": after_lufs,
+            "before_true_peak_dbtp": before_tp,
+            "after_true_peak_dbtp": after_tp,
+            "message": format!(
+                "Broadcast-Mastering angewendet ({:+.1} dB): {:.1} → {:.1} LUFS (True Peak {:.1} dBTP).",
+                delta_db, before_lufs, after_lufs, after_tp
+            ),
+        }))
     }
 
     pub fn project_apply_patch(

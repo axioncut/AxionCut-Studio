@@ -10,8 +10,12 @@
 use crate::admin_config::{
     self, AdminConfig, AiModelProfile, KEEP_SECRET_SENTINEL,
 };
+use crate::ai_director;
 use aethercut_gpu::ColorGradeParams;
-use aethercut_ir::{ColorBranch, Tick, TrackKind};
+use aethercut_ir::{
+    Animatable, AudioBusId, BlendMode, ClipAudioSpec, ColorBranch, FrameRate, TICKS_PER_MS, Tick,
+    TrackKind, TransitionKind, TransitionSpec,
+};
 use aethercut_keyer::{ChromaKeyParams, DiagViewMode};
 use aethercut_mcp::AetherEngine;
 use axum::body::Bytes;
@@ -107,6 +111,16 @@ pub fn build_router(state: WebState, static_dist_dir: PathBuf) -> Router {
         .route("/api/clip/transform", post(api_clip_transform))
         .route("/api/project/undo", post(api_project_undo))
         .route("/api/project/redo", post(api_project_redo))
+        .route("/api/project/list", get(api_project_list))
+        .route("/api/project/new", post(api_project_new))
+        .route("/api/project/open", post(api_project_open))
+        .route("/api/project/save_as", post(api_project_save_as))
+        .route("/api/clip/properties", post(api_clip_properties))
+        .route("/api/audio/mixer", get(api_audio_mixer))
+        .route("/api/audio/bus", post(api_audio_bus))
+        .route("/api/audio/master", post(api_audio_master))
+        .route("/api/ai/status", get(api_ai_status))
+        .route("/api/ai/chat", post(api_ai_chat))
         .route("/api/comments", get(api_list_comments).post(api_add_comment))
         .route("/api/comments/{id}/resolve", post(api_resolve_comment))
         .route("/api/branch/checkout", post(api_checkout_branch))
@@ -173,10 +187,16 @@ async fn api_project_details(State(st): State<WebState>, headers: HeaderMap) -> 
         return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
     }
     let doc = st.engine.project_snapshot();
+    let project_path = st
+        .engine
+        .project_path()
+        .map(|p| p.to_string_lossy().into_owned());
     Json(json!({
         "name": doc.name,
         "revision_id": doc.revision_id,
+        "project_path": project_path,
         "canvas": doc.canvas,
+        "audio_buses": doc.audio_buses,
         "assets": doc.assets.values().collect::<Vec<_>>(),
         "markers": doc.markers,
         "tracks": doc.tracks,
@@ -1498,6 +1518,451 @@ async fn handle_ws_connection(mut socket: WebSocket, st: WebState) {
     }
 }
 
+// ============================================================================
+// Studio UI v4 APIs: Project Manager, Clip Transitions/Blend/Audio,
+// Fairlight EBU R128 Audio Mixer & Live AI Director
+// ============================================================================
+
+async fn api_project_list(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let current_path = st
+        .engine
+        .project_path()
+        .map(|p| p.to_string_lossy().into_owned());
+    let broadcast = st.admin_config.lock().unwrap().broadcast.clone();
+
+    let mut found: Vec<serde_json::Value> = Vec::new();
+    let mut scan_dirs: Vec<PathBuf> = vec![PathBuf::from("demo_output"), PathBuf::from("projects")];
+    if let Some(dir) = st.engine.project_dir() {
+        if !scan_dirs.contains(&dir) {
+            scan_dirs.insert(0, dir);
+        }
+    }
+    let mut seen_paths = std::collections::HashSet::new();
+    if let Some(ref cur) = current_path {
+        if std::path::Path::new(cur).exists() {
+            seen_paths.insert(cur.to_lowercase());
+            let doc = st.engine.project_snapshot();
+            found.push(json!({
+                "name": doc.name,
+                "path": cur,
+                "current": true,
+            }));
+        }
+    }
+    for dir in scan_dirs {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                    let fname = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    if fname.contains("admin") || fname.contains("package") || fname.contains("tsconfig") {
+                        continue;
+                    }
+                    let abs = std::fs::canonicalize(&p).unwrap_or(p);
+                    let path_str = abs.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+                    if seen_paths.insert(path_str.to_lowercase()) {
+                        let name = std::fs::read_to_string(&abs)
+                            .ok()
+                            .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
+                            .and_then(|v| {
+                                if v.get("schema_version").is_some() && v.get("tracks").is_some() {
+                                    v.get("name").and_then(|n| n.as_str()).map(|s| s.to_string())
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(proj_name) = name {
+                            found.push(json!({
+                                "name": proj_name,
+                                "path": path_str,
+                                "current": current_path.as_deref() == Some(path_str.as_str()),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Json(json!({
+        "current_path": current_path,
+        "projects": found,
+        "defaults": {
+            "fps": broadcast.default_fps,
+            "target_lufs": broadcast.target_lufs,
+            "output_colorspace": broadcast.output_colorspace,
+        }
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ProjectNewBody {
+    name: String,
+    #[serde(default = "default_w")]
+    width: u32,
+    #[serde(default = "default_h")]
+    height: u32,
+    #[serde(default = "default_fps_num")]
+    fps_num: u32,
+    #[serde(default = "default_fps_den")]
+    fps_den: u32,
+    #[serde(default)]
+    save_path: Option<String>,
+}
+
+fn default_w() -> u32 {
+    1920
+}
+fn default_h() -> u32 {
+    1080
+}
+fn default_fps_num() -> u32 {
+    30
+}
+fn default_fps_den() -> u32 {
+    1
+}
+
+async fn api_project_new(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ProjectNewBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let name = if body.name.trim().is_empty() {
+        "Neues AetherCut Projekt".to_string()
+    } else {
+        body.name.trim().to_string()
+    };
+    let fps = FrameRate {
+        num: body.fps_num.clamp(1, 240),
+        den: body.fps_den.max(1),
+    };
+    let lufs = st.admin_config.lock().unwrap().broadcast.target_lufs;
+    let save_path = body
+        .save_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let safe: String = name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+                .collect();
+            Some(PathBuf::from("projects").join(format!("{safe}.aethercut.json")))
+        });
+
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || {
+        eng.project_create_studio(&name, body.width, body.height, fps, lufs, save_path)
+    })
+    .await
+    {
+        Ok(Ok(summary)) => {
+            st.thumb_cache.lock().unwrap().clear();
+            st.waveform_cache.lock().unwrap().clear();
+            *st.audio_mix_cache.lock().unwrap() = None;
+            Json(summary).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProjectPathBody {
+    path: String,
+}
+
+async fn api_project_open(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ProjectPathBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let p = PathBuf::from(body.path.trim());
+    if !p.exists() {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("Projektdatei nicht gefunden: {}", p.display()),
+        )
+            .into_response();
+    }
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.project_open(p)).await {
+        Ok(Ok(summary)) => {
+            st.thumb_cache.lock().unwrap().clear();
+            st.waveform_cache.lock().unwrap().clear();
+            *st.audio_mix_cache.lock().unwrap() = None;
+            Json(summary).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_project_save_as(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ProjectPathBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let raw = body.path.trim();
+    if raw.is_empty() {
+        return (StatusCode::BAD_REQUEST, "Pfad darf nicht leer sein").into_response();
+    }
+    let p = PathBuf::from(raw);
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.project_save_as(p)).await {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TransitionInput {
+    kind: String,
+    #[serde(default)]
+    duration_ms: i64,
+}
+
+#[derive(Deserialize)]
+struct ClipAudioInput {
+    bus: String,
+    gain_db: f32,
+    muted: bool,
+    fade_in_ms: i64,
+    fade_out_ms: i64,
+}
+
+#[derive(Deserialize)]
+struct ClipPropertiesBody {
+    clip_id: String,
+    #[serde(default)]
+    blend_mode: Option<String>,
+    #[serde(default)]
+    transition_in: Option<TransitionInput>,
+    #[serde(default)]
+    transition_out: Option<TransitionInput>,
+    #[serde(default)]
+    audio: Option<ClipAudioInput>,
+}
+
+fn parse_transition_input(tr: TransitionInput) -> Option<TransitionSpec> {
+    let kind_l = tr.kind.to_lowercase();
+    if kind_l == "none" || tr.duration_ms <= 0 {
+        return None;
+    }
+    let k = match kind_l.as_str() {
+        "dip_to_color" | "dip_to_black" => TransitionKind::DipToColor {
+            rgba: [0.0, 0.0, 0.0, 1.0],
+        },
+        "wipe" => TransitionKind::Wipe { angle_deg: 0.0 },
+        _ => TransitionKind::CrossDissolve,
+    };
+    Some(TransitionSpec {
+        kind: k,
+        duration_ticks: tr.duration_ms.clamp(50, 10_000) * TICKS_PER_MS,
+    })
+}
+
+fn parse_audio_bus(s: &str) -> AudioBusId {
+    match s.to_lowercase().as_str() {
+        "screencast" => AudioBusId::Screencast,
+        "music" => AudioBusId::Music,
+        "sfx" => AudioBusId::Sfx,
+        "ambience" => AudioBusId::Ambience,
+        _ => AudioBusId::Voice,
+    }
+}
+
+async fn api_clip_properties(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ClipPropertiesBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let bm = body.blend_mode.as_deref().map(|m| match m.to_lowercase().as_str() {
+        "multiply" => BlendMode::Multiply,
+        "screen" => BlendMode::Screen,
+        "overlay" => BlendMode::Overlay,
+        "add" => BlendMode::Add,
+        "soft_light" => BlendMode::SoftLight,
+        _ => BlendMode::Normal,
+    });
+    let tr_in = body.transition_in.map(parse_transition_input);
+    let tr_out = body.transition_out.map(parse_transition_input);
+
+    let audio_spec = if let Some(a) = body.audio {
+        let doc = st.engine.project_snapshot();
+        let existing = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == body.clip_id)
+            .map(|c| c.audio.clone())
+            .unwrap_or_else(ClipAudioSpec::default);
+        let mut next = existing;
+        next.bus = parse_audio_bus(&a.bus);
+        next.gain_db = Animatable::Static(a.gain_db.clamp(-60.0, 24.0));
+        next.muted = a.muted;
+        next.fade_in_ticks = a.fade_in_ms.clamp(0, 10_000) * TICKS_PER_MS;
+        next.fade_out_ticks = a.fade_out_ms.clamp(0, 10_000) * TICKS_PER_MS;
+        Some(next)
+    } else {
+        None
+    };
+
+    let audio_changed = audio_spec.is_some();
+    let eng = st.engine.clone();
+    let cid = body.clip_id;
+    match tokio::task::spawn_blocking(move || {
+        eng.clip_set_properties(&cid, bm, tr_in, tr_out, audio_spec)
+    })
+    .await
+    {
+        Ok(Ok(summary)) => {
+            if audio_changed {
+                *st.audio_mix_cache.lock().unwrap() = None;
+            }
+            Json(summary).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_audio_mixer(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.audio_measure_timeline_ebu_r128()).await {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AudioBusBody {
+    bus: String,
+    gain_db: f32,
+    muted: bool,
+}
+
+async fn api_audio_bus(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<AudioBusBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let bus_id = parse_audio_bus(&body.bus);
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.audio_set_bus(bus_id, body.gain_db, body.muted))
+        .await
+    {
+        Ok(Ok(summary)) => {
+            *st.audio_mix_cache.lock().unwrap() = None;
+            Json(summary).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AudioMasterBody {
+    #[serde(default)]
+    target_lufs: Option<f32>,
+}
+
+async fn api_audio_master(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<AudioMasterBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let target = body
+        .target_lufs
+        .unwrap_or_else(|| st.admin_config.lock().unwrap().broadcast.target_lufs);
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.audio_master_timeline_to_lufs(target)).await {
+        Ok(Ok(val)) => {
+            *st.audio_mix_cache.lock().unwrap() = None;
+            Json(val).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_ai_status(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let cfg = st.admin_config.lock().unwrap().clone();
+    Json(ai_director::director_status(&cfg)).into_response()
+}
+
+#[derive(Deserialize)]
+struct AiChatBody {
+    prompt: String,
+    #[serde(default)]
+    playhead_tick: Tick,
+    #[serde(default)]
+    selected_clip_id: Option<String>,
+}
+
+async fn api_ai_chat(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<AiChatBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let cfg = st.admin_config.lock().unwrap().clone();
+    let eng = st.engine.clone();
+    let prompt = body.prompt;
+    let tick = body.playhead_tick;
+    let sel = body.selected_clip_id;
+    match tokio::task::spawn_blocking(move || {
+        ai_director::handle_director_chat(&eng, &cfg, &prompt, tick, sel.as_deref())
+    })
+    .await
+    {
+        Ok(resp) => {
+            if resp.project_changed {
+                *st.audio_mix_cache.lock().unwrap() = None;
+            }
+            Json(resp).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1598,5 +2063,45 @@ mod tests {
         let dag2 = &engine.project_snapshot().tracks[0].clips[0].fx_graph;
         assert_eq!(dag2.nodes.len(), 1);
         assert_eq!(dag2.topological_order().unwrap(), vec!["color_grade"]);
+    }
+
+    #[test]
+    fn studio_v4_project_manager_fairlight_and_clip_properties_work() {
+        let engine = Arc::new(AetherEngine::new(None).unwrap());
+        let tmp_proj = std::env::temp_dir().join(format!(
+            "aethercut_v4_proj_{}.json",
+            Uuid::new_v4().simple()
+        ));
+        engine
+            .project_create_studio(
+                "Studio v4 Test",
+                1280,
+                720,
+                FrameRate::FPS_24,
+                -16.0,
+                Some(tmp_proj.clone()),
+            )
+            .unwrap();
+        assert_eq!(engine.project_snapshot().tracks.len(), 2);
+        assert!(tmp_proj.exists());
+
+        // Fairlight bus mutation + EBU R128 measurement
+        engine.audio_set_bus(AudioBusId::Music, -7.5, false).unwrap();
+        let mixer = engine.audio_measure_timeline_ebu_r128().unwrap();
+        assert_eq!(mixer["target_lufs"].as_f64().unwrap(), -16.0);
+        assert!((mixer["audio_buses"]["music"]["gain_db"].as_f64().unwrap() - (-7.5)).abs() < 0.05);
+
+        // Save As & Re-Open
+        let tmp_copy = std::env::temp_dir().join(format!(
+            "aethercut_v4_copy_{}.json",
+            Uuid::new_v4().simple()
+        ));
+        engine.project_save_as(tmp_copy.clone()).unwrap();
+        assert!(tmp_copy.exists());
+        engine.project_open(tmp_copy.clone()).unwrap();
+        assert_eq!(engine.project_snapshot().name, "Studio v4 Test");
+
+        let _ = std::fs::remove_file(&tmp_proj);
+        let _ = std::fs::remove_file(&tmp_copy);
     }
 }

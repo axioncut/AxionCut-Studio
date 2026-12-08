@@ -1,7 +1,7 @@
 # AetherCut — Projekt-Übergabe (Session Handoff)
 
 **Stand:** 2026-12-08 · **Repository:** `D:\A_AI_Experi\antigravity\Aethercut` · **Branch:** `master`  
-**Status:** Alle 4 Must-Have-Phasen (**M0–M14 + Gates 1–4**), Live-8-Pass-GPU-Chroma-Keying + Live-GPU-Color-Grading (`color_grade.wgsl`) im Timeline-Renderer, 1080p30-Demo-Renderer (`aethercut demo`), **Release-Build** (`target/release/aethercut.exe`) und das interaktive **DaVinci Resolve Studio Pro-NLE Web-UI v3 + Admin Center** (synchronisierte 48-kHz-WebAudio-Wiedergabe + Live-VU-Meter, Spur-Erstellung/-Löschung, Medien-Import + Drag&Drop auf Spuren, **3-Wege Color Wheels** Lift/Gamma/Gain mit Live-GPU-Vorschau & Scopes, visueller **Fusion FX Node-Graph**, **Deliver-Page** mit asynchronem MP4-Export & Download sowie vollständiger **Admin- & KI-Konfigurationsbereich** für lokale & Cloud-Modelle, Aufgaben-Routing, Hardware, Broadcast-Standards & DSGVO-Offline-Modus) sind fertig, live im Browser verifiziert (**44/44 Tests grün, 0 Warnings**) und sauber committet.
+**Status:** Alle 4 Must-Have-Phasen (**M0–M14 + Gates 1–4**), Live-8-Pass-GPU-Chroma-Keying + Live-GPU-Color-Grading (`color_grade.wgsl`) im Timeline-Renderer, 1080p30-Demo-Renderer (`aethercut demo`), **Release-Build** (`target/release/aethercut.exe`) und das interaktive **DaVinci Resolve Studio Pro-NLE Web-UI v4 + Admin Center** (Projekt-Manager *Neu/Öffnen/Speichern unter*, **Fairlight 5-Bus Audio-Mixer** mit Live-EBU-R128-LUFS-Meter & 1-Klick-Mastering, **Live-KI-Regie-Assistent** gekoppelt an das Admin-KI-Routing + Offline-Regie-Engine, **Übergangs- & BlendMode-Editor** inkl. Timeline-Fade-Indikatoren, synchronisierte 48-kHz-WebAudio-Wiedergabe + Live-VU-Meter, Spur-Erstellung/-Löschung, Medien-Import + Drag&Drop auf Spuren, **3-Wege Color Wheels** Lift/Gamma/Gain mit Live-GPU-Vorschau & Scopes, visueller **Fusion FX Node-Graph**, **Deliver-Page** mit asynchronem MP4-Export & Download sowie vollständiger **Admin- & KI-Konfigurationsbereich**) sind fertig, live im Browser (Mozilla Firefox) verifiziert (**47/47 Tests grün, 0 Warnings**) und sauber committet.
 
 ---
 
@@ -41,6 +41,7 @@
 | `edb8aa4` | **Studio UI v2 + Release** | Interaktives Timeline-Editing (Drag&Drop-Move, Cross-Track, Left/Right-Trim, Blade-Split, Delete, Magnetic Snap, Track Mute/Solo, Transform-Editor, Undo/Redo), Filmstrip-Minibilder (`/api/thumbnail`) & Audio-Wellenformen (`/api/waveform`), synchronisierter Frame-Scrubber & Latest-Seek-Coalescing im WS-Server, FFmpeg-EOF-Decoder-Fix (`at_eof`), `IrOp::MoveClip` + `IrOp::SetTrackMuted` inkl. Unit-Test (**40/40 Tests grün**) & optimierter Release-Build (~`70 ms` Frame-Latenz) |
 | `fc40988` | **Studio UI v3 (Audio, Tracks, Color Wheels, Node-Graph, Deliver)** | Synchronisierte 48-kHz-WebAudio-Wiedergabe (`/api/audio/mix` + Master-Mute/Volume/VU-Meter), `+ Video-Spur` / `+ Audio-Spur` & Spur-Löschung (`/api/track/add`, `/api/track/delete`), Medien-Upload & Drag&Drop auf Spuren (`/api/media/upload`, `/api/media/import_path`), Live-GPU-Color-Grading (`shaders/vfx/color_grade.wgsl` im `GpuCompositor`) mit interaktiven **3-Wege Color Wheels** (Lift/Gamma/Gain + Exposure/Contrast/Saturation/Temp/Tint, `/api/color/preview` & `/api/color/commit`), visueller **Fusion FX Node-Graph** (`/api/fx/toggle`, `/api/fx/remove`), **Deliver-Page** mit asynchronem MP4-Export, Live-Fortschrittsbalken, Abbrechen & Download (`/api/export/*`) (**42/42 Tests grün**) |
 | `9d8982f` | **Admin & KI-Konfigurations-Center** | Vollbild-Adminbereich (`web-inspector/src/admin.ts` + `crates/aethercut-daemon/src/admin_config.rs`, gitignored `aethercut.admin.json`): Verwaltung lokaler (Whisper, Silero, DeepFilterNet, Ollama, LM Studio, GGUF/ONNX) & Cloud-KI-Provider (Gemini, OpenAI, Anthropic, OpenRouter, Deepgram, ElevenLabs, Custom) inkl. Secret-Masking, Env-Var-Prüfung & Live-Verbindungstest (`/api/admin/test_provider`), 6-Rollen-Aufgaben-Routing, Hardware/GPU/Vorschau-Tuning, Broadcast-Standards (Rec.709, LUFS, Auto-Duck, QC) sowie DSGVO-Offline-Modus („Nur lokale KI“) & `--strict-commercial-licenses` (**44/44 Tests grün**) |
+| `HEAD` | **Studio UI v4 (Projekt-Manager, Fairlight, Übergänge & Live-KI-Regie)** | Neue atomare IR-Ops (`SetClipBlendMode`, `SetClipAudio`, `SetAudioBus`), **Projekt-Manager** Modal (*Neu/Öffnen/Speichern unter* inkl. Admin-Broadcast-Defaults, `/api/project/*`), **Fairlight 5-Bus Audio-Mixer** (`VOICE/SCREEN/MUSIC/SFX/ATMO` Fader + Mute + Live-EBU-R128-LUFS-Meter & 1-Klick-Mastering, `/api/audio/mixer`, `/api/audio/bus`, `/api/audio/master`), **Clip-Übergangs-, BlendMode- & Audio-Editor** (`/api/clip/properties` + Timeline-Fade-Indikatoren) sowie **Live-KI-Regie-Assistent** (`crates/aethercut-daemon/src/ai_director.rs` + `web-inspector/src/studio_v4.ts`, `/api/ai/*`, gekoppelt an Admin-LLM-Routing für Ollama/LM Studio/Gemini/OpenAI/Anthropic + Offline-Regie-Engine) (**47/47 Tests grün**) |
 
 ---
 
@@ -54,7 +55,10 @@
   - `GET /api/thumbnail?asset_id=&tick=&w=&h=` (PNG-Cache mit dunklem Studio-Checkerboard für transparente Overlays), `GET /api/waveform?asset_id=&bins=` (gecachte Audio-Peaks) & `GET /api/audio/mix` (revisions-gecachter 48-kHz-Stereo-WAV-Mix)
   - `POST /api/timeline/move`, `POST /api/timeline/trim`, `POST /api/timeline/split`, `POST /api/timeline/delete`, `POST /api/timeline/place`
   - `POST /api/track/add`, `POST /api/track/delete`, `POST /api/track/mute`, `POST /api/media/upload`, `POST /api/media/import_path`
-  - `POST /api/clip/transform`, `POST /api/project/undo`, `POST /api/project/redo`
+  - `POST /api/clip/transform`, `POST /api/clip/properties` (BlendMode, Transitions In/Out, Clip-Audio), `POST /api/project/undo`, `POST /api/project/redo`
+  - `GET /api/project/list`, `POST /api/project/new`, `POST /api/project/open`, `POST /api/project/save_as`
+  - `GET /api/audio/mixer` (Live EBU R128 LUFS/TruePeak + Bus-Status), `POST /api/audio/bus`, `POST /api/audio/master` (1-Klick EBU R128 Mastering)
+  - `GET /api/ai/status`, `POST /api/ai/chat` (Live-KI-Regie über Admin-Routing + Offline-Regie-Engine)
   - `POST /api/color/preview` (GPU QOI + `X-AetherCut-Scopes`), `POST /api/color/commit`, `POST /api/fx/toggle`, `POST /api/fx/remove`
   - `POST /api/export/start`, `GET /api/export/status/{id}`, `POST /api/export/cancel/{id}`, `GET /api/export/download/{id}`
   - `GET/POST /api/admin/config` (maskierte API-Keys + Live-Hardware-Telemetrie), `POST /api/admin/reset`, `POST /api/admin/test_provider` (Live-Ping / Modell-Discovery / Dateiprüfung)
@@ -67,15 +71,13 @@
 
 ## 5. Sinnvolle nächste Schritte für die neue Session (Backlog)
 Je nach Benutzerziel kann die neue Session direkt hier ansetzen:
-1. **Echte KI-Ausführung über das Admin-Routing & lokale Modell-Downloads:**
-   - Direkter **1-Klick-Downloader** im Admin-Center für kommerziell lizenzsaubere lokale Modelle (`whisper-large-v3-turbo-q5_0` MIT mit `--features whisper`, `silero_vad.onnx`, `DeepFilterNet 3`, `chrome-headless-shell` nach `third_party/chromium/`).
-   - **KI-Regie-Assistent / Auto-Schnitt-Panel** im Web-Inspector, das direkt das im Admin-Center gewählte LLM/STT-Routing (Ollama lokal oder Gemini/OpenAI/Anthropic Cloud) anspricht und Schnittbefehle über `AetherEngine` ausführt.
-2. **Studio UI v4 (Fairlight Audio-Mixer, Übergänge & Projekt-Manager):**
-   - **Projekt-Manager** im Web-Inspector (*Neues Projekt*, *Projekt öffnen*, *Speichern unter* inkl. Anwendung der Broadcast-Defaults aus dem Admin-Center).
-   - **Fairlight-Style Audio-Mixer** (Bus-Fader für Voice/Music/SFX, Live-LUFS-Anzeige, 1-Klick Broadcast-Mastering).
-   - **Übergangs- & Keyframe-Editor** (CrossDissolve / DipToColor / Wipe direkt zwischen Clips per Drag&Drop).
-3. **Praxis-Produktion mit echten Rohdaten des Benutzers:**
-   - Echte Videos/Audio/Overlays des Benutzers (z. B. aus `HÜ05/` oder eigene Greenscreen-/Folien-/Screencast-Aufnahmen) direkt in AetherCut schneiden, graden, mastern und als 1080p30 MP4 exportieren.
+1. **1-Klick-Modell-Downloader & Lokale Whisper/VAD/DeepFilterNet-Ausführung:**
+   - Direkter **1-Klick-Downloader** mit SHA-256-Prüfung & Fortschrittsbalken im Admin-Center für kommerziell lizenzsaubere lokale Modelle (`whisper-large-v3-turbo-q5_0` MIT mit `--features whisper`, `silero_vad.onnx`, `DeepFilterNet 3`, `chrome-headless-shell` nach `third_party/chromium/`).
+   - Live-Transkriptions- & Auto-Untertitel-Workflow direkt im Web-Inspector (SRT/WebVTT + Karaoke-Wort-Untertitel + Retake-/Stille-Auto-Schnitt per Klick).
+2. **Visueller Keyframe-Kurven-Editor & Erweiterte GPU-Übergänge:**
+   - Direkter **Keyframe-Editor** im Inspector/Timeline für Position, Scale, Rotation, Opacity (`CubicBezier` / `Spring`) + echte WGSL-Wipe-/Slide-/Zoom-Übergänge im `GpuCompositor`.
+3. **Praxis-Produktionen & Export-Presets:**
+   - Weitere reale Video-Projekte (z. B. 9:16 Reels/Shorts, Multi-Cam-Sync-Projekte, SRT/Kapitel-Export direkt aus der Deliver-Page).
 
 ---
 

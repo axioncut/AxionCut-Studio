@@ -1,5 +1,6 @@
 import { decodeQoi } from "./qoi";
 import { initAdminCenter } from "./admin";
+import { initStudioV4, type V4ClipAudio, type V4TransitionSpec } from "./studio_v4";
 
 interface ProjectSummary {
   name: string;
@@ -48,6 +49,9 @@ interface FullClip {
   duration: number;
   source_in: number;
   blend_mode: string;
+  transition_in?: V4TransitionSpec | null;
+  transition_out?: V4TransitionSpec | null;
+  audio?: V4ClipAudio | null;
   transform: {
     position: unknown;
     scale: unknown;
@@ -1470,6 +1474,24 @@ function renderTimeline() {
         bar.appendChild(strip);
       }
 
+      // Visual transition fade corner indicators on timeline clip
+      if (clip.transition_in && clip.transition_in.duration_ticks > 0) {
+        const trW = Math.min(45, Math.max(6, (clip.transition_in.duration_ticks / Math.max(1, clip.duration)) * 100));
+        const trInEl = document.createElement("div");
+        trInEl.className = "clip-tr-indicator in";
+        trInEl.style.width = `${trW}%`;
+        trInEl.title = `Transition In: ${clip.transition_in.kind.kind} (${Math.round(clip.transition_in.duration_ticks / TICKS_PER_MS)} ms)`;
+        bar.appendChild(trInEl);
+      }
+      if (clip.transition_out && clip.transition_out.duration_ticks > 0) {
+        const trW = Math.min(45, Math.max(6, (clip.transition_out.duration_ticks / Math.max(1, clip.duration)) * 100));
+        const trOutEl = document.createElement("div");
+        trOutEl.className = "clip-tr-indicator out";
+        trOutEl.style.width = `${trW}%`;
+        trOutEl.title = `Transition Out: ${clip.transition_out.kind.kind} (${Math.round(clip.transition_out.duration_ticks / TICKS_PER_MS)} ms)`;
+        bar.appendChild(trOutEl);
+      }
+
       // Crisp bottom overlay bar with Clip ID, Asset Filename, Duration & FX badge
       const overlay = document.createElement("div");
       overlay.className = "clip-overlay-bar";
@@ -1826,11 +1848,13 @@ function refreshSelectedClipInspector() {
     document.getElementById("clip-inspector-body")!.classList.add("hidden");
     ciTransformNote.classList.add("hidden");
     inputs.forEach((inp) => (inp.disabled = true));
+    studioV4.syncSelectedClip(null);
     return;
   }
   const { clip, track } = found;
   const asset = details?.assets.find((a) => a.id === clip.asset_id) ?? null;
   populateInspectorForClip(clip, track, asset);
+  studioV4.syncSelectedClip(clip);
 }
 
 function populateInspectorForClip(clip: FullClip, track: FullTrack, asset: AssetRecord | null) {
@@ -2927,6 +2951,8 @@ function switchRightTab(tab: string) {
   document.getElementById(`tab-${tab}`)!.classList.remove("hidden");
   if (tab === "linter") void runLinter();
   if (tab === "scopes") void refreshScopes();
+  if (tab === "fairlight") void studioV4.refreshFairlight();
+  if (tab === "ai") void studioV4.refreshAiStatus();
 }
 
 document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
@@ -2975,6 +3001,14 @@ document.querySelectorAll<HTMLButtonElement>(".page-btn").forEach((btn) => {
       setChromaLive(false);
       switchRightTab("scopes");
       void refreshScopes();
+    } else if (page === "fairlight") {
+      upperDeck.classList.add("hide-left");
+      setChromaLive(false);
+      switchRightTab("fairlight");
+    } else if (page === "ai") {
+      upperDeck.classList.remove("hide-left");
+      setChromaLive(false);
+      switchRightTab("ai");
     } else if (page === "qc") {
       upperDeck.classList.remove("hide-left");
       setChromaLive(false);
@@ -3568,6 +3602,27 @@ btnExportDownload.addEventListener("click", async () => {
   } catch (err) {
     expDetailLog.textContent = `Download fehlgeschlagen: ${String(err)}`;
   }
+});
+
+const studioV4 = initStudioV4({
+  fetchJson,
+  refreshState,
+  refreshAudioMix: async () => {
+    audioRawWavRev = null;
+    audioDecodedRev = null;
+    audioBuffer = null;
+    if (summary) {
+      await preloadAudioMixBytes(summary.revision_id);
+    }
+  },
+  getPlayheadTick: () => currentTick,
+  getSelectedClipId: () => selectedClipId,
+  openAdminRouting: () => {
+    stopPlayback();
+    void adminCtrl.open();
+  },
+  setStatusHint,
+  doUndo,
 });
 
 void bootstrap();

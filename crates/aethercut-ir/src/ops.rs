@@ -2,8 +2,8 @@
 
 use crate::dag::{DagError, EffectDag};
 use crate::schema::{
-    AssetRecord, BrandKit, Clip, Marker, ProjectDocument, Track, TrackKind, Transform2D,
-    TransitionSpec,
+    AssetRecord, AudioBusId, AudioBusSettings, BlendMode, BrandKit, Clip, ClipAudioSpec, Marker,
+    ProjectDocument, Track, TrackKind, Transform2D, TransitionSpec,
 };
 use crate::time::Tick;
 use schemars::JsonSchema;
@@ -123,6 +123,19 @@ pub enum IrOp {
     SetTransitionOut {
         clip_id: String,
         transition: Option<TransitionSpec>,
+    },
+    SetClipBlendMode {
+        clip_id: String,
+        blend_mode: BlendMode,
+    },
+    SetClipAudio {
+        clip_id: String,
+        audio: ClipAudioSpec,
+    },
+    SetAudioBus {
+        bus: AudioBusId,
+        gain_db: f32,
+        muted: bool,
     },
     SetBrandKit {
         brand_kit: BrandKit,
@@ -549,6 +562,50 @@ pub fn apply_op(doc: &mut ProjectDocument, op: IrOp) -> Result<(), IrError> {
                 return Err(IrError::TrackLocked(track_id));
             }
             clip.transition_out = transition;
+            Ok(())
+        }
+        IrOp::SetClipBlendMode {
+            clip_id,
+            blend_mode,
+        } => {
+            let (locked, track_id, clip) = find_clip_mut(doc, &clip_id)?;
+            if locked {
+                return Err(IrError::TrackLocked(track_id));
+            }
+            clip.blend_mode = blend_mode;
+            Ok(())
+        }
+        IrOp::SetClipAudio { clip_id, audio } => {
+            if audio.fade_in_ticks < 0 || audio.fade_out_ticks < 0 {
+                return Err(IrError::InvalidRange(
+                    "audio fade durations must be >= 0".into(),
+                ));
+            }
+            let (locked, track_id, clip) = find_clip_mut(doc, &clip_id)?;
+            if locked {
+                return Err(IrError::TrackLocked(track_id));
+            }
+            clip.audio = audio;
+            Ok(())
+        }
+        IrOp::SetAudioBus {
+            bus,
+            gain_db,
+            muted,
+        } => {
+            if !gain_db.is_finite() || !(-60.0..=24.0).contains(&gain_db) {
+                return Err(IrError::InvalidRange(
+                    "bus gain_db must be finite within [-60.0, 24.0]".into(),
+                ));
+            }
+            let entry = doc.audio_buses.entry(bus).or_insert(AudioBusSettings {
+                gain_db: 0.0,
+                muted: false,
+                voice_enhance: None,
+                sidechain_duck: None,
+            });
+            entry.gain_db = gain_db;
+            entry.muted = muted;
             Ok(())
         }
         IrOp::SetBrandKit { brand_kit } => {
