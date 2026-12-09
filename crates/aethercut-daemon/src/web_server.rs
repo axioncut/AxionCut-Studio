@@ -144,6 +144,8 @@ pub fn build_router(state: WebState, static_dist_dir: PathBuf) -> Router {
         .route("/api/project/delete_file", post(api_project_delete_file))
         .route("/api/project/reveal", post(api_project_reveal))
         .route("/api/project/archive", post(api_project_archive))
+        .route("/api/fs/list", get(api_fs_list))
+        .route("/api/fs/mkdir", post(api_fs_mkdir))
         .route("/api/clip/properties", post(api_clip_properties))
         .route("/api/clip/keyframes", post(api_clip_keyframes))
         .route("/api/clip/audio", post(api_clip_audio_editor))
@@ -2069,8 +2071,63 @@ async fn api_project_reveal(
     }
     let p = PathBuf::from(body.path.trim());
     match recent_projects::reveal_in_explorer(&p) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Ok(res) => Json(res).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct FsListQuery {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    filter: Option<String>,
+}
+
+async fn api_fs_list(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<FsListQuery>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let active_dir = st.engine.project_dir();
+    let req_path = q.path;
+    let filter_mode = q.filter.unwrap_or_else(|| "projects".to_string());
+    match tokio::task::spawn_blocking(move || {
+        recent_projects::list_filesystem_dir(req_path.as_deref(), active_dir.as_deref(), &filter_mode)
+    })
+    .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct FsMkdirBody {
+    parent: String,
+    name: String,
+}
+
+async fn api_fs_mkdir(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<FsMkdirBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    match tokio::task::spawn_blocking(move || {
+        recent_projects::create_directory(&body.parent, &body.name)
+    })
+    .await
+    {
+        Ok(Ok(path)) => Json(json!({ "ok": true, "path": path })).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 

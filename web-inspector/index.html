@@ -933,9 +933,9 @@
 
           <div class="insp-section-hdr" style="margin-top:8px"><span>PROJEKTDATEI ÖFFNEN (DATEIMANAGER / PFAD)</span></div>
           <div class="pm-inline-form">
-            <input type="text" id="pm-open-path" class="studio-text-input" placeholder="Pfad eingeben oder links „Durchsuchen…“ wählen" />
-            <button id="btn-pm-open-browse-inline" class="studio-btn" title="Windows-Dateimanager öffnen">📂 Durchsuchen…</button>
-            <button id="btn-pm-open" class="studio-btn accent" title="Eingegebenen Pfad öffnen (oder Dateimanager öffnen wenn leer)">Öffnen</button>
+            <input type="text" id="pm-open-path" class="studio-text-input" placeholder="Pfad eingeben oder rechts „Durchsuchen…“ wählen" />
+            <button id="btn-pm-open-browse-inline" class="studio-btn" title="Datei-Explorer öffnen">📂 Durchsuchen…</button>
+            <button id="btn-pm-open" class="studio-btn accent" title="Eingegebenen Pfad öffnen (oder Datei-Explorer öffnen wenn leer)">Öffnen</button>
           </div>
         </div>
 
@@ -977,6 +977,74 @@
       <div class="studio-modal-ftr">
         <span id="pm-status" class="micro-status">Bereit</span>
         <span class="micro-lbl">Atomare JSON-Speicherung · Verlauf in aethercut.recent.json</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- STUDIO FILE EXPLORER MODAL (WORKS IN FIREFOX ON ALL DESKTOP SESSIONS) -->
+  <div id="fs-explorer-modal" class="studio-modal-backdrop fs-modal-backdrop hidden">
+    <div class="studio-modal fs-modal">
+      <div class="studio-modal-hdr">
+        <div>
+          <h3 id="fs-title">Datei-Explorer — Projektdatei öffnen</h3>
+          <span id="fs-subtitle" class="micro-lbl">Lokale Laufwerke &amp; Ordner direkt im Studio durchsuchen</span>
+        </div>
+        <div class="pm-hdr-actions">
+          <button id="btn-fs-native-win" class="mini-btn hidden" title="Nativen Windows-Dateidialog öffnen">🪟 Windows-Dialog</button>
+          <span id="fs-mode-pill" class="pm-meta-chip">Studio-Explorer</span>
+          <button id="btn-fs-close" class="icon-btn" title="Datei-Explorer schließen (Esc)">✕</button>
+        </div>
+      </div>
+
+      <div class="fs-nav-bar">
+        <button id="btn-fs-up" class="mini-btn" title="Eine Ordnerebene nach oben">↑ Hoch</button>
+        <input type="text" id="fs-path-input" class="studio-text-input mono fs-path-input" placeholder="C:\ oder D:\Pfad\zum\Ordner" />
+        <button id="btn-fs-go" class="mini-btn" title="Zum eingegebenen Pfad wechseln">Öffnen</button>
+        <button id="btn-fs-mkdir-toggle" class="mini-btn" title="Neuen Unterordner erstellen">📁+ Neuer Ordner</button>
+        <button id="btn-fs-refresh" class="mini-btn" title="Ordneransicht aktualisieren">↻</button>
+      </div>
+
+      <div id="fs-mkdir-bar" class="fs-mkdir-bar hidden">
+        <span class="micro-lbl">NEUER ORDNER:</span>
+        <input type="text" id="fs-mkdir-name" class="studio-text-input" placeholder="Ordnername eingeben…" />
+        <button id="btn-fs-mkdir-confirm" class="mini-btn accent">Erstellen</button>
+        <button id="btn-fs-mkdir-cancel" class="mini-btn">Abbrechen</button>
+      </div>
+
+      <div class="fs-body">
+        <aside class="fs-sidebar">
+          <div class="fs-side-hdr">SCHNELLZUGRIFF</div>
+          <div id="fs-quick-links" class="fs-side-list"></div>
+          <div class="fs-side-hdr" style="margin-top:10px">LAUFWERKE</div>
+          <div id="fs-drives-list" class="fs-side-list"></div>
+        </aside>
+
+        <div class="fs-main">
+          <div class="fs-filter-bar">
+            <input type="search" id="fs-filter-input" class="studio-text-input fs-filter-input" placeholder="Ordner &amp; Dateien filtern…" />
+            <label class="switch-inline" title="Alle Dateien statt nur JSON-Projektdateien anzeigen">
+              <input type="checkbox" id="chk-fs-show-all" />
+              <span>Alle Dateien</span>
+            </label>
+            <span id="fs-entry-count" class="micro-lbl">0 Einträge</span>
+          </div>
+          <div id="fs-entries-list" class="fs-entries-list"></div>
+        </div>
+      </div>
+
+      <div class="fs-footer">
+        <div id="fs-save-row" class="fs-save-row hidden">
+          <label class="t-lbl" for="fs-filename-input">Dateiname</label>
+          <input type="text" id="fs-filename-input" class="studio-text-input mono" placeholder="mein_projekt.aethercut.json" />
+        </div>
+        <div class="fs-footer-bottom">
+          <span id="fs-status" class="micro-status mono">Bereit</span>
+          <div class="fs-footer-actions">
+            <button id="btn-fs-copy-path" class="studio-btn hidden" title="Gewählten Pfad in die Zwischenablage kopieren">📋 Pfad kopieren</button>
+            <button id="btn-fs-cancel" class="studio-btn">Abbrechen</button>
+            <button id="btn-fs-confirm" class="studio-btn accent" disabled>Projekt öffnen</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>

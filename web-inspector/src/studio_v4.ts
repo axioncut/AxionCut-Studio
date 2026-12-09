@@ -71,6 +71,57 @@ interface InspectedProj {
   clip_count: number;
 }
 
+interface FsDriveEntry {
+  label: string;
+  path: string;
+}
+
+interface FsQuickLink {
+  label: string;
+  path: string;
+  icon: string;
+}
+
+interface FsProjectMeta {
+  name: string;
+  width: number;
+  height: number;
+  fps_num: number;
+  fps_den: number;
+  duration_sec: number;
+  track_count: number;
+  clip_count: number;
+}
+
+interface FsDirEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  is_project: boolean;
+  size_bytes: number;
+  modified_unix: number;
+  project_meta: FsProjectMeta | null;
+}
+
+interface FsListResp {
+  current_dir: string;
+  parent_dir: string | null;
+  highlight_path: string | null;
+  native_dialogs_available: boolean;
+  desktop_name: string;
+  drives: FsDriveEntry[];
+  quick_links: FsQuickLink[];
+  entries: FsDirEntry[];
+}
+
+interface RevealResp {
+  ok: boolean;
+  native_opened: boolean;
+  desktop_isolated: boolean;
+  path: string;
+  parent_dir: string;
+}
+
 interface ProjectListResp {
   current_path: string | null;
   current?: {
@@ -269,14 +320,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
     });
 
     row.querySelector<HTMLButtonElement>(".pm-act-reveal")!.addEventListener("click", async () => {
-      try {
-        await cb.fetchJson("/api/project/reveal", {
-          method: "POST",
-          body: JSON.stringify({ path: p.path }),
-        });
-      } catch (err) {
-        setPmStatus(`Explorer-Fehler: ${String(err)}`, true);
-      }
+      await revealProjectPath(p.path);
     });
 
     row.querySelector<HTMLButtonElement>(".pm-act-rm")?.addEventListener("click", async () => {
@@ -394,54 +438,456 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
     }
   }
 
-  async function browseOpenNative(autoOpen: boolean) {
-    setPmStatus("Windows-Dateimanager wird geöffnet…");
-    try {
-      const res = await cb.fetchJson<{
-        cancelled: boolean;
-        path: string | null;
-        opened?: boolean;
-        name?: string;
-      }>("/api/project/browse_open", {
-        method: "POST",
-        body: JSON.stringify({ auto_open: autoOpen }),
-      });
-      if (res.cancelled || !res.path) {
-        setPmStatus("Dateiauswahl abgebrochen.");
-        return;
+  // =========================================================================
+  // 1B. STUDIO FILE EXPLORER MODAL (LOKALER DATEI-EXPLORER DIREKT IN FIREFOX)
+  // =========================================================================
+  const fsModal = document.getElementById("fs-explorer-modal") as HTMLElement;
+  const fsTitle = document.getElementById("fs-title") as HTMLElement;
+  const fsSubtitle = document.getElementById("fs-subtitle") as HTMLElement;
+  const btnFsNativeWin = document.getElementById("btn-fs-native-win") as HTMLButtonElement;
+  const fsModePill = document.getElementById("fs-mode-pill") as HTMLElement;
+  const btnFsClose = document.getElementById("btn-fs-close") as HTMLButtonElement;
+  const btnFsUp = document.getElementById("btn-fs-up") as HTMLButtonElement;
+  const fsPathInput = document.getElementById("fs-path-input") as HTMLInputElement;
+  const btnFsGo = document.getElementById("btn-fs-go") as HTMLButtonElement;
+  const btnFsMkdirToggle = document.getElementById("btn-fs-mkdir-toggle") as HTMLButtonElement;
+  const btnFsRefresh = document.getElementById("btn-fs-refresh") as HTMLButtonElement;
+  const fsMkdirBar = document.getElementById("fs-mkdir-bar") as HTMLElement;
+  const fsMkdirName = document.getElementById("fs-mkdir-name") as HTMLInputElement;
+  const btnFsMkdirConfirm = document.getElementById("btn-fs-mkdir-confirm") as HTMLButtonElement;
+  const btnFsMkdirCancel = document.getElementById("btn-fs-mkdir-cancel") as HTMLButtonElement;
+  const fsQuickLinksEl = document.getElementById("fs-quick-links") as HTMLElement;
+  const fsDrivesListEl = document.getElementById("fs-drives-list") as HTMLElement;
+  const fsFilterInput = document.getElementById("fs-filter-input") as HTMLInputElement;
+  const chkFsShowAll = document.getElementById("chk-fs-show-all") as HTMLInputElement;
+  const fsEntryCount = document.getElementById("fs-entry-count") as HTMLElement;
+  const fsEntriesList = document.getElementById("fs-entries-list") as HTMLElement;
+  const fsSaveRow = document.getElementById("fs-save-row") as HTMLElement;
+  const fsFilenameInput = document.getElementById("fs-filename-input") as HTMLInputElement;
+  const fsStatus = document.getElementById("fs-status") as HTMLElement;
+  const btnFsCopyPath = document.getElementById("btn-fs-copy-path") as HTMLButtonElement;
+  const btnFsCancel = document.getElementById("btn-fs-cancel") as HTMLButtonElement;
+  const btnFsConfirm = document.getElementById("btn-fs-confirm") as HTMLButtonElement;
+
+  type FsMode = "open" | "save" | "reveal";
+  let fsMode: FsMode = "open";
+  let fsAutoOpen = true;
+  let fsTargetInput: HTMLInputElement | null = null;
+  let fsDefaultName: string | undefined;
+  let fsData: FsListResp | null = null;
+  let fsSelectedPath: string | null = null;
+  let fsSelectedIsDir = false;
+
+  function setFsStatus(msg: string, isErr = false) {
+    fsStatus.textContent = msg;
+    fsStatus.classList.toggle("err", isErr);
+  }
+
+  function joinWinPath(dir: string, file: string): string {
+    const cleanDir = dir.replace(/[\\/]+$/, "");
+    const sep = cleanDir.includes("\\") ? "\\" : "/";
+    return `${cleanDir}${sep}${file}`;
+  }
+
+  function updateFsConfirmState() {
+    if (fsMode === "save") {
+      const fn = fsFilenameInput.value.trim();
+      btnFsConfirm.disabled = !fn || !fsData;
+      btnFsConfirm.textContent = "Speicherort übernehmen";
+      if (fn && fsData) {
+        setFsStatus(joinWinPath(fsData.current_dir, fn));
       }
-      pmOpenPath.value = res.path;
-      if (res.opened) {
-        closeProjectModal();
-        await cb.refreshState();
-        await refreshFairlight();
-        cb.setStatusHint(`Projekt geöffnet: ${res.name ?? res.path}`);
-      } else {
-        setPmStatus(`Ausgewählt: ${res.path} — klicke „Öffnen“ oder direkt geladen.`);
-        await openProjectByPath(res.path);
+    } else if (fsMode === "open") {
+      btnFsConfirm.disabled = !fsSelectedPath || fsSelectedIsDir;
+      btnFsConfirm.textContent = fsAutoOpen ? "Projekt öffnen" : "Datei auswählen";
+      if (fsSelectedPath) {
+        setFsStatus(fsSelectedPath);
       }
-    } catch (err) {
-      setPmStatus(`Dateidialog-Fehler: ${String(err)}`, true);
+    } else {
+      btnFsConfirm.disabled = !fsSelectedPath || fsSelectedIsDir;
+      btnFsConfirm.textContent = "Projekt öffnen";
+      btnFsCopyPath.classList.toggle("hidden", !fsSelectedPath && !fsData?.current_dir);
     }
   }
 
-  async function browseSaveNative(targetInput: HTMLInputElement, defaultName?: string) {
-    setPmStatus("Windows-Speicherdialog wird geöffnet…");
-    try {
-      const res = await cb.fetchJson<{ cancelled: boolean; path: string | null }>("/api/project/browse_save", {
-        method: "POST",
-        body: JSON.stringify({ default_name: defaultName }),
-      });
-      if (res.cancelled || !res.path) {
-        setPmStatus("Zielauswahl abgebrochen.");
-        return;
+  function renderFsEntries() {
+    if (!fsData) return;
+    const q = fsFilterInput.value.trim().toLowerCase();
+    const filtered = fsData.entries.filter((ent) => {
+      if (!q) return true;
+      return (
+        ent.name.toLowerCase().includes(q) ||
+        (ent.project_meta?.name.toLowerCase().includes(q) ?? false)
+      );
+    });
+    fsEntryCount.textContent = `${filtered.length} ${filtered.length === 1 ? "Eintrag" : "Einträge"}`;
+    fsEntriesList.innerHTML = "";
+
+    if (filtered.length === 0) {
+      fsEntriesList.innerHTML = `<div class="empty-hint">${
+        q
+          ? "Keine passenden Dateien oder Ordner in diesem Verzeichnis."
+          : chkFsShowAll.checked
+            ? "Dieser Ordner ist leer."
+            : "Keine Unterordner oder .json-Projektdateien in diesem Ordner. Aktiviere „Alle Dateien“, um alle Dateitypen zu sehen."
+      }</div>`;
+      return;
+    }
+
+    for (const ent of filtered) {
+      const row = document.createElement("div");
+      const isSelected =
+        fsSelectedPath !== null && ent.path.toLowerCase() === fsSelectedPath.toLowerCase();
+      row.className = `fs-row ${ent.is_dir ? "is-dir" : "is-file"} ${ent.is_project ? "is-project" : ""} ${
+        isSelected ? "selected" : ""
+      }`;
+      const icon = ent.is_dir ? "📁" : ent.is_project ? "🎬" : "📄";
+      let metaHtml = "";
+      if (ent.project_meta) {
+        const pm = ent.project_meta;
+        const fps = pm.fps_den > 0 ? pm.fps_num / pm.fps_den : 30;
+        metaHtml = `
+          <div class="fs-row-sub">
+            <span class="fs-proj-badge">AETHERCUT</span>
+            <span class="pm-meta-chip">${escapeHtml(pm.name)}</span>
+            <span class="pm-meta-chip">${pm.width}×${pm.height} · ${fps.toFixed(fps % 1 === 0 ? 0 : 2)} fps</span>
+            <span class="pm-meta-chip">${pm.clip_count} Clips · ${pm.duration_sec.toFixed(1)}s</span>
+          </div>
+        `;
       }
-      targetInput.value = res.path;
-      setPmStatus(`Zielpfad gewählt: ${res.path}`);
-    } catch (err) {
-      setPmStatus(`Speicherdialog-Fehler: ${String(err)}`, true);
+
+      row.innerHTML = `
+        <div class="fs-row-left">
+          <span class="fs-row-icon">${icon}</span>
+          <div class="fs-row-text">
+            <span class="fs-row-name" title="${escapeHtml(ent.path)}">${escapeHtml(ent.name)}</span>
+            ${metaHtml}
+          </div>
+        </div>
+        <div class="fs-row-right">
+          <span>${ent.is_dir ? "Ordner" : formatBytes(ent.size_bytes)}</span>
+          <span>${formatRelTime(ent.modified_unix)}</span>
+        </div>
+      `;
+
+      row.addEventListener("click", () => {
+        fsSelectedPath = ent.path;
+        fsSelectedIsDir = ent.is_dir;
+        if (!ent.is_dir && fsMode === "save") {
+          fsFilenameInput.value = ent.name;
+        }
+        renderFsEntries();
+        updateFsConfirmState();
+      });
+
+      row.addEventListener("dblclick", () => {
+        if (ent.is_dir) {
+          void loadFsDirectory(ent.path);
+        } else {
+          fsSelectedPath = ent.path;
+          fsSelectedIsDir = false;
+          if (fsMode === "save") {
+            fsFilenameInput.value = ent.name;
+          }
+          void confirmFsSelection();
+        }
+      });
+
+      fsEntriesList.appendChild(row);
     }
   }
+
+  function renderFsSidebar() {
+    if (!fsData) return;
+    const curLower = fsData.current_dir.toLowerCase();
+
+    fsQuickLinksEl.innerHTML = "";
+    for (const ql of fsData.quick_links) {
+      const btn = document.createElement("button");
+      btn.className = `fs-side-btn ${ql.path.toLowerCase() === curLower ? "active" : ""}`;
+      btn.title = ql.path;
+      btn.innerHTML = `<span>${ql.icon}</span><span>${escapeHtml(ql.label)}</span>`;
+      btn.addEventListener("click", () => void loadFsDirectory(ql.path));
+      fsQuickLinksEl.appendChild(btn);
+    }
+
+    fsDrivesListEl.innerHTML = "";
+    for (const drv of fsData.drives) {
+      const btn = document.createElement("button");
+      const active = curLower.startsWith(drv.path.toLowerCase());
+      btn.className = `fs-side-btn ${active ? "active" : ""}`;
+      btn.title = drv.path;
+      btn.innerHTML = `<span>💾</span><span>${escapeHtml(drv.label)}</span>`;
+      btn.addEventListener("click", () => void loadFsDirectory(drv.path));
+      fsDrivesListEl.appendChild(btn);
+    }
+  }
+
+  async function loadFsDirectory(targetPath?: string) {
+    setFsStatus("Lade Ordner…");
+    try {
+      const params = new URLSearchParams();
+      if (targetPath && targetPath.trim()) params.set("path", targetPath.trim());
+      params.set("filter", chkFsShowAll.checked ? "all" : "projects");
+      const data = await cb.fetchJson<FsListResp>(`/api/fs/list?${params.toString()}`);
+      fsData = data;
+      fsPathInput.value = data.current_dir;
+      btnFsUp.disabled = !data.parent_dir;
+
+      btnFsNativeWin.classList.toggle("hidden", !data.native_dialogs_available || fsMode === "reveal");
+      fsModePill.textContent = data.native_dialogs_available
+        ? "Studio-Explorer"
+        : "Studio-Explorer (Direkt)";
+      fsModePill.title = data.native_dialogs_available
+        ? "Läuft im Browser; optional ist oben auch der native Windows-Dialog verfügbar."
+        : `Server läuft auf Hintergrund-Desktop (${data.desktop_name}) — der integrierte Studio Datei-Explorer greift direkt auf alle Laufwerke zu.`;
+
+      if (data.highlight_path) {
+        fsSelectedPath = data.highlight_path;
+        fsSelectedIsDir = false;
+      } else {
+        fsSelectedPath = null;
+        fsSelectedIsDir = false;
+      }
+
+      renderFsSidebar();
+      renderFsEntries();
+      setFsStatus(data.highlight_path ?? data.current_dir);
+      updateFsConfirmState();
+    } catch (err) {
+      setFsStatus(`Ordner-Fehler: ${String(err)}`, true);
+    }
+  }
+
+  function closeFileExplorer() {
+    fsModal.classList.add("hidden");
+    fsMkdirBar.classList.add("hidden");
+  }
+
+  async function openFileExplorer(opts: {
+    mode: FsMode;
+    initialPath?: string;
+    defaultFileName?: string;
+    autoOpen?: boolean;
+    targetInput?: HTMLInputElement | null;
+  }) {
+    fsMode = opts.mode;
+    fsAutoOpen = opts.autoOpen ?? true;
+    fsTargetInput = opts.targetInput ?? null;
+    fsDefaultName = opts.defaultFileName;
+    fsSelectedPath = null;
+    fsSelectedIsDir = false;
+    fsFilterInput.value = "";
+    fsMkdirBar.classList.add("hidden");
+
+    if (fsMode === "open") {
+      fsTitle.textContent = "Datei-Explorer — Projektdatei öffnen";
+      fsSubtitle.textContent = "Doppelklick auf einen Ordner zum Navigieren · Doppelklick auf eine Projektdatei zum Öffnen";
+      fsSaveRow.classList.add("hidden");
+      btnFsCopyPath.classList.add("hidden");
+      chkFsShowAll.checked = false;
+    } else if (fsMode === "save") {
+      fsTitle.textContent = "Datei-Explorer — Speicherort wählen";
+      fsSubtitle.textContent = "Zielordner wählen (oder neuen Ordner erstellen) und Dateinamen bestätigen";
+      fsSaveRow.classList.remove("hidden");
+      btnFsCopyPath.classList.add("hidden");
+      chkFsShowAll.checked = false;
+      fsFilenameInput.value = opts.defaultFileName?.trim() || "projekt.aethercut.json";
+    } else {
+      fsTitle.textContent = "Datei-Explorer — Projektordner";
+      fsSubtitle.textContent = "Direkte Ordneransicht im Studio · Pfad kopieren oder Projekt direkt öffnen";
+      fsSaveRow.classList.add("hidden");
+      btnFsCopyPath.classList.remove("hidden");
+      chkFsShowAll.checked = true;
+    }
+
+    fsModal.classList.remove("hidden");
+    await loadFsDirectory(opts.initialPath);
+    if (fsMode === "save") {
+      fsFilenameInput.focus();
+      fsFilenameInput.select();
+    }
+  }
+
+  async function confirmFsSelection() {
+    if (!fsData) return;
+    if (fsMode === "save") {
+      let fn = fsFilenameInput.value.trim();
+      if (!fn) {
+        setFsStatus("Bitte einen Dateinamen eingeben.", true);
+        return;
+      }
+      if (!fn.toLowerCase().endsWith(".json")) {
+        fn = `${fn}.aethercut.json`;
+      }
+      const fullPath = joinWinPath(fsData.current_dir, fn);
+      if (fsTargetInput) {
+        fsTargetInput.value = fullPath;
+      }
+      closeFileExplorer();
+      setPmStatus(`Zielpfad gewählt: ${fullPath}`);
+      return;
+    }
+
+    if (!fsSelectedPath || fsSelectedIsDir) return;
+    const chosen = fsSelectedPath;
+    closeFileExplorer();
+    pmOpenPath.value = chosen;
+    if (fsAutoOpen || fsMode === "reveal") {
+      await openProjectByPath(chosen);
+    } else {
+      setPmStatus(`Ausgewählt: ${chosen}`);
+    }
+  }
+
+  async function browseOpenNative(autoOpen: boolean) {
+    const startPath = pmOpenPath.value.trim() || activeProjectPath || undefined;
+    await openFileExplorer({ mode: "open", initialPath: startPath, autoOpen });
+  }
+
+  async function browseSaveNative(targetInput: HTMLInputElement, defaultName?: string) {
+    const currentVal = targetInput.value.trim();
+    const initialPath = currentVal || activeProjectPath || undefined;
+    await openFileExplorer({
+      mode: "save",
+      initialPath,
+      defaultFileName: defaultName,
+      targetInput,
+    });
+  }
+
+  async function revealProjectPath(path: string) {
+    try {
+      const res = await cb.fetchJson<RevealResp>("/api/project/reveal", {
+        method: "POST",
+        body: JSON.stringify({ path }),
+      });
+      if (res.native_opened) {
+        setPmStatus(`Im Windows Explorer geöffnet: ${res.path}`);
+      } else {
+        setPmStatus(`Studio Datei-Explorer geöffnet: ${res.parent_dir}`);
+        await openFileExplorer({ mode: "reveal", initialPath: res.path, autoOpen: true });
+      }
+    } catch (err) {
+      setPmStatus(`Explorer-Fehler: ${String(err)}`, true);
+    }
+  }
+
+  // Optional native Windows dialog trigger inside Studio File Explorer (only visible on interactive desktop)
+  btnFsNativeWin.addEventListener("click", async () => {
+    setFsStatus("Nativer Windows-Dateidialog wird geöffnet…");
+    try {
+      if (fsMode === "save") {
+        const res = await cb.fetchJson<{ cancelled: boolean; path: string | null }>("/api/project/browse_save", {
+          method: "POST",
+          body: JSON.stringify({ default_name: fsFilenameInput.value.trim() || fsDefaultName }),
+        });
+        if (res.cancelled || !res.path) {
+          setFsStatus("Windows-Speicherdialog abgebrochen.");
+          return;
+        }
+        if (fsTargetInput) fsTargetInput.value = res.path;
+        closeFileExplorer();
+        setPmStatus(`Zielpfad gewählt: ${res.path}`);
+      } else {
+        const res = await cb.fetchJson<{
+          cancelled: boolean;
+          path: string | null;
+          opened?: boolean;
+          name?: string;
+        }>("/api/project/browse_open", {
+          method: "POST",
+          body: JSON.stringify({ auto_open: fsAutoOpen }),
+        });
+        if (res.cancelled || !res.path) {
+          setFsStatus("Windows-Dateidialog abgebrochen.");
+          return;
+        }
+        closeFileExplorer();
+        pmOpenPath.value = res.path;
+        if (res.opened) {
+          closeProjectModal();
+          await cb.refreshState();
+          await refreshFairlight();
+          cb.setStatusHint(`Projekt geöffnet: ${res.name ?? res.path}`);
+        } else {
+          await openProjectByPath(res.path);
+        }
+      }
+    } catch (err) {
+      setFsStatus(`Windows-Dialog nicht verfügbar: ${String(err)}`, true);
+    }
+  });
+
+  btnFsClose.addEventListener("click", () => closeFileExplorer());
+  btnFsCancel.addEventListener("click", () => closeFileExplorer());
+  fsModal.addEventListener("click", (e) => {
+    if (e.target === fsModal) closeFileExplorer();
+  });
+  btnFsUp.addEventListener("click", () => {
+    if (fsData?.parent_dir) void loadFsDirectory(fsData.parent_dir);
+  });
+  btnFsGo.addEventListener("click", () => void loadFsDirectory(fsPathInput.value));
+  fsPathInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void loadFsDirectory(fsPathInput.value);
+    }
+  });
+  btnFsRefresh.addEventListener("click", () => void loadFsDirectory(fsData?.current_dir ?? fsPathInput.value));
+  fsFilterInput.addEventListener("input", () => renderFsEntries());
+  chkFsShowAll.addEventListener("change", () => void loadFsDirectory(fsData?.current_dir ?? fsPathInput.value));
+  fsFilenameInput.addEventListener("input", () => updateFsConfirmState());
+  fsFilenameInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void confirmFsSelection();
+    }
+  });
+  btnFsConfirm.addEventListener("click", () => void confirmFsSelection());
+
+  btnFsCopyPath.addEventListener("click", async () => {
+    const p = fsSelectedPath ?? fsData?.current_dir;
+    if (!p) return;
+    try {
+      await navigator.clipboard.writeText(p);
+      setFsStatus(`Pfad kopiert: ${p}`);
+    } catch {
+      setFsStatus(p);
+    }
+  });
+
+  btnFsMkdirToggle.addEventListener("click", () => {
+    fsMkdirBar.classList.toggle("hidden");
+    if (!fsMkdirBar.classList.contains("hidden")) {
+      fsMkdirName.value = "";
+      fsMkdirName.focus();
+    }
+  });
+  btnFsMkdirCancel.addEventListener("click", () => fsMkdirBar.classList.add("hidden"));
+  const doCreateFolder = async () => {
+    if (!fsData) return;
+    const name = fsMkdirName.value.trim();
+    if (!name) return;
+    try {
+      const res = await cb.fetchJson<{ ok: boolean; path: string }>("/api/fs/mkdir", {
+        method: "POST",
+        body: JSON.stringify({ parent: fsData.current_dir, name }),
+      });
+      fsMkdirBar.classList.add("hidden");
+      await loadFsDirectory(res.path);
+      setFsStatus(`Ordner erstellt: ${res.path}`);
+    } catch (err) {
+      setFsStatus(`Ordner erstellen fehlgeschlagen: ${String(err)}`, true);
+    }
+  };
+  btnFsMkdirConfirm.addEventListener("click", () => void doCreateFolder());
+  fsMkdirName.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void doCreateFolder();
+    }
+  });
 
   async function quickSaveProject() {
     setPmStatus("Speichere Projekt atomar…");
@@ -477,7 +923,13 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
     if (e.target === modal) closeProjectModal();
   });
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !modal.classList.contains("hidden")) closeProjectModal();
+    if (e.key === "Escape") {
+      if (!fsModal.classList.contains("hidden")) {
+        closeFileExplorer();
+      } else if (!modal.classList.contains("hidden")) {
+        closeProjectModal();
+      }
+    }
   });
 
   pmSearch.addEventListener("input", renderProjectLists);
@@ -553,14 +1005,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
 
   btnPmRevealActive.addEventListener("click", async () => {
     if (!activeProjectPath) return;
-    try {
-      await cb.fetchJson("/api/project/reveal", {
-        method: "POST",
-        body: JSON.stringify({ path: activeProjectPath }),
-      });
-    } catch (err) {
-      setPmStatus(`Explorer-Fehler: ${String(err)}`, true);
-    }
+    await revealProjectPath(activeProjectPath);
   });
 
   btnPmCreate.addEventListener("click", async () => {
