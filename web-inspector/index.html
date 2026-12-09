@@ -27,6 +27,12 @@
         </svg>
         <span>Projekt</span>
       </button>
+      <button id="btn-open-audio-editor" class="studio-btn audio-top-btn" title="Eigenes Audio-Editor Popup-Fenster für Audiospuren öffnen (Shift+A)">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>
+        </svg>
+        <span>Audio-Editor</span>
+      </button>
       <span id="project-name" class="project-title">Projekt wird geladen…</span>
       <span id="project-spec" class="spec-chip">1920×1080 · 30.00 fps · Rec.709</span>
     </div>
@@ -97,6 +103,9 @@
         <div id="left-tab-media" class="panel-scroll media-pool-list"></div>
         <div id="left-tab-markers" class="panel-scroll markers-list hidden"></div>
       </aside>
+
+      <!-- DRAGGABLE VERTICAL SPLITTER: LEFT DOCK <-> VIEWER -->
+      <div id="split-left" class="panel-splitter col-splitter" title="Media-Pool-Breite ziehen · Doppelklick = Standard"></div>
 
       <!-- CENTER STAGE: CINEMA VIEWER + RESOLVE TRANSPORT -->
       <section class="viewer-deck">
@@ -208,6 +217,9 @@
           </div>
         </div>
       </section>
+
+      <!-- DRAGGABLE VERTICAL SPLITTER: VIEWER <-> RIGHT INSPECTOR -->
+      <div id="split-right" class="panel-splitter col-splitter" title="Inspector-Breite ziehen · Doppelklick = Standard"></div>
 
       <!-- RIGHT DOCK: PRO RESOLVE INSPECTOR -->
       <aside class="dock-panel right-dock" id="right-dock">
@@ -574,123 +586,18 @@
           </div>
         </div>
 
-        <!-- TAB: FAIRLIGHT AUDIO EDITOR, DSP & EBU R128 BROADCAST MIXER -->
+        <!-- TAB: FAIRLIGHT BROADCAST MIXER & AUDIO-EDITOR LAUNCHER -->
         <div id="tab-fairlight" class="inspector-panel hidden">
-          <!-- CLIP AUDIO EDITOR: WAVEFORM + FADES + GAIN ENVELOPE + SILENCE CUT -->
           <div class="insp-section">
             <div class="insp-section-hdr">
-              <span>CLIP AUDIO-EDITOR (WELLENFORM &amp; ENVELOPE)</span>
-              <button id="btn-ae-gain-kf" class="mini-btn" title="Gain-Automation im Keyframe-Kurven-Editor öffnen">◆ Kurve</button>
+              <span>AUDIO-EDITOR (POPUP-FENSTER)</span>
             </div>
-            <div class="chroma-target-row">
-              <select id="ae-clip-select" class="studio-select full"></select>
-              <button id="btn-ae-split" class="mini-btn" title="Clip am aktuellen Playhead schneiden">✂ Split</button>
-            </div>
-            <div class="ae-wf-wrap">
-              <canvas id="ae-waveform-canvas" class="ae-waveform-canvas" width="320" height="128"></canvas>
-            </div>
-            <div class="telemetry-grid">
-              <div class="tele-card"><span class="tele-lbl">PEAK</span><strong id="ae-m-peak" class="tele-val">--</strong></div>
-              <div class="tele-card"><span class="tele-lbl">RMS</span><strong id="ae-m-rms" class="tele-val">--</strong></div>
-              <div class="tele-card"><span class="tele-lbl">CLIP LUFS</span><strong id="ae-m-lufs" class="tele-val">--</strong></div>
-              <div class="tele-card"><span class="tele-lbl">STILLE</span><strong id="ae-m-silences" class="tele-val">0</strong></div>
-            </div>
-            <div class="ae-action-row">
-              <button id="btn-ae-norm-lufs" class="mini-btn accent" title="Clip-Pegel auf -16 LUFS normalisieren (erhält Keyframes)">Norm -16 LUFS</button>
-              <button id="btn-ae-norm-peak" class="mini-btn" title="Clip-Peak auf -1.0 dBFS normalisieren">Peak -1 dB</button>
-              <button id="btn-ae-detect-sil" class="mini-btn" title="Stille-Pausen analysieren">Stille prüfen</button>
-              <button id="btn-ae-cut-sil" class="mini-btn danger-mini" title="Erkannte Stille-Pausen atomar herausschneiden" disabled>✂ Pausen weg</button>
-            </div>
-            <div class="r-slider-row" style="margin-top:4px">
-              <div class="r-slider-head"><span>Stille-Schwellwert</span><span id="val-ae-sil-thresh" class="num-val">-38 dB</span></div>
-              <input type="range" id="sl-ae-sil-thresh" class="r-range" min="-56" max="-18" step="1" value="-38" />
-            </div>
-
-            <div class="resolve-sliders compact-sliders" style="margin-top:6px">
-              <div class="r-slider-row">
-                <div class="r-slider-head"><span>Clip Gain (Doppelklick = 0 dB)</span><span id="val-ae-gain" class="num-val">+0.0 dB</span></div>
-                <input type="range" id="sl-ae-gain" class="r-range" min="-36" max="12" step="0.5" value="0" />
-              </div>
-              <div class="r-slider-row">
-                <div class="r-slider-head"><span>Stereo Pan (L / C / R)</span><span id="val-ae-pan" class="num-val">C</span></div>
-                <input type="range" id="sl-ae-pan" class="r-range" min="-1" max="1" step="0.05" value="0" />
-              </div>
-            </div>
-
-            <div class="transform-grid" style="margin-top:6px">
-              <label class="t-lbl">Fade In (ms)</label>
-              <input type="number" id="in-ae-fade-in" class="studio-num" step="50" min="0" max="15000" value="5" />
-              <label class="t-lbl">Fade Out (ms)</label>
-              <input type="number" id="in-ae-fade-out" class="studio-num" step="50" min="0" max="15000" value="5" />
-              <label class="t-lbl">J-Cut (ms)</label>
-              <input type="number" id="in-ae-jcut" class="studio-num" step="50" min="0" max="10000" value="0" title="Audio Pre-Roll vor Video-Start" />
-              <label class="t-lbl">L-Cut (ms)</label>
-              <input type="number" id="in-ae-lcut" class="studio-num" step="50" min="0" max="10000" value="0" title="Audio Nachlauf nach Video-Ende" />
-            </div>
+            <button id="btn-fl-open-popup" class="studio-btn accent full-btn">
+              ♪ Audio-Editor Fenster öffnen (Wellenform · EQ · Dynamics)
+            </button>
+            <div class="micro-status">Öffnet das große Audio-Editor-Fenster zum Bearbeiten von Wellenform, Fades, Gain-Automation, 3-Band EQ, Kompressor, Noise Gate &amp; Stille-Schnitt. Tipp: Volumenkurven kannst du auch direkt in der Audiospur ziehen!</div>
           </div>
 
-          <!-- 3-BAND PARAMETRIC EQ + HPF + AUDIO PRESETS -->
-          <div class="insp-section">
-            <div class="insp-section-hdr"><span>3-BAND EQ &amp; TRITTSCHALLFILTER (48 KHZ)</span></div>
-            <div id="ae-dsp-presets" class="kf-presets-wrap" style="margin-bottom:6px"></div>
-            <div class="ae-eq-wrap">
-              <canvas id="ae-eq-canvas" class="ae-eq-canvas" width="320" height="96"></canvas>
-            </div>
-            <div class="resolve-sliders compact-sliders">
-              <div class="r-slider-row">
-                <div class="r-slider-head"><span>High-Pass Filter (HPF)</span><span id="val-ae-hpf" class="num-val">Aus</span></div>
-                <input type="range" id="sl-ae-hpf" class="r-range" min="0" max="350" step="5" value="0" />
-              </div>
-              <div class="r-slider-row">
-                <div class="r-slider-head"><span>Low Shelf (120 Hz)</span><span id="val-ae-eq-low" class="num-val">+0.0 dB</span></div>
-                <input type="range" id="sl-ae-eq-low" class="r-range" min="-12" max="12" step="0.5" value="0" />
-              </div>
-              <div class="r-slider-row">
-                <div class="r-slider-head"><span>Mid Peak Gain</span><span id="val-ae-eq-mid" class="num-val">+0.0 dB</span></div>
-                <input type="range" id="sl-ae-eq-mid" class="r-range" min="-12" max="12" step="0.5" value="0" />
-              </div>
-              <div class="r-slider-row">
-                <div class="r-slider-head"><span>Mid Frequenz</span><span id="val-ae-eq-mid-hz" class="num-val">1200 Hz</span></div>
-                <input type="range" id="sl-ae-eq-mid-hz" class="r-range" min="250" max="5500" step="50" value="1200" />
-              </div>
-              <div class="r-slider-row">
-                <div class="r-slider-head"><span>High Shelf (8 kHz)</span><span id="val-ae-eq-high" class="num-val">+0.0 dB</span></div>
-                <input type="range" id="sl-ae-eq-high" class="r-range" min="-12" max="12" step="0.5" value="0" />
-              </div>
-            </div>
-          </div>
-
-          <!-- DYNAMICS & CLEANUP (COMPRESSOR, NOISE GATE, DE-ESSER) -->
-          <div class="insp-section">
-            <div class="insp-section-hdr">
-              <span>DYNAMICS &amp; SPRACH-CLEANUP</span>
-              <div class="ae-toggles">
-                <label class="switch-inline"><input type="checkbox" id="chk-ae-comp" /><span>Comp</span></label>
-                <label class="switch-inline"><input type="checkbox" id="chk-ae-denoise" /><span>Gate</span></label>
-              </div>
-            </div>
-            <div class="resolve-sliders compact-sliders">
-              <div class="r-slider-row">
-                <div class="r-slider-head"><span>Compressor Threshold</span><span id="val-ae-comp-thresh" class="num-val">-18 dB</span></div>
-                <input type="range" id="sl-ae-comp-thresh" class="r-range" min="-40" max="0" step="1" value="-18" />
-              </div>
-              <div class="r-slider-row">
-                <div class="r-slider-head"><span>Compressor Ratio</span><span id="val-ae-comp-ratio" class="num-val">3.0:1</span></div>
-                <input type="range" id="sl-ae-comp-ratio" class="r-range" min="1" max="10" step="0.2" value="3.0" />
-              </div>
-              <div class="r-slider-row">
-                <div class="r-slider-head"><span>Noise Gate / Denoise</span><span id="val-ae-gate" class="num-val">-44 dB</span></div>
-                <input type="range" id="sl-ae-gate" class="r-range" min="-60" max="-20" step="1" value="-44" />
-              </div>
-              <div class="r-slider-row">
-                <div class="r-slider-head"><span>De-Esser (6.5 kHz)</span><span id="val-ae-deess" class="num-val">0%</span></div>
-                <input type="range" id="sl-ae-deess" class="r-range" min="0" max="100" step="5" value="0" />
-              </div>
-            </div>
-            <div id="ae-status" class="micro-status">Alle Clip-DSP-Effekte &amp; Gain-Kurven wirken live im Playback und im MP4-Export.</div>
-          </div>
-
-          <!-- EBU R128 BROADCAST MASTERING + SIDECHAIN DUCKING + 5-BUS MIXER -->
           <div class="insp-section">
             <div class="insp-section-hdr">
               <span>EBU R128 BROADCAST LOUDNESS</span>
@@ -710,23 +617,6 @@
               1-Klick Broadcast-Mastering (EBU R128)
             </button>
             <div id="fl-master-status" class="micro-status">Passt aktive Busse atomar (Undo-fähig) auf Ziel-LUFS bei ≤ -1.0 dBTP an.</div>
-          </div>
-
-          <div class="insp-section">
-            <div class="insp-section-hdr">
-              <span>SIDECHAIN AUTO-DUCKING (MUSIC ← VOICE)</span>
-              <label class="switch-inline"><input type="checkbox" id="chk-fl-duck" checked /><span>Aktiv</span></label>
-            </div>
-            <div class="resolve-sliders compact-sliders">
-              <div class="r-slider-row">
-                <div class="r-slider-head"><span>Absenkung (Duck Depth)</span><span id="val-fl-duck-depth" class="num-val">-16 dB</span></div>
-                <input type="range" id="sl-fl-duck-depth" class="r-range" min="-30" max="0" step="1" value="-16" />
-              </div>
-              <div class="r-slider-row">
-                <div class="r-slider-head"><span>Lookahead</span><span id="val-fl-duck-look" class="num-val">120 ms</span></div>
-                <input type="range" id="sl-fl-duck-look" class="r-range" min="0" max="300" step="10" value="120" />
-              </div>
-            </div>
           </div>
 
           <div class="insp-section">
@@ -861,6 +751,9 @@
       </aside>
     </section>
 
+    <!-- DRAGGABLE HORIZONTAL SPLITTER: VIEWER DECK <-> TIMELINE DECK -->
+    <div id="split-timeline" class="panel-splitter row-splitter" title="Timeline-Höhe ziehen (Videospuren vergrößern) · Doppelklick = Standard"></div>
+
     <!-- LOWER DECK: DAVINCI MULTI-TRACK EDIT TIMELINE -->
     <section class="timeline-deck" id="timeline-deck">
       <div class="timeline-toolbar">
@@ -888,23 +781,34 @@
           <button id="btn-add-audio-track" class="tl-add-track-btn audio" title="Neue Audio-Spur (A) zur Timeline hinzufügen">
             + Audio-Spur
           </button>
+          <button id="btn-tl-audio-editor" class="tl-add-track-btn audio-ed" title="Eigenes Audio-Editor Popup-Fenster öffnen">
+            ♪ Audio-Editor
+          </button>
           <div class="sep-v"></div>
           <span class="tl-title" id="tl-project-label">Main Timeline</span>
-          <span id="tl-status-hint" class="tl-hint">+ Video/Audio-Spur · Medien auf Spur ziehen · Rand = Trimmen</span>
+          <span id="tl-status-hint" class="tl-hint">Spuren unten ziehen zum Vergrößern · Volumenkurve direkt in Audio-Clips ziehen</span>
         </div>
         <div class="tl-tools-right">
+          <span class="micro-lbl" title="Höhe aller Spuren vergrößern/verkleinern">HÖHE</span>
+          <button id="btn-th-minus" class="mini-btn" title="Spuren niedriger">−</button>
+          <input type="range" id="tl-track-height" class="r-range compact" min="40" max="180" step="4" value="66" title="Spur-Höhe (px)" />
+          <button id="btn-th-plus" class="mini-btn" title="Spuren höher">+</button>
+          <div class="sep-v"></div>
           <span class="micro-lbl">ZOOM</span>
           <input type="range" id="tl-zoom" class="r-range compact" min="100" max="400" step="10" value="100" />
           <span id="tl-zoom-val" class="mono micro-lbl">100%</span>
         </div>
       </div>
 
-      <div class="timeline-grid">
+      <div class="timeline-grid" id="timeline-grid">
         <!-- LEFT FIXED TRACK HEADERS -->
         <div class="track-headers-col">
-          <div class="ruler-corner">TIMECODE</div>
+          <div class="ruler-corner">TIMECODE · SPUREN</div>
           <div id="track-headers-list" class="track-headers-list"></div>
         </div>
+
+        <!-- DRAGGABLE VERTICAL SPLITTER: TRACK HEADERS <-> TIMELINE LANES -->
+        <div id="split-track-hdr" class="panel-splitter col-splitter" title="Spurkopf-Breite ziehen · Doppelklick = Standard"></div>
 
         <!-- RIGHT SCROLLABLE TIMELINE LANES + RULER + PLAYHEAD -->
         <div class="timeline-lanes-scroll" id="timeline-lanes-scroll">
@@ -1024,6 +928,189 @@
       </div>
       <div class="studio-modal-ftr">
         <span id="pm-status" class="micro-status">Bereit</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- DEDICATED RESIZABLE & DRAGGABLE AUDIO-EDITOR POPUP WINDOW -->
+  <div id="audio-editor-modal" class="ae-popup-backdrop hidden">
+    <div id="ae-popup-window" class="ae-popup-window">
+      <div id="ae-popup-titlebar" class="ae-popup-titlebar" title="Titelleiste ziehen zum Verschieben · Unten rechts ziehen zum Skalieren">
+        <div class="ae-title-left">
+          <span class="ae-title-badge">♪ AUDIO-EDITOR</span>
+          <select id="ae-clip-select" class="studio-select ae-clip-sel"></select>
+          <button id="btn-ae-play" class="studio-btn accent ae-play-btn" title="Audio abspielen / pausieren (Leertaste)">▶ Play</button>
+          <span id="ae-tc-readout" class="mono ae-tc-pill">00:00:00:00</span>
+        </div>
+        <div class="ae-title-right">
+          <span class="micro-lbl">WAVE ZOOM</span>
+          <input type="range" id="sl-ae-wf-zoom" class="r-range compact" min="1" max="8" step="0.5" value="1" title="Wellenform horizontal zoomen (1×–8×)" />
+          <span id="val-ae-wf-zoom" class="mono micro-lbl">1.0×</span>
+          <div class="sep-v"></div>
+          <button id="btn-ae-undo" class="mini-btn" title="Letzte Audio-Änderung rückgängig machen">↶ Undo</button>
+          <button id="btn-ae-gain-kf" class="mini-btn" title="Gain-Automation im Keyframe-Kurven-Editor öffnen">◆ Kurven-Editor</button>
+          <button id="btn-ae-close" class="icon-btn" title="Audio-Editor schließen (Esc)">✕</button>
+        </div>
+      </div>
+
+      <div class="ae-popup-body">
+        <!-- TOP FULL-WIDTH STEREO WAVEFORM + FADES + GAIN AUTOMATION + SILENCE TOOLS -->
+        <div class="ae-top-stage">
+          <div id="ae-wf-scroll" class="ae-wf-scroll">
+            <canvas id="ae-waveform-canvas" class="ae-waveform-canvas-lg" width="1040" height="200"></canvas>
+          </div>
+          <div class="ae-stage-bar">
+            <div class="ae-stage-metrics">
+              <div class="ae-mini-meter"><span>PEAK</span><strong id="ae-m-peak" class="tele-val">--</strong></div>
+              <div class="ae-mini-meter"><span>RMS</span><strong id="ae-m-rms" class="tele-val">--</strong></div>
+              <div class="ae-mini-meter"><span>CLIP LUFS</span><strong id="ae-m-lufs" class="tele-val">--</strong></div>
+              <div class="ae-mini-meter"><span>STILLE</span><strong id="ae-m-silences" class="tele-val">0</strong></div>
+            </div>
+            <div class="ae-stage-tools">
+              <button id="btn-ae-norm-lufs" class="mini-btn accent" title="Clip-Pegel auf -16 LUFS normalisieren (erhält Gain-Keyframes)">Norm -16 LUFS</button>
+              <button id="btn-ae-norm-peak" class="mini-btn" title="Clip-Peak auf -1.0 dBFS normalisieren">Peak -1 dB</button>
+              <button id="btn-ae-split" class="mini-btn" title="Audio-Clip am aktuellen Playhead schneiden">✂ Split @ Playhead</button>
+              <div class="sep-v"></div>
+              <span class="micro-lbl">Stille:</span>
+              <input type="range" id="sl-ae-sil-thresh" class="r-range compact" min="-56" max="-18" step="1" value="-38" title="Stille-Schwellwert (dB)" />
+              <span id="val-ae-sil-thresh" class="mono micro-lbl">-38 dB</span>
+              <button id="btn-ae-detect-sil" class="mini-btn" title="Stille-Pausen analysieren">Prüfen</button>
+              <button id="btn-ae-cut-sil" class="mini-btn danger-mini" title="Erkannte Stille-Pausen atomar herausschneiden" disabled>✂ Pausen entfernen</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- BOTTOM 2-COLUMN DAW RACK: LEFT EQ & TIMING | RIGHT DYNAMICS & SIDECHAIN -->
+        <div class="ae-rack-grid">
+          <div class="ae-rack-col">
+            <div class="insp-section">
+              <div class="insp-section-hdr">
+                <span>PEGEL, STEREO-PAN &amp; FADES / J-L-CUT</span>
+                <div class="ae-toggles">
+                  <select id="ae-clip-bus" class="studio-select compact" title="Audio-Bus zuweisen">
+                    <option value="voice">Bus: Voice</option>
+                    <option value="screencast">Bus: Screencast</option>
+                    <option value="music">Bus: Music</option>
+                    <option value="sfx">Bus: SFX</option>
+                    <option value="ambience">Bus: Ambience</option>
+                  </select>
+                  <label class="switch-inline"><input type="checkbox" id="chk-ae-mute" /><span>Mute</span></label>
+                </div>
+              </div>
+              <div class="resolve-sliders compact-sliders">
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Clip Gain (Doppelklick = 0 dB)</span><span id="val-ae-gain" class="num-val">+0.0 dB</span></div>
+                  <input type="range" id="sl-ae-gain" class="r-range" min="-36" max="12" step="0.5" value="0" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Stereo Pan (L / Center / R)</span><span id="val-ae-pan" class="num-val">C</span></div>
+                  <input type="range" id="sl-ae-pan" class="r-range" min="-1" max="1" step="0.05" value="0" />
+                </div>
+              </div>
+              <div class="transform-grid" style="margin-top:8px">
+                <label class="t-lbl">Fade In (ms)</label>
+                <input type="number" id="in-ae-fade-in" class="studio-num" step="50" min="0" max="15000" value="5" />
+                <label class="t-lbl">Fade Out (ms)</label>
+                <input type="number" id="in-ae-fade-out" class="studio-num" step="50" min="0" max="15000" value="5" />
+                <label class="t-lbl">J-Cut (ms)</label>
+                <input type="number" id="in-ae-jcut" class="studio-num" step="50" min="0" max="10000" value="0" title="Audio Pre-Roll vor Video-Start" />
+                <label class="t-lbl">L-Cut (ms)</label>
+                <input type="number" id="in-ae-lcut" class="studio-num" step="50" min="0" max="10000" value="0" title="Audio Nachlauf nach Video-Ende" />
+              </div>
+            </div>
+
+            <div class="insp-section">
+              <div class="insp-section-hdr"><span>3-BAND PARAMETRIC EQ &amp; TRITTSCHALLFILTER (48 KHZ)</span></div>
+              <div id="ae-dsp-presets" class="kf-presets-wrap" style="margin-bottom:6px"></div>
+              <div class="ae-eq-wrap">
+                <canvas id="ae-eq-canvas" class="ae-eq-canvas-lg" width="480" height="120"></canvas>
+              </div>
+              <div class="ae-eq-sliders-grid">
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>HPF (Trittschall)</span><span id="val-ae-hpf" class="num-val">Aus</span></div>
+                  <input type="range" id="sl-ae-hpf" class="r-range" min="0" max="350" step="5" value="0" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Low Shelf (120 Hz)</span><span id="val-ae-eq-low" class="num-val">+0.0 dB</span></div>
+                  <input type="range" id="sl-ae-eq-low" class="r-range" min="-12" max="12" step="0.5" value="0" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Mid Peak Gain</span><span id="val-ae-eq-mid" class="num-val">+0.0 dB</span></div>
+                  <input type="range" id="sl-ae-eq-mid" class="r-range" min="-12" max="12" step="0.5" value="0" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Mid Frequenz</span><span id="val-ae-eq-mid-hz" class="num-val">1200 Hz</span></div>
+                  <input type="range" id="sl-ae-eq-mid-hz" class="r-range" min="250" max="5500" step="50" value="1200" />
+                </div>
+                <div class="r-slider-row" style="grid-column: span 2">
+                  <div class="r-slider-head"><span>High Shelf (8 kHz)</span><span id="val-ae-eq-high" class="num-val">+0.0 dB</span></div>
+                  <input type="range" id="sl-ae-eq-high" class="r-range" min="-12" max="12" step="0.5" value="0" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="ae-rack-col">
+            <div class="insp-section">
+              <div class="insp-section-hdr">
+                <span>DYNAMICS &amp; SPRACH-CLEANUP</span>
+                <div class="ae-toggles">
+                  <label class="switch-inline"><input type="checkbox" id="chk-ae-comp" /><span>Compressor</span></label>
+                  <label class="switch-inline"><input type="checkbox" id="chk-ae-denoise" /><span>Noise Gate</span></label>
+                </div>
+              </div>
+              <div class="resolve-sliders compact-sliders">
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Compressor Threshold</span><span id="val-ae-comp-thresh" class="num-val">-18 dB</span></div>
+                  <input type="range" id="sl-ae-comp-thresh" class="r-range" min="-40" max="0" step="1" value="-18" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Compressor Ratio</span><span id="val-ae-comp-ratio" class="num-val">3.0:1</span></div>
+                  <input type="range" id="sl-ae-comp-ratio" class="r-range" min="1" max="10" step="0.2" value="3.0" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Noise Gate / CPU-Denoise Threshold</span><span id="val-ae-gate" class="num-val">-44 dB</span></div>
+                  <input type="range" id="sl-ae-gate" class="r-range" min="-60" max="-20" step="1" value="-44" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Split-Band De-Esser (6.5 kHz)</span><span id="val-ae-deess" class="num-val">0%</span></div>
+                  <input type="range" id="sl-ae-deess" class="r-range" min="0" max="100" step="5" value="0" />
+                </div>
+              </div>
+            </div>
+
+            <div class="insp-section">
+              <div class="insp-section-hdr">
+                <span>SIDECHAIN AUTO-DUCKING (MUSIC ← VOICE)</span>
+                <label class="switch-inline"><input type="checkbox" id="chk-fl-duck" checked /><span>Aktiv</span></label>
+              </div>
+              <div class="resolve-sliders compact-sliders">
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Absenkung bei Sprache (Duck Depth)</span><span id="val-fl-duck-depth" class="num-val">-16 dB</span></div>
+                  <input type="range" id="sl-fl-duck-depth" class="r-range" min="-30" max="0" step="1" value="-16" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Lookahead (Antizipation)</span><span id="val-fl-duck-look" class="num-val">120 ms</span></div>
+                  <input type="range" id="sl-fl-duck-look" class="r-range" min="0" max="300" step="10" value="120" />
+                </div>
+              </div>
+            </div>
+
+            <div class="insp-section">
+              <div class="insp-section-hdr"><span>BEDIENHILFE (WELLENFORM &amp; TIMELINE)</span></div>
+              <div class="micro-status" style="line-height:1.55">
+                • <strong>Fade-In / Fade-Out:</strong> Orangene Eck-Dreiecke oben links/rechts ziehen.<br/>
+                • <strong>Volumenkurve (Automation):</strong> Doppelklick setzt Pegel-Punkt, Ziehen regelt dB, Rechtsklick löscht.<br/>
+                • <strong>Fenstergröße:</strong> Unten rechts an der Ecke frei aufziehen · Titelleiste ziehen zum Verschieben.
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="ae-popup-footer">
+        <span id="ae-status" class="micro-status">Bereit — Alle Clip-DSP-Effekte &amp; Volumenkurven wirken live im Playback und im MP4-Export.</span>
+        <span class="micro-lbl">48 kHz · 32-bit Float · Undo mit Ctrl+Z</span>
       </div>
     </div>
   </div>

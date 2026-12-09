@@ -59,17 +59,25 @@ export interface AudioEditorCallbacks {
   refreshFairlight: () => Promise<void>;
   getPlayheadTick: () => number;
   seekPlayhead: (tick: number) => void;
+  togglePlay: () => void;
+  isPlaying: () => boolean;
+  formatTc: (tick: number) => string;
+  doUndo: () => Promise<void>;
   openGainKeyframes: () => void;
   setStatusHint: (msg: string) => void;
 }
 
 export interface AudioEditorController {
+  open: (preferredClipId?: string | null) => void;
+  close: () => void;
+  isOpen: () => boolean;
   syncClips: (
     allClips: Array<{ clip: FullAudioClipLike; label: string }>,
     selectedClipId: string | null,
     musicDucking?: { enabled: boolean; source_bus: string; depth_db: number; lookahead_ms: number } | null,
   ) => void;
   updatePlayhead: (globalTick: number) => void;
+  syncPlayState: (playing: boolean) => void;
   refreshActiveAnalysis: () => Promise<void>;
 }
 
@@ -285,6 +293,19 @@ function biquadMagDb(bq: BiquadCoeff, freq: number, sr: number): number {
 // =========================================================================
 
 export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController {
+  const modalBackdrop = document.getElementById("audio-editor-modal") as HTMLElement;
+  const popupWindow = document.getElementById("ae-popup-window") as HTMLElement;
+  const titlebar = document.getElementById("ae-popup-titlebar") as HTMLElement;
+  const btnClose = document.getElementById("btn-ae-close") as HTMLButtonElement;
+  const btnPlay = document.getElementById("btn-ae-play") as HTMLButtonElement;
+  const btnUndo = document.getElementById("btn-ae-undo") as HTMLButtonElement;
+  const tcReadout = document.getElementById("ae-tc-readout") as HTMLElement;
+  const slWfZoom = document.getElementById("sl-ae-wf-zoom") as HTMLInputElement;
+  const valWfZoom = document.getElementById("val-ae-wf-zoom") as HTMLElement;
+  const wfScroll = document.getElementById("ae-wf-scroll") as HTMLElement;
+  const selClipBus = document.getElementById("ae-clip-bus") as HTMLSelectElement;
+  const chkClipMute = document.getElementById("chk-ae-mute") as HTMLInputElement;
+
   const clipSelect = document.getElementById("ae-clip-select") as HTMLSelectElement;
   const wfCanvas = document.getElementById("ae-waveform-canvas") as HTMLCanvasElement;
   const wfCtx = wfCanvas.getContext("2d")!;
@@ -385,6 +406,8 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
       btnOpenKf,
       btnDetectSil,
       btnCutSil,
+      selClipBus,
+      chkClipMute,
       slGain,
       slPan,
       inFadeIn,
@@ -419,6 +442,8 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
     }
 
     const aud = clip.audio;
+    selClipBus.value = aud?.bus ?? "voice";
+    chkClipMute.checked = Boolean(aud?.muted);
     const gData = extractChannelData(clip, "gain_db");
     curGainKfs = gData.keyframes.map((k) => ({ ...k, interpolation: { ...k.interpolation } }));
     curGainStatic = gData.staticValue;
@@ -829,6 +854,8 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
     if (!activeClip) return;
     const payload: Record<string, unknown> = {
       clip_id: activeClip.id,
+      bus: selClipBus.value,
+      muted: chkClipMute.checked,
       pan: Number(slPan.value) || 0,
       fade_in_ms: Math.max(0, Math.round(curFadeInMs)),
       fade_out_ms: Math.max(0, Math.round(curFadeOutMs)),
@@ -1167,7 +1194,94 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
     }
   });
 
-  btnOpenKf.addEventListener("click", () => cb.openGainKeyframes());
+  btnOpenKf.addEventListener("click", () => {
+    close();
+    cb.openGainKeyframes();
+  });
+
+  // Popup open / close / drag titlebar / waveform zoom / play / undo / bus & mute
+  let winOffsetX = 0;
+  let winOffsetY = 0;
+
+  function open(preferredClipId?: string | null) {
+    modalBackdrop.classList.remove("hidden");
+    if (preferredClipId) {
+      const found = clipsList.find((c) => c.clip.id === preferredClipId);
+      if (found) {
+        clipSelect.value = found.clip.id;
+        syncControlsFromClip(found.clip);
+      }
+    }
+    tcReadout.textContent = cb.formatTc(globalPlayheadTick);
+    btnPlay.textContent = cb.isPlaying() ? "❚❚ Pause" : "▶ Play";
+    requestAnimationFrame(() => {
+      drawWaveform();
+      drawEqCurve();
+    });
+    void refreshActiveAnalysis();
+  }
+
+  function close() {
+    modalBackdrop.classList.add("hidden");
+  }
+
+  function isOpen(): boolean {
+    return !modalBackdrop.classList.contains("hidden");
+  }
+
+  btnClose.addEventListener("click", close);
+  modalBackdrop.addEventListener("click", (e) => {
+    if (e.target === modalBackdrop) close();
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && isOpen()) close();
+  });
+
+  // Draggable popup titlebar
+  let dragWin: { startX: number; startY: number; origX: number; origY: number } | null = null;
+  titlebar.addEventListener("pointerdown", (e) => {
+    if ((e.target as HTMLElement).closest("button, select, input")) return;
+    dragWin = { startX: e.clientX, startY: e.clientY, origX: winOffsetX, origY: winOffsetY };
+    titlebar.setPointerCapture(e.pointerId);
+  });
+  titlebar.addEventListener("pointermove", (e) => {
+    if (!dragWin) return;
+    winOffsetX = dragWin.origX + (e.clientX - dragWin.startX);
+    winOffsetY = dragWin.origY + (e.clientY - dragWin.startY);
+    popupWindow.style.transform = `translate(${winOffsetX}px, ${winOffsetY}px)`;
+  });
+  titlebar.addEventListener("pointerup", (e) => {
+    if (!dragWin) return;
+    dragWin = null;
+    try {
+      titlebar.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+  });
+  titlebar.addEventListener("dblclick", (e) => {
+    if ((e.target as HTMLElement).closest("button, select, input")) return;
+    winOffsetX = 0;
+    winOffsetY = 0;
+    popupWindow.style.transform = "";
+  });
+
+  // Waveform horizontal zoom (1x..8x)
+  slWfZoom.addEventListener("input", () => {
+    const z = Number(slWfZoom.value) || 1;
+    valWfZoom.textContent = `${z.toFixed(1)}×`;
+    wfCanvas.style.width = `${Math.round(z * 100)}%`;
+    wfScroll.style.overflowX = z > 1.01 ? "auto" : "hidden";
+    drawWaveform();
+  });
+
+  btnPlay.addEventListener("click", () => cb.togglePlay());
+  btnUndo.addEventListener("click", async () => {
+    await cb.doUndo();
+    await refreshActiveAnalysis();
+  });
+  selClipBus.addEventListener("change", () => void commitAudioEditor({ hint: `Audio-Bus: ${selClipBus.value}` }));
+  chkClipMute.addEventListener("change", () => void commitAudioEditor({ hint: chkClipMute.checked ? "Audio-Clip stumm" : "Audio-Clip aktiv" }));
 
   slSilThresh.addEventListener("input", () => {
     valSilThresh.textContent = `${slSilThresh.value} dB`;
@@ -1242,6 +1356,9 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
   ro.observe(eqCanvas);
 
   return {
+    open,
+    close,
+    isOpen,
     syncClips(allClips, selectedClipId, musicDucking) {
       clipsList = allClips;
       const prevId = activeClip?.id ?? null;
@@ -1266,7 +1383,7 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
         clipSelect.value = preferred.clip.id;
         const changedClip = preferred.clip.id !== prevId;
         syncControlsFromClip(preferred.clip);
-        if (changedClip || !analysis) {
+        if (isOpen() && (changedClip || !analysis)) {
           void refreshActiveAnalysis();
         }
       }
@@ -1281,7 +1398,11 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
     },
     updatePlayhead(globalTick: number) {
       globalPlayheadTick = globalTick;
-      if (activeClip) drawWaveform();
+      tcReadout.textContent = cb.formatTc(globalTick);
+      if (activeClip && isOpen()) drawWaveform();
+    },
+    syncPlayState(playing: boolean) {
+      btnPlay.textContent = playing ? "❚❚ Pause" : "▶ Play";
     },
     refreshActiveAnalysis,
   };

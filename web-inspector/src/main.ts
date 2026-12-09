@@ -3,6 +3,7 @@ import { initAdminCenter } from "./admin";
 import { initStudioV4, type V4ClipAudio, type V4TransitionSpec } from "./studio_v4";
 import { collectClipKeyframeTicks, initKeyframeEditor } from "./keyframes";
 import { initAudioEditor, type FullAudioClipLike } from "./audio_editor";
+import { attachClipVolumeCurveOverlay, initLayoutResizers } from "./layout_resizer";
 
 interface ProjectSummary {
   name: string;
@@ -1293,21 +1294,38 @@ function renderTimeline() {
     const soloed = isTrackSoloed(track, isAudio);
 
     // Left Header Row
+    const trackH = layoutMgr.getTrackHeight(track.id, isAudio);
     const hdr = document.createElement("div");
     hdr.className = `track-hdr-row ${isAudio ? "audio-row" : ""} ${track.muted ? "muted" : ""} ${selectedTargetTrackId === track.id ? "target-track" : ""}`;
-    hdr.title = `Klicken, um „${track.name}“ als Zielspur für neue Clips zu wählen`;
+    hdr.style.height = `${trackH}px`;
+    hdr.title = `Klicken = Zielspur · Unteren Rand ziehen = Spur-Höhe ändern`;
     hdr.innerHTML = `
       <span class="track-badge ${isAudio ? "audio" : ""}">${badge}</span>
       <span class="track-hdr-name" title="${track.name}">${track.name}</span>
       <div class="track-ms">
+        ${isAudio ? `<button class="ms-pill audio-ed-pill" data-act="audio-edit" title="Audio-Editor Popup-Fenster für diese Spur öffnen">♪</button>` : ""}
         <button class="ms-pill ${track.muted ? "active-m" : ""}" data-act="mute" title="Track stumm/ausblenden">M</button>
         <button class="ms-pill ${soloed ? "active-s" : ""}" data-act="solo" title="Track Solo">S</button>
         <button class="ms-pill del-pill" data-act="delete" title="Spur entfernen">×</button>
       </div>
     `;
+    const btnAudioEd = hdr.querySelector<HTMLButtonElement>('[data-act="audio-edit"]');
     const btnM = hdr.querySelector<HTMLButtonElement>('[data-act="mute"]')!;
     const btnS = hdr.querySelector<HTMLButtonElement>('[data-act="solo"]')!;
     const btnDel = hdr.querySelector<HTMLButtonElement>('[data-act="delete"]')!;
+
+    if (btnAudioEd) {
+      btnAudioEd.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const firstClip = track.clips[0];
+        if (firstClip) {
+          selectClip(firstClip, track, assetMap.get(firstClip.asset_id) ?? null);
+          audioEditor.open(firstClip.id);
+        } else {
+          audioEditor.open(null);
+        }
+      });
+    }
 
     hdr.addEventListener("click", (e) => {
       if ((e.target as HTMLElement).closest("button")) return;
@@ -1368,8 +1386,10 @@ function renderTimeline() {
     // Right Clip Lane (accepts Media Pool Drag & Drop + external Explorer file drops!)
     const lane = document.createElement("div");
     lane.className = `track-lane ${isAudio ? "audio-lane" : ""} ${track.muted ? "muted" : ""}`;
+    lane.style.height = `${trackH}px`;
     lane.dataset.trackId = track.id;
     lane.dataset.trackKind = isAudio ? "audio" : "video";
+    layoutMgr.attachTrackResizeHandle(hdr, lane, track.id, isAudio);
 
     lane.addEventListener("dragover", (e) => {
       const hasFiles = e.dataTransfer?.types?.includes("Files") ?? false;
@@ -1439,12 +1459,12 @@ function renderTimeline() {
       bar.style.width = `${widthPct}%`;
       bar.title = `${clip.id} · ${assetFname}\nStart: ${formatTc(clip.timeline_start)} · Dauer: ${durSec.toFixed(2)}s\nZiehen = Verschieben · Ränder = Trimmen`;
 
-      // Visual background: Real Filmstrip Thumbnails (video/image) OR Real Audio Waveform!
+      // Visual background: Real Filmstrip Thumbnails (video/image) OR Real Audio Waveform + Inline Volume Curve!
       if (isAudio) {
         const wfCanvas = document.createElement("canvas");
         wfCanvas.className = "clip-waveform";
         wfCanvas.width = 240;
-        wfCanvas.height = 36;
+        wfCanvas.height = 56;
         bar.appendChild(wfCanvas);
         const cachedWf = waveformCache.get(`${clip.asset_id}:160`);
         if (cachedWf) {
@@ -1454,6 +1474,22 @@ function renderTimeline() {
             if (peaks) drawWaveformCanvas(wfCanvas, peaks);
           });
         }
+        // Interactive Volume Rubberband Curve + Fade Handles directly inside the audio track!
+        attachClipVolumeCurveOverlay(bar, clip, {
+          fetchJson,
+          refreshState,
+          refreshAudioMix: refreshAudioMixNow,
+          showHud: (x, y, txt) => showDragHud(x, y, txt),
+          hideHud: () => showDragHud(0, 0, null),
+          setStatusHint,
+          onSelectClip: () => selectClip(clip, track, asset ?? null),
+        });
+        bar.addEventListener("dblclick", (ev) => {
+          if ((ev.target as HTMLElement).closest(".clip-vol-hit, .clip-vol-dot, .clip-fade-handle")) return;
+          ev.stopPropagation();
+          selectClip(clip, track, asset ?? null);
+          audioEditor.open(clip.id);
+        });
       } else {
         const strip = document.createElement("div");
         strip.className = "clip-filmstrip";
@@ -1530,17 +1566,27 @@ function renderTimeline() {
         bar.appendChild(kfTrackEl);
       }
 
-      // Crisp bottom overlay bar with Clip ID, Asset Filename, Duration & FX badge
+      // Crisp bottom overlay bar with Clip ID, Asset Filename, Duration & FX/Audio badges
       const overlay = document.createElement("div");
       overlay.className = "clip-overlay-bar";
       overlay.innerHTML = `
         <span class="clip-title">${clip.id} · ${assetFname}</span>
         <span class="clip-meta-right">
+          ${isAudio ? `<button class="clip-audio-edit-btn" title="Im Audio-Editor Popup bearbeiten">♪ Edit</button>` : ""}
           <span class="clip-dur-tag">${durSec.toFixed(1)}s</span>
           ${kfTicks.length > 0 ? `<span class="clip-kf-badge" title="${kfTicks.length} Keyframes">◆${kfTicks.length}</span>` : ""}
           ${hasChroma ? `<span class="clip-fx-badge">KEY</span>` : ""}
         </span>
       `;
+      const inlineAeBtn = overlay.querySelector<HTMLButtonElement>(".clip-audio-edit-btn");
+      if (inlineAeBtn) {
+        inlineAeBtn.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+        inlineAeBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          selectClip(clip, track, asset ?? null);
+          audioEditor.open(clip.id);
+        });
+      }
       bar.appendChild(overlay);
 
       // Left & Right Trim Handles
@@ -3384,6 +3430,7 @@ function stopPlayback() {
     cancelAnimationFrame(playRafId);
     playRafId = null;
   }
+  audioEditor.syncPlayState(false);
 }
 
 function playbackLoop(nowMs: number) {
@@ -3445,6 +3492,7 @@ function togglePlay() {
   playStartWallMs = performance.now();
   playStartTick = currentTick;
   void startSyncedAudio(mySession, currentTick / TICKS_PER_SEC);
+  audioEditor.syncPlayState(true);
   playRafId = requestAnimationFrame(playbackLoop);
 }
 
@@ -3721,6 +3769,10 @@ const keyframeEditor = initKeyframeEditor({
   setStatusHint,
 });
 
+const layoutMgr = initLayoutResizers(() => {
+  renderTimeline();
+});
+
 const audioEditor = initAudioEditor({
   fetchJson,
   refreshState,
@@ -3731,11 +3783,33 @@ const audioEditor = initAudioEditor({
     stopPlayback();
     requestFrame(tick, { draft: false });
   },
+  togglePlay,
+  isPlaying: () => playing,
+  formatTc,
+  doUndo,
   openGainKeyframes: () => {
     keyframeEditor.focusChannel("gain_db");
     switchRightTab("keyframes");
   },
   setStatusHint,
+});
+
+// Wire all Audio-Editor Popup Launcher buttons (Topbar, Timeline Toolbar, Fairlight Tab)
+for (const btnId of ["btn-open-audio-editor", "btn-tl-audio-editor", "btn-fl-open-popup"]) {
+  document.getElementById(btnId)?.addEventListener("click", () => {
+    syncAudioEditorClips();
+    audioEditor.open(selectedClipId);
+  });
+}
+
+window.addEventListener("keydown", (e) => {
+  if (e.shiftKey && (e.key === "A" || e.key === "a")) {
+    const tag = (e.target as HTMLElement | null)?.tagName ?? "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    e.preventDefault();
+    syncAudioEditorClips();
+    audioEditor.open(selectedClipId);
+  }
 });
 
 void bootstrap();
