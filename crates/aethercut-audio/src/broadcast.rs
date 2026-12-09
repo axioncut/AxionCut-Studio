@@ -8,7 +8,7 @@
 //! - 4x Oversampled True-Peak Brickwall Limiter (≤ -1.0 dBTP)
 //! - Onset Beat-Grid Detector (BPM & beat ticks)
 
-use aethercut_ir::{TICKS_PER_SEC, Tick};
+use aethercut_ir::{ClipAudioDsp, TICKS_PER_MS, TICKS_PER_SEC, Tick};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
@@ -69,6 +69,23 @@ impl Biquad {
             1.0 + alpha / a,
             -2.0 * cos_w,
             1.0 - alpha / a,
+        )
+    }
+
+    pub fn low_shelf(sr: f64, freq: f64, slope: f64, gain_db: f64) -> Self {
+        let a = 10.0f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * freq / sr;
+        let cos_w = w0.cos();
+        let sin_w = w0.sin();
+        let alpha = sin_w * 0.5 * ((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0).max(0.0).sqrt();
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+        Self::from_coeffs(
+            a * ((a + 1.0) - (a - 1.0) * cos_w + two_sqrt_a_alpha),
+            2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w),
+            a * ((a + 1.0) - (a - 1.0) * cos_w - two_sqrt_a_alpha),
+            (a + 1.0) + (a - 1.0) * cos_w + two_sqrt_a_alpha,
+            -2.0 * ((a - 1.0) + (a + 1.0) * cos_w),
+            (a + 1.0) + (a - 1.0) * cos_w - two_sqrt_a_alpha,
         )
     }
 
@@ -277,6 +294,181 @@ pub fn process_voice_chain(
         frame[0] = (frame[0] - sib_l * deess_att) * gr;
         frame[1] = (frame[1] - sib_r * deess_att) * gr;
     }
+}
+
+/// Apply per-clip non-destructive audio DSP chain (HPF -> 3-Band Parametric EQ ->
+/// Noise Gate / Denoiser -> Soft-Knee RMS Compressor -> Split-Band 6.5 kHz De-Esser)
+/// in-place on interleaved 48 kHz stereo `f32` audio.
+pub fn process_clip_dsp(stereo_48k: &mut [f32], dsp: &ClipAudioDsp) {
+    if dsp.is_bypassed() || stereo_48k.len() < 2 {
+        return;
+    }
+    let sr = 48_000.0;
+    let use_hpf = dsp.hpf_hz >= 20.0;
+    let use_low = dsp.eq_low_db.abs() >= 0.05;
+    let use_mid = dsp.eq_mid_db.abs() >= 0.05;
+    let use_high = dsp.eq_high_db.abs() >= 0.05;
+
+    let mut hpf = [Biquad::high_pass(sr, dsp.hpf_hz.clamp(20.0, 500.0) as f64, 0.7071); 2];
+    let mut eq_low = [Biquad::low_shelf(sr, 120.0, 0.7, dsp.eq_low_db.clamp(-18.0, 18.0) as f64); 2];
+    let mut eq_mid = [Biquad::peaking_eq(
+        sr,
+        dsp.eq_mid_hz.clamp(200.0, 6000.0) as f64,
+        1.0,
+        dsp.eq_mid_db.clamp(-18.0, 18.0) as f64,
+    ); 2];
+    let mut eq_high =
+        [Biquad::high_shelf(sr, 8000.0, 0.7, dsp.eq_high_db.clamp(-18.0, 18.0) as f64); 2];
+
+    if use_hpf || use_low || use_mid || use_high {
+        for frame in stereo_48k.chunks_exact_mut(2) {
+            for c in 0..2 {
+                let mut s = frame[c] as f64;
+                if use_hpf {
+                    s = hpf[c].process(s);
+                }
+                if use_low {
+                    s = eq_low[c].process(s);
+                }
+                if use_mid {
+                    s = eq_mid[c].process(s);
+                }
+                if use_high {
+                    s = eq_high[c].process(s);
+                }
+                frame[c] = s as f32;
+            }
+        }
+    }
+
+    if dsp.denoise_enabled {
+        CpuNoiseGateDenoiser {
+            threshold_db: dsp.noise_gate_db.clamp(-65.0, -15.0),
+            reduction_db: -20.0,
+        }
+        .denoise_stereo_48k(stereo_48k);
+    }
+
+    let use_comp = dsp.comp_enabled && dsp.comp_ratio > 1.01;
+    let use_deess = dsp.deesser_strength >= 0.01;
+    if use_comp || use_deess {
+        let mut comp_env = 0.0f32;
+        let mut sib_env = 0.0f32;
+        let mut deess_sc = [Biquad::band_pass(sr, 6500.0, 2.0); 2];
+        let thresh_lin = 10.0f32.powf(dsp.comp_threshold_db.clamp(-48.0, 0.0) / 20.0);
+        let ratio = dsp.comp_ratio.clamp(1.0, 16.0);
+        let deess_str = dsp.deesser_strength.clamp(0.0, 1.0);
+        let att = (-1.0f32 / (0.010 * 48_000.0)).exp();
+        let rel = (-1.0f32 / (0.120 * 48_000.0)).exp();
+
+        for frame in stereo_48k.chunks_exact_mut(2) {
+            let mut gr = 1.0f32;
+            if use_comp {
+                let lvl = frame[0].abs().max(frame[1].abs());
+                comp_env = if lvl > comp_env {
+                    att * comp_env + (1.0 - att) * lvl
+                } else {
+                    rel * comp_env + (1.0 - rel) * lvl
+                };
+                if comp_env > thresh_lin && thresh_lin > 1e-6 {
+                    let over_db = 20.0 * (comp_env / thresh_lin).log10();
+                    let reduced_db = over_db * (1.0 - 1.0 / ratio);
+                    gr = 10.0f32.powf(-reduced_db / 20.0);
+                }
+            }
+
+            if use_deess {
+                let sib_l = deess_sc[0].process(frame[0] as f64) as f32;
+                let sib_r = deess_sc[1].process(frame[1] as f64) as f32;
+                let sib_lvl = sib_l.abs().max(sib_r.abs());
+                sib_env = 0.992 * sib_env + 0.008 * sib_lvl;
+                let deess_att = if sib_env > 0.08 {
+                    (deess_str * ((sib_env - 0.08) / 0.25).clamp(0.0, 1.0)).clamp(0.0, 0.75)
+                } else {
+                    0.0
+                };
+                frame[0] = (frame[0] - sib_l * deess_att) * gr;
+                frame[1] = (frame[1] - sib_r * deess_att) * gr;
+            } else {
+                frame[0] *= gr;
+                frame[1] *= gr;
+            }
+        }
+    }
+}
+
+/// Detected silence interval inside a clip's 48 kHz audio signal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SilenceRegion {
+    pub start_ticks: Tick,
+    pub end_ticks: Tick,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub duration_ms: i64,
+    pub avg_dbfs: f32,
+}
+
+/// Detect silence regions below `threshold_db` lasting at least `min_duration_ms` on 48 kHz stereo PCM.
+pub fn detect_silence_regions(
+    stereo_48k: &[f32],
+    threshold_db: f32,
+    min_duration_ms: u32,
+) -> Vec<SilenceRegion> {
+    let n_frames = stereo_48k.len() / 2;
+    let hop = 960usize; // 20 ms window @ 48 kHz
+    let n_win = n_frames / hop;
+    if n_win == 0 {
+        return Vec::new();
+    }
+    let thresh_lin = 10.0f32.powf(threshold_db.clamp(-80.0, -6.0) / 20.0);
+    let min_windows = ((min_duration_ms.max(60) as usize) + 19) / 20;
+
+    let mut regions = Vec::new();
+    let mut run_start: Option<usize> = None;
+    let mut run_rms_sum = 0.0f64;
+    let mut run_count = 0usize;
+
+    for w in 0..=n_win {
+        let (is_silent, rms) = if w < n_win {
+            let mut sq = 0.0f64;
+            for i in 0..hop {
+                let idx = (w * hop + i) * 2;
+                let m = 0.5 * (stereo_48k[idx] as f64 + stereo_48k[idx + 1] as f64);
+                sq += m * m;
+            }
+            let r = (sq / hop as f64).sqrt() as f32;
+            (r < thresh_lin, r)
+        } else {
+            (false, 1.0)
+        };
+
+        if is_silent {
+            if run_start.is_none() {
+                run_start = Some(w);
+                run_rms_sum = 0.0;
+                run_count = 0;
+            }
+            run_rms_sum += rms as f64;
+            run_count += 1;
+        } else if let Some(s) = run_start.take() {
+            let len_w = w - s;
+            if len_w >= min_windows {
+                let start_ms = (s * 20) as i64;
+                let end_ms = (w * 20) as i64;
+                let avg_lin = (run_rms_sum / run_count.max(1) as f64).max(1e-6);
+                let avg_dbfs = (20.0 * avg_lin.log10()) as f32;
+                regions.push(SilenceRegion {
+                    start_ticks: start_ms * TICKS_PER_MS,
+                    end_ticks: end_ms * TICKS_PER_MS,
+                    start_ms,
+                    end_ms,
+                    duration_ms: end_ms - start_ms,
+                    avg_dbfs,
+                });
+            }
+        }
+    }
+    regions
 }
 
 /// Sidechain Auto-Ducking: attenuates `music_48k` smoothly whenever `voice_48k` speaks,

@@ -1,6 +1,8 @@
 import { decodeQoi } from "./qoi";
 import { initAdminCenter } from "./admin";
 import { initStudioV4, type V4ClipAudio, type V4TransitionSpec } from "./studio_v4";
+import { collectClipKeyframeTicks, initKeyframeEditor } from "./keyframes";
+import { initAudioEditor, type FullAudioClipLike } from "./audio_editor";
 
 interface ProjectSummary {
   name: string;
@@ -78,6 +80,19 @@ interface ProjectDetails {
   assets: AssetRecord[];
   markers: MarkerRecord[];
   tracks: FullTrack[];
+  audio_buses?: Record<
+    string,
+    {
+      gain_db: number;
+      muted: boolean;
+      sidechain_duck?: {
+        enabled: boolean;
+        source_bus: string;
+        depth_db: number;
+        lookahead_ms: number;
+      } | null;
+    }
+  >;
 }
 
 interface ReviewComment {
@@ -1492,6 +1507,29 @@ function renderTimeline() {
         bar.appendChild(trOutEl);
       }
 
+      // Visual keyframe diamonds directly on timeline clips
+      const kfTicks = collectClipKeyframeTicks(clip);
+      if (kfTicks.length > 0) {
+        const kfTrackEl = document.createElement("div");
+        kfTrackEl.className = "clip-kf-bar";
+        for (const kt of kfTicks) {
+          const kPct = Math.max(2, Math.min(98, (kt / Math.max(1, clip.duration)) * 100));
+          const dia = document.createElement("span");
+          dia.className = "clip-kf-diamond";
+          dia.style.left = `${kPct}%`;
+          dia.title = `Keyframe @ +${(kt / TICKS_PER_SEC).toFixed(2)}s (Klick = Keyframe-Editor)`;
+          dia.addEventListener("pointerdown", (ev) => {
+            ev.stopPropagation();
+            selectClip(clip, track, asset ?? null);
+            stopPlayback();
+            requestFrame(clip.timeline_start + kt, { draft: false });
+            switchRightTab("keyframes");
+          });
+          kfTrackEl.appendChild(dia);
+        }
+        bar.appendChild(kfTrackEl);
+      }
+
       // Crisp bottom overlay bar with Clip ID, Asset Filename, Duration & FX badge
       const overlay = document.createElement("div");
       overlay.className = "clip-overlay-bar";
@@ -1499,6 +1537,7 @@ function renderTimeline() {
         <span class="clip-title">${clip.id} · ${assetFname}</span>
         <span class="clip-meta-right">
           <span class="clip-dur-tag">${durSec.toFixed(1)}s</span>
+          ${kfTicks.length > 0 ? `<span class="clip-kf-badge" title="${kfTicks.length} Keyframes">◆${kfTicks.length}</span>` : ""}
           ${hasChroma ? `<span class="clip-fx-badge">KEY</span>` : ""}
         </span>
       `;
@@ -1839,6 +1878,30 @@ function extractScalar(v: unknown, fallback: number): { val: number; keyframed: 
   return { val: fallback, keyframed: false };
 }
 
+function syncAudioEditorClips() {
+  if (!details) {
+    audioEditor.syncClips([], null, null);
+    return;
+  }
+  const assetMap = new Map(details.assets.map((a) => [a.id, a]));
+  const items: Array<{ clip: FullAudioClipLike; label: string }> = [];
+  for (const tr of details.tracks) {
+    for (const c of tr.clips) {
+      const a = assetMap.get(c.asset_id);
+      const isImg = a && a.kind === "image";
+      if (isImg) continue;
+      const fname = a ? basenameOf(a.path) : c.asset_id;
+      const prefix = tr.kind === "audio" ? "♪" : "🎬";
+      items.push({
+        clip: c as FullAudioClipLike,
+        label: `${prefix} ${c.id} · ${fname} (${tr.name})`,
+      });
+    }
+  }
+  const musicDuck = details.audio_buses?.music?.sidechain_duck ?? null;
+  audioEditor.syncClips(items, selectedClipId, musicDuck);
+}
+
 function refreshSelectedClipInspector() {
   const found = findClipAndTrack(selectedClipId);
   const inputs = [inPosX, inPosY, inScaleX, inScaleY, inRot, inOpacity];
@@ -1849,12 +1912,16 @@ function refreshSelectedClipInspector() {
     ciTransformNote.classList.add("hidden");
     inputs.forEach((inp) => (inp.disabled = true));
     studioV4.syncSelectedClip(null);
+    keyframeEditor.syncClip(null, false);
+    syncAudioEditorClips();
     return;
   }
   const { clip, track } = found;
   const asset = details?.assets.find((a) => a.id === clip.asset_id) ?? null;
   populateInspectorForClip(clip, track, asset);
   studioV4.syncSelectedClip(clip);
+  keyframeEditor.syncClip(clip, track.kind === "audio");
+  syncAudioEditorClips();
 }
 
 function populateInspectorForClip(clip: FullClip, track: FullTrack, asset: AssetRecord | null) {
@@ -1917,6 +1984,9 @@ function populateInspectorForClip(clip: FullClip, track: FullTrack, asset: Asset
 function selectClip(clip: FullClip, track: FullTrack, asset: AssetRecord | null) {
   selectedClipId = clip.id;
   populateInspectorForClip(clip, track, asset);
+  studioV4.syncSelectedClip(clip);
+  keyframeEditor.syncClip(clip, track.kind === "audio");
+  syncAudioEditorClips();
   if (track.kind !== "audio") {
     if (Array.from(colorClipSelect.options).some((o) => o.value === clip.id)) {
       colorClipSelect.value = clip.id;
@@ -1961,6 +2031,8 @@ function updatePlayheadUi(tick: number) {
   timelinePlayhead.style.left = `${pct}%`;
   scrubber.value = String(tickToFrameIndex(tick));
   tcDisplay.textContent = formatTc(tick);
+  keyframeEditor.updatePlayhead(tick);
+  audioEditor.updatePlayhead(tick);
 }
 
 function scrubFromTimelinePointer(clientX: number, draft: boolean) {
@@ -2951,7 +3023,16 @@ function switchRightTab(tab: string) {
   document.getElementById(`tab-${tab}`)!.classList.remove("hidden");
   if (tab === "linter") void runLinter();
   if (tab === "scopes") void refreshScopes();
-  if (tab === "fairlight") void studioV4.refreshFairlight();
+  if (tab === "keyframes") {
+    const found = findClipAndTrack(selectedClipId);
+    if (found) keyframeEditor.syncClip(found.clip, found.track.kind === "audio");
+    keyframeEditor.updatePlayhead(currentTick);
+  }
+  if (tab === "fairlight") {
+    void studioV4.refreshFairlight();
+    syncAudioEditorClips();
+    void audioEditor.refreshActiveAnalysis();
+  }
   if (tab === "ai") void studioV4.refreshAiStatus();
 }
 
@@ -3604,17 +3685,19 @@ btnExportDownload.addEventListener("click", async () => {
   }
 });
 
+const refreshAudioMixNow = async () => {
+  audioRawWavRev = null;
+  audioDecodedRev = null;
+  audioBuffer = null;
+  if (summary) {
+    await preloadAudioMixBytes(summary.revision_id);
+  }
+};
+
 const studioV4 = initStudioV4({
   fetchJson,
   refreshState,
-  refreshAudioMix: async () => {
-    audioRawWavRev = null;
-    audioDecodedRev = null;
-    audioBuffer = null;
-    if (summary) {
-      await preloadAudioMixBytes(summary.revision_id);
-    }
-  },
+  refreshAudioMix: refreshAudioMixNow,
   getPlayheadTick: () => currentTick,
   getSelectedClipId: () => selectedClipId,
   openAdminRouting: () => {
@@ -3623,6 +3706,36 @@ const studioV4 = initStudioV4({
   },
   setStatusHint,
   doUndo,
+});
+
+const keyframeEditor = initKeyframeEditor({
+  fetchJson,
+  refreshState,
+  refreshAudioMix: refreshAudioMixNow,
+  getPlayheadTick: () => currentTick,
+  seekPlayhead: (tick: number) => {
+    stopPlayback();
+    requestFrame(tick, { draft: false });
+  },
+  openKeyframesTab: () => switchRightTab("keyframes"),
+  setStatusHint,
+});
+
+const audioEditor = initAudioEditor({
+  fetchJson,
+  refreshState,
+  refreshAudioMix: refreshAudioMixNow,
+  refreshFairlight: () => studioV4.refreshFairlight(),
+  getPlayheadTick: () => currentTick,
+  seekPlayhead: (tick: number) => {
+    stopPlayback();
+    requestFrame(tick, { draft: false });
+  },
+  openGainKeyframes: () => {
+    keyframeEditor.focusChannel("gain_db");
+    switchRightTab("keyframes");
+  },
+  setStatusHint,
 });
 
 void bootstrap();

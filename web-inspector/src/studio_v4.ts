@@ -15,8 +15,12 @@ export interface V4ClipAudio {
   bus: string;
   muted: boolean;
   gain_db: unknown;
+  pan?: number;
+  audio_in_offset_ticks?: number;
+  audio_out_offset_ticks?: number;
   fade_in_ticks: number;
   fade_out_ticks: number;
+  dsp?: Record<string, unknown>;
 }
 
 export interface V4ClipLike {

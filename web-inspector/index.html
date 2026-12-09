@@ -214,6 +214,7 @@
         <div class="panel-header">
           <div class="panel-tabs">
             <button class="panel-tab active" data-tab="video">Video</button>
+            <button class="panel-tab" data-tab="keyframes">Keyframes</button>
             <button class="panel-tab" data-tab="chroma">Fusion</button>
             <button class="panel-tab" data-tab="scopes">Color</button>
             <button class="panel-tab" data-tab="fairlight">Fairlight</button>
@@ -245,19 +246,19 @@
               <button id="btn-reset-transform" class="mini-btn" title="Transform zurücksetzen">Reset</button>
             </div>
             <div id="ci-transform-note" class="micro-status hidden">Keyframed — Bearbeiten ersetzt Keyframes durch statischen Wert.</div>
-            <div class="transform-grid">
+            <div class="transform-grid kf-transform-grid">
               <label class="t-lbl">Pos X (px)</label>
-              <input type="number" id="in-pos-x" class="studio-num" step="5" value="0" disabled />
+              <div class="kf-input-cell"><input type="number" id="in-pos-x" class="studio-num" step="5" value="0" disabled /><button class="kf-dia-btn" data-kf-toggle="pos_x" title="Keyframe für Position X setzen/öffnen" disabled>◆</button></div>
               <label class="t-lbl">Pos Y (px)</label>
-              <input type="number" id="in-pos-y" class="studio-num" step="5" value="0" disabled />
+              <div class="kf-input-cell"><input type="number" id="in-pos-y" class="studio-num" step="5" value="0" disabled /><button class="kf-dia-btn" data-kf-toggle="pos_y" title="Keyframe für Position Y setzen/öffnen" disabled>◆</button></div>
               <label class="t-lbl">Zoom X</label>
-              <input type="number" id="in-scale-x" class="studio-num" step="0.05" min="0.05" max="8" value="1" disabled />
+              <div class="kf-input-cell"><input type="number" id="in-scale-x" class="studio-num" step="0.05" min="0.05" max="8" value="1" disabled /><button class="kf-dia-btn" data-kf-toggle="scale_x" title="Keyframe für Zoom X setzen/öffnen" disabled>◆</button></div>
               <label class="t-lbl">Zoom Y</label>
-              <input type="number" id="in-scale-y" class="studio-num" step="0.05" min="0.05" max="8" value="1" disabled />
+              <div class="kf-input-cell"><input type="number" id="in-scale-y" class="studio-num" step="0.05" min="0.05" max="8" value="1" disabled /><button class="kf-dia-btn" data-kf-toggle="scale_y" title="Keyframe für Zoom Y setzen/öffnen" disabled>◆</button></div>
               <label class="t-lbl">Rotation (°)</label>
-              <input type="number" id="in-rot" class="studio-num" step="1" min="-360" max="360" value="0" disabled />
+              <div class="kf-input-cell"><input type="number" id="in-rot" class="studio-num" step="1" min="-360" max="360" value="0" disabled /><button class="kf-dia-btn" data-kf-toggle="rotation_deg" title="Keyframe für Rotation setzen/öffnen" disabled>◆</button></div>
               <label class="t-lbl">Opacity (%)</label>
-              <input type="number" id="in-opacity" class="studio-num" step="5" min="0" max="100" value="100" disabled />
+              <div class="kf-input-cell"><input type="number" id="in-opacity" class="studio-num" step="5" min="0" max="100" value="100" disabled /><button class="kf-dia-btn" data-kf-toggle="opacity" title="Keyframe für Opacity setzen/öffnen" disabled>◆</button></div>
             </div>
             <div class="transform-grid" style="margin-top:6px">
               <label class="t-lbl">Blend Mode</label>
@@ -314,7 +315,7 @@
                 <option value="ambience">Ambience</option>
               </select>
               <label class="t-lbl">Gain (dB)</label>
-              <input type="number" id="in-clip-gain" class="studio-num" step="0.5" min="-48" max="24" value="0.0" disabled />
+              <div class="kf-input-cell"><input type="number" id="in-clip-gain" class="studio-num" step="0.5" min="-48" max="24" value="0.0" disabled /><button class="kf-dia-btn" data-kf-toggle="gain_db" title="Volume-Keyframe im Kurven-Editor setzen/öffnen" disabled>◆</button></div>
               <label class="t-lbl">Fade In (ms)</label>
               <input type="number" id="in-clip-fade-in" class="studio-num" step="50" min="0" max="10000" value="5" disabled />
               <label class="t-lbl">Fade Out (ms)</label>
@@ -328,6 +329,85 @@
               <span class="k">Color Space</span><span class="v">Linear Rec.709 (Rgba16F)</span>
               <span class="k">Preview Codec</span><span class="v">Lossless QOI over WS</span>
               <span class="k">Chroma Engine</span><span class="v">8-Pass WGSL + IBK</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB: VISUELLER KEYFRAME-KURVEN-EDITOR (BEZIER & SPRING SPLINES) -->
+        <div id="tab-keyframes" class="inspector-panel hidden">
+          <div class="insp-section">
+            <div class="insp-section-hdr">
+              <span>KEYFRAME-KURVEN-EDITOR</span>
+              <span id="kf-clip-badge" class="mono micro-lbl">--</span>
+            </div>
+            <div id="kf-empty-hint" class="empty-hint">Wähle einen Clip in der Timeline aus, um Keyframes für Position, Zoom, Rotation, Opacity oder Audio-Gain visuell als Bezier-/Spring-Kurve zu bearbeiten.</div>
+            <div id="kf-editor-body" class="hidden">
+              <div id="kf-channel-strip" class="kf-channel-strip"></div>
+
+              <div class="kf-canvas-wrap">
+                <canvas id="kf-curve-canvas" class="kf-curve-canvas" width="320" height="205"></canvas>
+              </div>
+
+              <div class="kf-toolbar">
+                <button id="btn-kf-prev" class="mini-btn" title="Zum vorherigen Keyframe springen">◀</button>
+                <button id="btn-kf-add" class="mini-btn accent" title="Keyframe am aktuellen Playhead setzen">+ ◆ KF</button>
+                <button id="btn-kf-next" class="mini-btn" title="Zum nächsten Keyframe springen">▶</button>
+                <button id="btn-kf-del" class="mini-btn danger-mini" title="Ausgewählten Keyframe löschen" disabled>✕</button>
+                <button id="btn-kf-fit" class="mini-btn" title="Y-Achse automatisch anpassen">Fit Y</button>
+                <button id="btn-kf-clear" class="mini-btn" title="Alle Keyframes dieses Kanals entfernen">Reset</button>
+              </div>
+
+              <div class="kf-selected-grid">
+                <label class="t-lbl">Zeit (s)</label>
+                <input type="number" id="kf-sel-time" class="studio-num" step="0.05" min="0" value="0.00" disabled />
+                <label class="t-lbl">Wert (<span id="kf-sel-unit">×</span>)</label>
+                <input type="number" id="kf-sel-val" class="studio-num" step="0.05" value="1.00" disabled />
+                <label class="t-lbl">Kurve</label>
+                <select id="kf-interp-mode" class="studio-select compact" disabled style="grid-column: span 3">
+                  <option value="linear">Linear</option>
+                  <option value="cubic_bezier">Cubic Bezier (Tangenten im Graph ziehbar)</option>
+                  <option value="spring">Spring Physics (Feder + Overshoot)</option>
+                  <option value="hold">Hold (Stufen-Sprung)</option>
+                </select>
+              </div>
+
+              <div id="kf-bezier-box" class="kf-sub-box hidden">
+                <div class="micro-lbl">BEZIER TANGENTEN (P1 &amp; P2 IM GRAPH ZIEHEN)</div>
+                <div id="kf-bezier-readout" class="mono kf-bez-readout">cubic-bezier(0.42, 0.00, 0.58, 1.00)</div>
+              </div>
+
+              <div id="kf-spring-box" class="kf-sub-box hidden">
+                <div class="resolve-sliders compact-sliders">
+                  <div class="r-slider-row">
+                    <div class="r-slider-head"><span>Mass</span><span id="val-kf-mass" class="num-val">1.00</span></div>
+                    <input type="range" id="sl-kf-mass" class="r-range" min="0.2" max="4.0" step="0.05" value="1.0" />
+                  </div>
+                  <div class="r-slider-row">
+                    <div class="r-slider-head"><span>Stiffness</span><span id="val-kf-stiff" class="num-val">180</span></div>
+                    <input type="range" id="sl-kf-stiff" class="r-range" min="20" max="500" step="5" value="180" />
+                  </div>
+                  <div class="r-slider-row">
+                    <div class="r-slider-head"><span>Damping</span><span id="val-kf-damp" class="num-val">14.0</span></div>
+                    <input type="range" id="sl-kf-damp" class="r-range" min="2" max="45" step="0.5" value="14.0" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="kf-sub-hdr">EASING PRESETS (1-KLICK)</div>
+              <div id="kf-easing-presets" class="kf-presets-wrap"></div>
+
+              <div class="kf-sub-hdr">MOTION PRESETS (VOLLSTÄNDIGE ANIMATION)</div>
+              <div id="kf-motion-presets" class="kf-presets-wrap">
+                <button class="kf-preset-btn motion" data-motion="ken_burns">Ken Burns Zoom</button>
+                <button class="kf-preset-btn motion" data-motion="fade_inout">Fade In / Out</button>
+                <button class="kf-preset-btn motion" data-motion="spring_pop">Spring Pop-In</button>
+                <button class="kf-preset-btn motion" data-motion="slide_left">Slide-In Links</button>
+                <button class="kf-preset-btn motion" data-motion="audio_dip">Audio Dip -14 dB</button>
+              </div>
+
+              <div class="kf-sub-hdr">KEYFRAMES DIESES KANALS</div>
+              <div id="kf-points-list" class="kf-points-list"></div>
+              <div id="kf-status-hint" class="micro-status">Doppelklick im Graph = neuer Keyframe · Ziehen = Live-Kurve · Loslassen = Undo-Patch</div>
             </div>
           </div>
         </div>
@@ -494,8 +574,123 @@
           </div>
         </div>
 
-        <!-- TAB: FAIRLIGHT AUDIO MIXER & EBU R128 MASTERING -->
+        <!-- TAB: FAIRLIGHT AUDIO EDITOR, DSP & EBU R128 BROADCAST MIXER -->
         <div id="tab-fairlight" class="inspector-panel hidden">
+          <!-- CLIP AUDIO EDITOR: WAVEFORM + FADES + GAIN ENVELOPE + SILENCE CUT -->
+          <div class="insp-section">
+            <div class="insp-section-hdr">
+              <span>CLIP AUDIO-EDITOR (WELLENFORM &amp; ENVELOPE)</span>
+              <button id="btn-ae-gain-kf" class="mini-btn" title="Gain-Automation im Keyframe-Kurven-Editor öffnen">◆ Kurve</button>
+            </div>
+            <div class="chroma-target-row">
+              <select id="ae-clip-select" class="studio-select full"></select>
+              <button id="btn-ae-split" class="mini-btn" title="Clip am aktuellen Playhead schneiden">✂ Split</button>
+            </div>
+            <div class="ae-wf-wrap">
+              <canvas id="ae-waveform-canvas" class="ae-waveform-canvas" width="320" height="128"></canvas>
+            </div>
+            <div class="telemetry-grid">
+              <div class="tele-card"><span class="tele-lbl">PEAK</span><strong id="ae-m-peak" class="tele-val">--</strong></div>
+              <div class="tele-card"><span class="tele-lbl">RMS</span><strong id="ae-m-rms" class="tele-val">--</strong></div>
+              <div class="tele-card"><span class="tele-lbl">CLIP LUFS</span><strong id="ae-m-lufs" class="tele-val">--</strong></div>
+              <div class="tele-card"><span class="tele-lbl">STILLE</span><strong id="ae-m-silences" class="tele-val">0</strong></div>
+            </div>
+            <div class="ae-action-row">
+              <button id="btn-ae-norm-lufs" class="mini-btn accent" title="Clip-Pegel auf -16 LUFS normalisieren (erhält Keyframes)">Norm -16 LUFS</button>
+              <button id="btn-ae-norm-peak" class="mini-btn" title="Clip-Peak auf -1.0 dBFS normalisieren">Peak -1 dB</button>
+              <button id="btn-ae-detect-sil" class="mini-btn" title="Stille-Pausen analysieren">Stille prüfen</button>
+              <button id="btn-ae-cut-sil" class="mini-btn danger-mini" title="Erkannte Stille-Pausen atomar herausschneiden" disabled>✂ Pausen weg</button>
+            </div>
+            <div class="r-slider-row" style="margin-top:4px">
+              <div class="r-slider-head"><span>Stille-Schwellwert</span><span id="val-ae-sil-thresh" class="num-val">-38 dB</span></div>
+              <input type="range" id="sl-ae-sil-thresh" class="r-range" min="-56" max="-18" step="1" value="-38" />
+            </div>
+
+            <div class="resolve-sliders compact-sliders" style="margin-top:6px">
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Clip Gain (Doppelklick = 0 dB)</span><span id="val-ae-gain" class="num-val">+0.0 dB</span></div>
+                <input type="range" id="sl-ae-gain" class="r-range" min="-36" max="12" step="0.5" value="0" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Stereo Pan (L / C / R)</span><span id="val-ae-pan" class="num-val">C</span></div>
+                <input type="range" id="sl-ae-pan" class="r-range" min="-1" max="1" step="0.05" value="0" />
+              </div>
+            </div>
+
+            <div class="transform-grid" style="margin-top:6px">
+              <label class="t-lbl">Fade In (ms)</label>
+              <input type="number" id="in-ae-fade-in" class="studio-num" step="50" min="0" max="15000" value="5" />
+              <label class="t-lbl">Fade Out (ms)</label>
+              <input type="number" id="in-ae-fade-out" class="studio-num" step="50" min="0" max="15000" value="5" />
+              <label class="t-lbl">J-Cut (ms)</label>
+              <input type="number" id="in-ae-jcut" class="studio-num" step="50" min="0" max="10000" value="0" title="Audio Pre-Roll vor Video-Start" />
+              <label class="t-lbl">L-Cut (ms)</label>
+              <input type="number" id="in-ae-lcut" class="studio-num" step="50" min="0" max="10000" value="0" title="Audio Nachlauf nach Video-Ende" />
+            </div>
+          </div>
+
+          <!-- 3-BAND PARAMETRIC EQ + HPF + AUDIO PRESETS -->
+          <div class="insp-section">
+            <div class="insp-section-hdr"><span>3-BAND EQ &amp; TRITTSCHALLFILTER (48 KHZ)</span></div>
+            <div id="ae-dsp-presets" class="kf-presets-wrap" style="margin-bottom:6px"></div>
+            <div class="ae-eq-wrap">
+              <canvas id="ae-eq-canvas" class="ae-eq-canvas" width="320" height="96"></canvas>
+            </div>
+            <div class="resolve-sliders compact-sliders">
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>High-Pass Filter (HPF)</span><span id="val-ae-hpf" class="num-val">Aus</span></div>
+                <input type="range" id="sl-ae-hpf" class="r-range" min="0" max="350" step="5" value="0" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Low Shelf (120 Hz)</span><span id="val-ae-eq-low" class="num-val">+0.0 dB</span></div>
+                <input type="range" id="sl-ae-eq-low" class="r-range" min="-12" max="12" step="0.5" value="0" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Mid Peak Gain</span><span id="val-ae-eq-mid" class="num-val">+0.0 dB</span></div>
+                <input type="range" id="sl-ae-eq-mid" class="r-range" min="-12" max="12" step="0.5" value="0" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Mid Frequenz</span><span id="val-ae-eq-mid-hz" class="num-val">1200 Hz</span></div>
+                <input type="range" id="sl-ae-eq-mid-hz" class="r-range" min="250" max="5500" step="50" value="1200" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>High Shelf (8 kHz)</span><span id="val-ae-eq-high" class="num-val">+0.0 dB</span></div>
+                <input type="range" id="sl-ae-eq-high" class="r-range" min="-12" max="12" step="0.5" value="0" />
+              </div>
+            </div>
+          </div>
+
+          <!-- DYNAMICS & CLEANUP (COMPRESSOR, NOISE GATE, DE-ESSER) -->
+          <div class="insp-section">
+            <div class="insp-section-hdr">
+              <span>DYNAMICS &amp; SPRACH-CLEANUP</span>
+              <div class="ae-toggles">
+                <label class="switch-inline"><input type="checkbox" id="chk-ae-comp" /><span>Comp</span></label>
+                <label class="switch-inline"><input type="checkbox" id="chk-ae-denoise" /><span>Gate</span></label>
+              </div>
+            </div>
+            <div class="resolve-sliders compact-sliders">
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Compressor Threshold</span><span id="val-ae-comp-thresh" class="num-val">-18 dB</span></div>
+                <input type="range" id="sl-ae-comp-thresh" class="r-range" min="-40" max="0" step="1" value="-18" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Compressor Ratio</span><span id="val-ae-comp-ratio" class="num-val">3.0:1</span></div>
+                <input type="range" id="sl-ae-comp-ratio" class="r-range" min="1" max="10" step="0.2" value="3.0" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Noise Gate / Denoise</span><span id="val-ae-gate" class="num-val">-44 dB</span></div>
+                <input type="range" id="sl-ae-gate" class="r-range" min="-60" max="-20" step="1" value="-44" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>De-Esser (6.5 kHz)</span><span id="val-ae-deess" class="num-val">0%</span></div>
+                <input type="range" id="sl-ae-deess" class="r-range" min="0" max="100" step="5" value="0" />
+              </div>
+            </div>
+            <div id="ae-status" class="micro-status">Alle Clip-DSP-Effekte &amp; Gain-Kurven wirken live im Playback und im MP4-Export.</div>
+          </div>
+
+          <!-- EBU R128 BROADCAST MASTERING + SIDECHAIN DUCKING + 5-BUS MIXER -->
           <div class="insp-section">
             <div class="insp-section-hdr">
               <span>EBU R128 BROADCAST LOUDNESS</span>
@@ -515,6 +710,23 @@
               1-Klick Broadcast-Mastering (EBU R128)
             </button>
             <div id="fl-master-status" class="micro-status">Passt aktive Busse atomar (Undo-fähig) auf Ziel-LUFS bei ≤ -1.0 dBTP an.</div>
+          </div>
+
+          <div class="insp-section">
+            <div class="insp-section-hdr">
+              <span>SIDECHAIN AUTO-DUCKING (MUSIC ← VOICE)</span>
+              <label class="switch-inline"><input type="checkbox" id="chk-fl-duck" checked /><span>Aktiv</span></label>
+            </div>
+            <div class="resolve-sliders compact-sliders">
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Absenkung (Duck Depth)</span><span id="val-fl-duck-depth" class="num-val">-16 dB</span></div>
+                <input type="range" id="sl-fl-duck-depth" class="r-range" min="-30" max="0" step="1" value="-16" />
+              </div>
+              <div class="r-slider-row">
+                <div class="r-slider-head"><span>Lookahead</span><span id="val-fl-duck-look" class="num-val">120 ms</span></div>
+                <input type="range" id="sl-fl-duck-look" class="r-range" min="0" max="300" step="10" value="120" />
+              </div>
+            </div>
           </div>
 
           <div class="insp-section">

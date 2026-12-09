@@ -2,13 +2,14 @@
 //! J-Cut / L-Cut offset resolution and automatic 5 ms Equal-Power Cut Crossfades.
 
 use crate::INTERNAL_SAMPLE_RATE;
+use crate::broadcast::{apply_sidechain_ducking, process_clip_dsp};
 use crate::resampler::{AudioError, resample_stereo_f32};
 use aethercut_ir::{
-    ProjectDocument, TICKS_PER_SEC, Tick, ticks_to_samples_floor,
+    AudioBusId, ProjectDocument, TICKS_PER_SEC, Tick, ticks_to_samples_floor,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2};
 
 /// Decoded source audio asset in stereo interleaved `f32` at its native sample rate.
 #[derive(Debug, Clone)]
@@ -34,7 +35,9 @@ pub fn db_to_linear(db: f32) -> f32 {
 ///
 /// Honors:
 /// - Independent J-cut (`audio_in_offset_ticks`) and L-cut (`audio_out_offset_ticks`) extents
-/// - Per-clip `gain_db` (keyframed) + AudioBus `gain_db` & `muted`
+/// - Per-clip non-destructive DSP chain (`ClipAudioDsp`: HPF, 3-Band EQ, Compressor, Noise Gate, De-Esser)
+/// - Constant-power stereo panning (`pan` in `-1.0..=+1.0`)
+/// - Per-clip `gain_db` (keyframed) + AudioBus `gain_db`, `muted`, and live `sidechain_duck`
 /// - Automatic Equal-Power micro-crossfades (`fade_in_ticks`, `fade_out_ticks`, default 5 ms)
 ///   at every clip boundary to eliminate audible clicks/pops on hard cuts
 /// - Clock-drift & sample-rate conversion via `rubato` Sinc resampling
@@ -47,7 +50,7 @@ pub fn render_timeline_audio(
         .unwrap_or(0)
         .max(0) as usize;
 
-    let mut master = vec![0.0f32; total_frames * 2];
+    let mut bus_buffers: HashMap<AudioBusId, Vec<f32>> = HashMap::new();
     let mut resampled_cache: HashMap<(String, i64), Vec<f32>> = HashMap::new();
 
     for track in &doc.tracks {
@@ -62,7 +65,6 @@ pub fn render_timeline_audio(
             if bus_settings.is_some_and(|b| b.muted) {
                 continue;
             }
-            let bus_gain = bus_settings.map_or(1.0, |b| db_to_linear(b.gain_db));
 
             let Some(src) = sources.get(&clip.asset_id) else {
                 continue;
@@ -101,17 +103,40 @@ pub fn render_timeline_audio(
                 .unwrap_or(0)
                 .max(0) as usize;
 
+            let actual_frames = dst_len_frames
+                .min(total_frames.saturating_sub(dst_start_frame))
+                .min(src_total_frames.saturating_sub(src_start_frame));
+            if actual_frames == 0 {
+                continue;
+            }
+
             let fade_in_frames = ticks_to_samples_floor(clip.audio.fade_in_ticks.max(0), INTERNAL_SAMPLE_RATE)
                 .unwrap_or(0) as usize;
             let fade_out_frames = ticks_to_samples_floor(clip.audio.fade_out_ticks.max(0), INTERNAL_SAMPLE_RATE)
                 .unwrap_or(0) as usize;
 
-            for i in 0..dst_len_frames {
+            // Constant-power stereo pan law (pan = 0.0 -> l = 1.0, r = 1.0)
+            let pan = clip.audio.pan.clamp(-1.0, 1.0);
+            let angle = (pan + 1.0) * FRAC_PI_4;
+            let pan_l = angle.cos() * SQRT_2;
+            let pan_r = angle.sin() * SQRT_2;
+
+            // Apply per-clip DSP chain only when active (zero overhead when bypassed)
+            let dsp_buf: Option<Vec<f32>> = if !clip.audio.dsp.is_bypassed() {
+                let mut seg = src_48k[src_start_frame * 2..(src_start_frame + actual_frames) * 2]
+                    .to_vec();
+                process_clip_dsp(&mut seg, &clip.audio.dsp);
+                Some(seg)
+            } else {
+                None
+            };
+
+            let bus_buf = bus_buffers
+                .entry(clip.audio.bus)
+                .or_insert_with(|| vec![0.0f32; total_frames * 2]);
+
+            for i in 0..actual_frames {
                 let dst_f = dst_start_frame + i;
-                let src_f = src_start_frame + i;
-                if dst_f >= total_frames || src_f >= src_total_frames {
-                    break;
-                }
 
                 // Equal-power fade-in / fade-out envelope (prevents hard cut clicks!)
                 let mut env = 1.0f32;
@@ -129,11 +154,62 @@ pub fn render_timeline_audio(
                 let local_tick = ((i as i128 * TICKS_PER_SEC as i128)
                     / INTERNAL_SAMPLE_RATE as i128) as Tick;
                 let clip_gain = db_to_linear(clip.audio.gain_db.evaluate(local_tick));
-                let g = env * clip_gain * bus_gain;
+                let g = env * clip_gain;
 
-                master[dst_f * 2] += src_48k[src_f * 2] * g;
-                master[dst_f * 2 + 1] += src_48k[src_f * 2 + 1] * g;
+                let (sl, sr) = if let Some(ref seg) = dsp_buf {
+                    (seg[i * 2], seg[i * 2 + 1])
+                } else {
+                    let src_f = src_start_frame + i;
+                    (src_48k[src_f * 2], src_48k[src_f * 2 + 1])
+                };
+
+                bus_buf[dst_f * 2] += sl * g * pan_l;
+                bus_buf[dst_f * 2 + 1] += sr * g * pan_r;
             }
+        }
+    }
+
+    // Apply live bus-level Sidechain Auto-Ducking (e.g. Music ducks when Voice speaks)
+    let duck_jobs: Vec<(AudioBusId, AudioBusId, f32, usize)> = doc
+        .audio_buses
+        .iter()
+        .filter_map(|(&bus_id, settings)| {
+            let duck = settings.sidechain_duck.as_ref()?;
+            if duck.enabled
+                && duck.source_bus != bus_id
+                && bus_buffers.contains_key(&bus_id)
+                && bus_buffers.contains_key(&duck.source_bus)
+            {
+                Some((
+                    bus_id,
+                    duck.source_bus,
+                    duck.depth_db,
+                    duck.lookahead_ms as usize,
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    for (target_bus, source_bus, depth_db, lookahead_ms) in duck_jobs {
+        if let Some(src_copy) = bus_buffers.get(&source_bus).cloned() {
+            if let Some(target_buf) = bus_buffers.get_mut(&target_bus) {
+                apply_sidechain_ducking(&src_copy, target_buf, depth_db, lookahead_ms);
+            }
+        }
+    }
+
+    // Sum active buses with per-bus gain into master stereo mix
+    let mut master = vec![0.0f32; total_frames * 2];
+    for (bus_id, bus_buf) in &bus_buffers {
+        let bus_settings = doc.audio_buses.get(bus_id);
+        if bus_settings.is_some_and(|b| b.muted) {
+            continue;
+        }
+        let bus_gain = bus_settings.map_or(1.0, |b| db_to_linear(b.gain_db));
+        for (m, &s) in master.iter_mut().zip(bus_buf.iter()) {
+            *m += s * bus_gain;
         }
     }
 
@@ -261,5 +337,105 @@ mod tests {
             .map(|i| (mix[(i + 1) * 2] - mix[i * 2]).abs())
             .fold(0.0f32, f32::max);
         assert!(max_jump < 0.02, "audible click detected at cut boundary: jump={max_jump}");
+    }
+
+    #[test]
+    fn clip_dsp_pan_and_silence_detection_work_end_to_end() {
+        use crate::broadcast::detect_silence_regions;
+        use aethercut_ir::ClipAudioDsp;
+        use std::f64::consts::PI;
+
+        let doc = ProjectDocument::new("AudioEditorTest", CanvasSpec::default());
+        let mut store = IrStore::new(doc);
+
+        let mut audio_spec = ClipAudioSpec::default();
+        audio_spec.pan = -1.0; // hard left!
+        audio_spec.dsp = ClipAudioDsp {
+            hpf_hz: 200.0,
+            eq_low_db: -6.0,
+            eq_high_db: 4.0,
+            comp_enabled: true,
+            comp_threshold_db: -18.0,
+            comp_ratio: 4.0,
+            ..Default::default()
+        };
+
+        let rev = store
+            .apply_transaction(IrTransaction {
+                base_revision_id: 0,
+                reason: "setup pan+dsp clip".into(),
+                ops: vec![
+                    IrOp::AddTrack {
+                        id: "a1".into(),
+                        name: "Audio 1".into(),
+                        kind: TrackKind::Audio,
+                    },
+                    IrOp::UpsertAsset {
+                        asset: AssetRecord {
+                            id: "sig".into(),
+                            path: "sig.wav".into(),
+                            sha256: "sig".into(),
+                            kind: AssetKind::Audio,
+                            color_branch: ColorBranch::Camera,
+                            duration_ticks: 3 * TICKS_PER_SEC,
+                            width: None,
+                            height: None,
+                            fps: None,
+                            is_vfr: false,
+                            audio_sample_rate: Some(48_000),
+                            audio_channels: Some(2),
+                        },
+                    },
+                    IrOp::PlaceClip {
+                        track_id: "a1".into(),
+                        clip: Clip {
+                            id: "c_dsp".into(),
+                            asset_id: "sig".into(),
+                            timeline_start: 0,
+                            duration: 3 * TICKS_PER_SEC,
+                            source_in: 0,
+                            speed: Default::default(),
+                            transform: Default::default(),
+                            blend_mode: Default::default(),
+                            fx_graph: Default::default(),
+                            audio: audio_spec,
+                            transition_in: None,
+                            transition_out: None,
+                            trigger_anchor: None,
+                        },
+                    },
+                ],
+            })
+            .unwrap();
+
+        // 3s signal: 0..1s tone, 1..2s silence, 2..3s tone
+        let sr = 48_000usize;
+        let mut pcm = vec![0.0f32; sr * 3 * 2];
+        for i in 0..(sr * 3) {
+            let t = i as f64 / sr as f64;
+            let amp = if (1.0..2.0).contains(&t) { 0.0001 } else { 0.35 };
+            let v = (amp * (2.0 * PI * 440.0 * t).sin()) as f32;
+            pcm[i * 2] = v;
+            pcm[i * 2 + 1] = v;
+        }
+
+        let silences = detect_silence_regions(&pcm, -36.0, 400);
+        assert_eq!(silences.len(), 1, "expected 1 middle silence region");
+        assert!((silences[0].start_ms - 1000).abs() <= 40);
+        assert!((silences[0].end_ms - 2000).abs() <= 40);
+
+        let mut sources = HashMap::new();
+        sources.insert(
+            "sig".into(),
+            SourceAudio {
+                sample_rate: 48_000,
+                stereo_f32: pcm,
+            },
+        );
+        let (mix, _) = render_timeline_audio(&rev, &sources).unwrap();
+        // Hard-left pan check during active tone [0.2s..0.8s]
+        let l_energy: f32 = (9_600..38_400).map(|i| mix[i * 2].abs()).sum();
+        let r_energy: f32 = (9_600..38_400).map(|i| mix[i * 2 + 1].abs()).sum();
+        assert!(l_energy > 100.0 && r_energy < 1e-3, "expected hard-left pan: L={l_energy}, R={r_energy}");
     }
 }

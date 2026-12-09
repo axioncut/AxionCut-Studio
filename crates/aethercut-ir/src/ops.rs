@@ -3,7 +3,7 @@
 use crate::dag::{DagError, EffectDag};
 use crate::schema::{
     AssetRecord, AudioBusId, AudioBusSettings, BlendMode, BrandKit, Clip, ClipAudioSpec, Marker,
-    ProjectDocument, Track, TrackKind, Transform2D, TransitionSpec,
+    ProjectDocument, SidechainDuckConfig, Track, TrackKind, Transform2D, TransitionSpec,
 };
 use crate::time::Tick;
 use schemars::JsonSchema;
@@ -136,6 +136,10 @@ pub enum IrOp {
         bus: AudioBusId,
         gain_db: f32,
         muted: bool,
+    },
+    SetAudioBusDucking {
+        bus: AudioBusId,
+        sidechain_duck: Option<SidechainDuckConfig>,
     },
     SetBrandKit {
         brand_kit: BrandKit,
@@ -606,6 +610,21 @@ pub fn apply_op(doc: &mut ProjectDocument, op: IrOp) -> Result<(), IrError> {
             });
             entry.gain_db = gain_db;
             entry.muted = muted;
+            Ok(())
+        }
+        IrOp::SetAudioBusDucking {
+            bus,
+            sidechain_duck,
+        } => {
+            if let Some(ref cfg) = sidechain_duck {
+                if !cfg.depth_db.is_finite() || !(-36.0..=0.0).contains(&cfg.depth_db) {
+                    return Err(IrError::InvalidRange(
+                        "sidechain depth_db must be finite within [-36.0, 0.0]".into(),
+                    ));
+                }
+            }
+            let entry = doc.audio_buses.entry(bus).or_default();
+            entry.sidechain_duck = sidechain_duck;
             Ok(())
         }
         IrOp::SetBrandKit { brand_kit } => {

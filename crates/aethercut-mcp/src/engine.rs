@@ -3,8 +3,9 @@
 
 use aethercut_audio::{
     AudioMixReport, BroadcastChainConfig, LoudnessReport, SourceAudio, apply_sidechain_ducking,
-    master_broadcast_ebu_r128, measure_ebu_r128_lufs, measure_true_peak_dbtp, process_voice_chain,
-    render_timeline_audio, resample_stereo_f32,
+    detect_silence_regions, master_broadcast_ebu_r128, measure_ebu_r128_lufs,
+    measure_true_peak_dbtp, process_clip_dsp, process_voice_chain, render_timeline_audio,
+    resample_stereo_f32,
 };
 use aethercut_gfx_native::{NativeGfxEngine, NativeOverlayTemplate};
 use aethercut_gfx_web::{OfflineSandboxConfig, WebGfxBridge, WebTemplateSpec};
@@ -34,9 +35,10 @@ use aethercut_io::{
     decode_audio_pcm_f32, probe_and_index, probe_available_encoders,
 };
 use aethercut_ir::{
-    AetherLockManifest, CanvasSpec, ChapterEntry, ColorBranch, FrameRate, I18nCatalog, IrOp,
-    IrStore, IrTransaction, ProjectDocument, SubtitleCue, Tick, collect_project_archive,
-    export_chapters, export_srt, export_webvtt, format_timecode, load_project, save_atomic,
+    AetherLockManifest, Animatable, CanvasSpec, ChapterEntry, ClipAudioDsp, ColorBranch, FrameRate,
+    I18nCatalog, IrOp, IrStore, IrTransaction, Keyframe, ProjectDocument, SidechainDuckConfig,
+    SubtitleCue, TICKS_PER_MS, TICKS_PER_SEC, Tick, collect_project_archive, export_chapters,
+    export_srt, export_webvtt, format_timecode, load_project, save_atomic, ticks_to_samples_floor,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -367,6 +369,551 @@ impl AetherEngine {
             },
             false,
         )
+    }
+
+    /// Configure live sidechain auto-ducking on a Fairlight audio bus in 1 atomic OCC patch.
+    pub fn audio_set_bus_ducking(
+        &self,
+        bus: aethercut_ir::AudioBusId,
+        duck: Option<SidechainDuckConfig>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: rev,
+                reason: format!("audio.set_bus_ducking {bus:?}"),
+                ops: vec![IrOp::SetAudioBusDucking {
+                    bus,
+                    sidechain_duck: duck,
+                }],
+            },
+            false,
+        )
+    }
+
+    /// Replace or clear keyframes on a single clip animation channel (`pos_x`, `pos_y`,
+    /// `scale_x`, `scale_y`, `rotation_deg`, `opacity`, `gain_db`) in 1 atomic OCC patch.
+    pub fn clip_set_keyframes(
+        &self,
+        clip_id: &str,
+        channel: &str,
+        mut keyframes: Vec<Keyframe<f32>>,
+        static_value: Option<f32>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let clip = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == clip_id)
+            .ok_or_else(|| anyhow::anyhow!("clip '{clip_id}' not found"))?;
+
+        let clamp_val = |v: f32| -> f32 {
+            let v = if v.is_finite() { v } else { 0.0 };
+            match channel {
+                "opacity" => v.clamp(0.0, 1.0),
+                "scale_x" | "scale_y" => v.clamp(0.05, 8.0),
+                "rotation_deg" => v.clamp(-3600.0, 3600.0),
+                "gain_db" => v.clamp(-60.0, 24.0),
+                _ => v.clamp(-8000.0, 8000.0),
+            }
+        };
+
+        // Sanitize, clamp, sort and deduplicate keyframes by tick (last wins).
+        for kf in &mut keyframes {
+            kf.tick = kf.tick.max(0);
+            kf.value = clamp_val(kf.value);
+        }
+        keyframes.sort_by_key(|k| k.tick);
+        let mut deduped: Vec<Keyframe<f32>> = Vec::with_capacity(keyframes.len());
+        for kf in keyframes {
+            if let Some(last) = deduped.last_mut() {
+                if last.tick == kf.tick {
+                    *last = kf;
+                    continue;
+                }
+            }
+            deduped.push(kf);
+        }
+
+        let merge_vec2 = |existing: &Animatable<[f32; 2]>,
+                          axis: usize,
+                          kfs: &[Keyframe<f32>],
+                          fallback_static: Option<f32>|
+         -> Animatable<[f32; 2]> {
+            if kfs.is_empty() {
+                let base = existing.evaluate(0);
+                let mut v = base;
+                if let Some(sv) = fallback_static {
+                    v[axis] = clamp_val(sv);
+                }
+                // Preserve animation on the other axis if it was keyframed
+                match existing {
+                    Animatable::Static(_) => Animatable::Static(v),
+                    Animatable::Keyframed { keyframes: old } => {
+                        let other_axis = 1 - axis;
+                        let first_other = old.first().map(|k| k.value[other_axis]).unwrap_or(base[other_axis]);
+                        let other_animated = old.iter().any(|k| (k.value[other_axis] - first_other).abs() > 1e-4);
+                        if !other_animated {
+                            Animatable::Static(v)
+                        } else {
+                            let updated = old
+                                .iter()
+                                .map(|ok| {
+                                    let mut val = ok.value;
+                                    val[axis] = v[axis];
+                                    Keyframe {
+                                        tick: ok.tick,
+                                        value: val,
+                                        interpolation: ok.interpolation,
+                                    }
+                                })
+                                .collect();
+                            Animatable::Keyframed { keyframes: updated }
+                        }
+                    }
+                }
+            } else {
+                let new_scalar = Animatable::Keyframed {
+                    keyframes: kfs.to_vec(),
+                };
+                // Collect union of ticks so independent X & Y animations stay intact
+                let mut ticks: Vec<Tick> = kfs.iter().map(|k| k.tick).collect();
+                if let Animatable::Keyframed { keyframes: old } = existing {
+                    for ok in old {
+                        if !ticks.contains(&ok.tick) {
+                            ticks.push(ok.tick);
+                        }
+                    }
+                }
+                ticks.sort();
+                ticks.dedup();
+                let merged: Vec<Keyframe<[f32; 2]>> = ticks
+                    .into_iter()
+                    .map(|t| {
+                        let mut val = existing.evaluate(t);
+                        val[axis] = new_scalar.evaluate(t);
+                        // Prefer interpolation from the edited channel if exact tick matches
+                        let interp = kfs
+                            .iter()
+                            .find(|k| k.tick == t)
+                            .map(|k| k.interpolation)
+                            .or_else(|| {
+                                if let Animatable::Keyframed { keyframes: old } = existing {
+                                    old.iter().find(|k| k.tick == t).map(|k| k.interpolation)
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_default();
+                        Keyframe {
+                            tick: t,
+                            value: val,
+                            interpolation: interp,
+                        }
+                    })
+                    .collect();
+                Animatable::Keyframed { keyframes: merged }
+            }
+        };
+
+        let op = match channel {
+            "pos_x" | "pos_y" | "scale_x" | "scale_y" | "rotation_deg" | "opacity" => {
+                let mut tr = clip.transform.clone();
+                match channel {
+                    "pos_x" => tr.position = merge_vec2(&tr.position, 0, &deduped, static_value),
+                    "pos_y" => tr.position = merge_vec2(&tr.position, 1, &deduped, static_value),
+                    "scale_x" => tr.scale = merge_vec2(&tr.scale, 0, &deduped, static_value),
+                    "scale_y" => tr.scale = merge_vec2(&tr.scale, 1, &deduped, static_value),
+                    "rotation_deg" => {
+                        tr.rotation_deg = if deduped.is_empty() {
+                            Animatable::Static(clamp_val(static_value.unwrap_or_else(|| tr.rotation_deg.evaluate(0))))
+                        } else {
+                            Animatable::Keyframed { keyframes: deduped }
+                        };
+                    }
+                    "opacity" => {
+                        tr.opacity = if deduped.is_empty() {
+                            Animatable::Static(clamp_val(static_value.unwrap_or_else(|| tr.opacity.evaluate(0))))
+                        } else {
+                            Animatable::Keyframed { keyframes: deduped }
+                        };
+                    }
+                    _ => unreachable!(),
+                }
+                IrOp::SetClipTransform {
+                    clip_id: clip_id.to_string(),
+                    transform: tr,
+                }
+            }
+            "gain_db" => {
+                let mut aud = clip.audio.clone();
+                aud.gain_db = if deduped.is_empty() {
+                    Animatable::Static(clamp_val(static_value.unwrap_or_else(|| aud.gain_db.evaluate(0))))
+                } else {
+                    Animatable::Keyframed { keyframes: deduped }
+                };
+                IrOp::SetClipAudio {
+                    clip_id: clip_id.to_string(),
+                    audio: aud,
+                }
+            }
+            other => {
+                anyhow::bail!("unsupported keyframe channel '{other}'");
+            }
+        };
+
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!("clip.set_keyframes {clip_id}.{channel}"),
+                ops: vec![op],
+            },
+            false,
+        )
+    }
+
+    /// Update full clip audio editor parameters (Bus, Pan, Mute, Fades, J/L-Cut, DSP, optional static gain).
+    #[allow(clippy::too_many_arguments)]
+    pub fn clip_set_audio_editor(
+        &self,
+        clip_id: &str,
+        bus: Option<aethercut_ir::AudioBusId>,
+        muted: Option<bool>,
+        pan: Option<f32>,
+        static_gain_db: Option<f32>,
+        fade_in_ms: Option<i64>,
+        fade_out_ms: Option<i64>,
+        j_cut_ms: Option<i64>,
+        l_cut_ms: Option<i64>,
+        dsp: Option<ClipAudioDsp>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let clip = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == clip_id)
+            .ok_or_else(|| anyhow::anyhow!("clip '{clip_id}' not found"))?;
+        let mut aud = clip.audio.clone();
+        if let Some(b) = bus {
+            aud.bus = b;
+        }
+        if let Some(m) = muted {
+            aud.muted = m;
+        }
+        if let Some(p) = pan {
+            aud.pan = p.clamp(-1.0, 1.0);
+        }
+        if let Some(g) = static_gain_db {
+            aud.gain_db = Animatable::Static(g.clamp(-60.0, 24.0));
+        }
+        if let Some(fi) = fade_in_ms {
+            aud.fade_in_ticks = fi.clamp(0, 30_000) * TICKS_PER_MS;
+        }
+        if let Some(fo) = fade_out_ms {
+            aud.fade_out_ticks = fo.clamp(0, 30_000) * TICKS_PER_MS;
+        }
+        if let Some(j) = j_cut_ms {
+            // j_cut_ms >= 0 represents audio pre-roll (stored as negative audio_in_offset_ticks)
+            let clamped = j.clamp(0, 10_000) * TICKS_PER_MS;
+            let max_head = clip.source_in.min(clip.timeline_start);
+            aud.audio_in_offset_ticks = -(clamped.min(max_head));
+        }
+        if let Some(l) = l_cut_ms {
+            aud.audio_out_offset_ticks = l.clamp(0, 10_000) * TICKS_PER_MS;
+        }
+        if let Some(d) = dsp {
+            aud.dsp = d;
+        }
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!("clip.set_audio_editor {clip_id}"),
+                ops: vec![IrOp::SetClipAudio {
+                    clip_id: clip_id.to_string(),
+                    audio: aud,
+                }],
+            },
+            false,
+        )
+    }
+
+    /// Decode a clip's active audio segment at 48 kHz stereo (with DSP applied) for analysis & editor waveform.
+    fn decode_clip_audio_48k(
+        &self,
+        doc: &ProjectDocument,
+        clip_id: &str,
+        apply_dsp_and_gain: bool,
+    ) -> anyhow::Result<(aethercut_ir::Clip, Vec<f32>)> {
+        let clip = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == clip_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("clip '{clip_id}' not found"))?;
+        let asset = doc
+            .assets
+            .get(&clip.asset_id)
+            .ok_or_else(|| anyhow::anyhow!("asset '{}' not found", clip.asset_id))?;
+
+        let cache_key = format!("{}:{}", asset.sha256, asset.path);
+        let src = if let Some(cached) = self
+            .audio_source_cache
+            .lock()
+            .unwrap()
+            .get(&cache_key)
+            .cloned()
+        {
+            cached
+        } else {
+            let buf = decode_audio_pcm_f32(&asset.path)?;
+            let s = SourceAudio {
+                sample_rate: buf.sample_rate,
+                stereo_f32: buf.samples,
+            };
+            self.audio_source_cache
+                .lock()
+                .unwrap()
+                .insert(cache_key, s.clone());
+            s
+        };
+
+        let resampled = resample_stereo_f32(
+            &src.stereo_f32,
+            src.sample_rate,
+            48_000,
+            clip.audio.drift_ppm,
+        )?;
+        let total_frames = resampled.len() / 2;
+        let start_frame = ticks_to_samples_floor(clip.source_in.max(0), 48_000)
+            .unwrap_or(0)
+            .max(0) as usize;
+        let len_frames = ticks_to_samples_floor(clip.duration.max(0), 48_000)
+            .unwrap_or(0)
+            .max(0) as usize;
+        let actual = len_frames.min(total_frames.saturating_sub(start_frame));
+        let mut seg = if actual > 0 {
+            resampled[start_frame * 2..(start_frame + actual) * 2].to_vec()
+        } else {
+            Vec::new()
+        };
+
+        if apply_dsp_and_gain && !seg.is_empty() {
+            if !clip.audio.dsp.is_bypassed() {
+                process_clip_dsp(&mut seg, &clip.audio.dsp);
+            }
+            for i in 0..(seg.len() / 2) {
+                let local_tick = ((i as i128 * TICKS_PER_SEC as i128) / 48_000i128) as Tick;
+                let g = aethercut_audio::db_to_linear(clip.audio.gain_db.evaluate(local_tick));
+                seg[i * 2] *= g;
+                seg[i * 2 + 1] *= g;
+            }
+        }
+        Ok((clip, seg))
+    }
+
+    /// Analyze a clip's audio: stereo waveform bins, peak/RMS/LUFS/TruePeak metrics, and silence regions.
+    pub fn clip_audio_analyze(
+        &self,
+        clip_id: &str,
+        bins: usize,
+        silence_threshold_db: f32,
+        silence_min_ms: u32,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let (clip, seg) = self.decode_clip_audio_48k(&doc, clip_id, true)?;
+        let n_frames = seg.len() / 2;
+        let bins = bins.clamp(32, 600);
+        let mut peaks_l = vec![0.0f32; bins];
+        let mut peaks_r = vec![0.0f32; bins];
+        let mut max_peak = 0.0f32;
+        let mut sum_sq = 0.0f64;
+
+        if n_frames > 0 {
+            for i in 0..n_frames {
+                let l = seg[i * 2].abs();
+                let r = seg[i * 2 + 1].abs();
+                max_peak = max_peak.max(l).max(r);
+                let m = 0.5 * (seg[i * 2] as f64 + seg[i * 2 + 1] as f64);
+                sum_sq += m * m;
+                let b = ((i as u64 * bins as u64) / n_frames as u64).min((bins - 1) as u64) as usize;
+                if l > peaks_l[b] {
+                    peaks_l[b] = l;
+                }
+                if r > peaks_r[b] {
+                    peaks_r[b] = r;
+                }
+            }
+        }
+
+        let rms_lin = if n_frames > 0 {
+            (sum_sq / n_frames as f64).sqrt() as f32
+        } else {
+            0.0
+        };
+        let peak_dbfs = if max_peak > 1e-6 {
+            20.0 * max_peak.log10()
+        } else {
+            -96.0
+        };
+        let rms_dbfs = if rms_lin > 1e-6 {
+            20.0 * rms_lin.log10()
+        } else {
+            -96.0
+        };
+        let integrated_lufs = measure_ebu_r128_lufs(&seg) as f32;
+        let true_peak_dbtp = measure_true_peak_dbtp(&seg) as f32;
+        let silences = detect_silence_regions(&seg, silence_threshold_db, silence_min_ms);
+
+        Ok(serde_json::json!({
+            "clip_id": clip.id,
+            "duration_ticks": clip.duration,
+            "duration_sec": (clip.duration as f64) / (TICKS_PER_SEC as f64),
+            "frames": n_frames,
+            "peak_dbfs": peak_dbfs,
+            "rms_dbfs": rms_dbfs,
+            "integrated_lufs": integrated_lufs,
+            "true_peak_dbtp": true_peak_dbtp,
+            "peaks_l": peaks_l,
+            "peaks_r": peaks_r,
+            "silences": silences,
+            "audio": clip.audio,
+        }))
+    }
+
+    /// Normalize a single clip's gain (preserving existing gain keyframes by shifting them!)
+    /// to either target Peak dBFS (`mode = "peak"`) or target EBU R128 LUFS (`mode = "lufs"`).
+    pub fn clip_audio_normalize(
+        &self,
+        clip_id: &str,
+        mode: &str,
+        target_db: f32,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let (clip, seg) = self.decode_clip_audio_48k(&doc, clip_id, true)?;
+        if seg.is_empty() {
+            return Ok(serde_json::json!({
+                "applied": false,
+                "delta_db": 0.0,
+                "message": "Clip enthält kein dekodierbares Audio."
+            }));
+        }
+
+        let current_level = if mode == "lufs" {
+            measure_ebu_r128_lufs(&seg) as f32
+        } else {
+            let max_p = seg.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+            if max_p > 1e-6 { 20.0 * max_p.log10() } else { -96.0 }
+        };
+
+        if current_level <= -65.0 {
+            return Ok(serde_json::json!({
+                "applied": false,
+                "delta_db": 0.0,
+                "message": "Audio-Pegel zu leise für Normalisierung (< -65 dB)."
+            }));
+        }
+
+        let delta_db = (target_db - current_level).clamp(-24.0, 24.0);
+        let mut aud = clip.audio.clone();
+        aud.gain_db = match aud.gain_db {
+            Animatable::Static(g) => Animatable::Static((g + delta_db).clamp(-60.0, 24.0)),
+            Animatable::Keyframed { mut keyframes } => {
+                for kf in &mut keyframes {
+                    kf.value = (kf.value + delta_db).clamp(-60.0, 24.0);
+                }
+                Animatable::Keyframed { keyframes }
+            }
+        };
+
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!("clip.audio_normalize {clip_id} ({mode} -> {target_db:.1})"),
+                ops: vec![IrOp::SetClipAudio {
+                    clip_id: clip_id.to_string(),
+                    audio: aud,
+                }],
+            },
+            false,
+        )?;
+
+        Ok(serde_json::json!({
+            "applied": true,
+            "mode": mode,
+            "before_db": current_level,
+            "target_db": target_db,
+            "delta_db": delta_db,
+            "message": format!("Clip normalisiert ({mode}): {current_level:.1} → {target_db:.1} ({delta_db:+.1} dB)")
+        }))
+    }
+
+    /// Automatically cut detected silence pauses inside a single clip using atomic RippleDelete ops
+    /// (with safety padding around speech so word edges remain clean).
+    pub fn clip_audio_remove_silences(
+        &self,
+        clip_id: &str,
+        threshold_db: f32,
+        min_duration_ms: u32,
+        pad_ms: u32,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let track_id = doc
+            .tracks
+            .iter()
+            .find(|t| t.clips.iter().any(|c| c.id == clip_id))
+            .map(|t| t.id.clone())
+            .ok_or_else(|| anyhow::anyhow!("clip '{clip_id}' not found"))?;
+        let (clip, seg) = self.decode_clip_audio_48k(&doc, clip_id, true)?;
+        let silences = detect_silence_regions(&seg, threshold_db, min_duration_ms);
+        let pad_ticks = (pad_ms.min(250) as i64) * TICKS_PER_MS;
+
+        let mut ranges: Vec<(Tick, Tick)> = Vec::new();
+        for s in &silences {
+            let cut_start = clip.timeline_start + s.start_ticks + pad_ticks;
+            let cut_end = clip.timeline_start + s.end_ticks - pad_ticks;
+            if cut_end - cut_start >= 80 * TICKS_PER_MS {
+                ranges.push((cut_start, cut_end));
+            }
+        }
+        if ranges.is_empty() {
+            return Ok(serde_json::json!({
+                "removed_count": 0,
+                "removed_ms": 0,
+                "message": "Keine ausreichend langen Stille-Pausen zum Entfernen gefunden."
+            }));
+        }
+
+        // Apply ripple deletes from back to front so earlier timeline coordinates stay valid!
+        ranges.sort_by(|a, b| b.0.cmp(&a.0));
+        let total_removed_ticks: Tick = ranges.iter().map(|(a, b)| b - a).sum();
+        let ops: Vec<IrOp> = ranges
+            .iter()
+            .map(|&(range_start, range_end)| IrOp::RippleDelete {
+                track_id: track_id.clone(),
+                range_start,
+                range_end,
+            })
+            .collect();
+
+        let removed_count = ops.len();
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!("clip.remove_silences {clip_id} ({removed_count} cuts)"),
+                ops,
+            },
+            false,
+        )?;
+
+        let removed_ms = total_removed_ticks / TICKS_PER_MS;
+        Ok(serde_json::json!({
+            "removed_count": removed_count,
+            "removed_ms": removed_ms,
+            "message": format!("{removed_count} Stille-Pausen entfernt ({:.2}s gekürzt, Undo-fähig)", removed_ms as f64 / 1000.0)
+        }))
     }
 
     /// Render the active timeline mix into stereo f32 and measure EBU R128 loudness & true peak.

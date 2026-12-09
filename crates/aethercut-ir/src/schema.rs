@@ -219,6 +219,88 @@ impl Default for AudioBusId {
     }
 }
 
+fn default_eq_mid_hz() -> f32 {
+    1200.0
+}
+fn default_comp_threshold() -> f32 {
+    -18.0
+}
+fn default_comp_ratio() -> f32 {
+    3.0
+}
+fn default_noise_gate_db() -> f32 {
+    -44.0
+}
+
+/// Non-destructive per-clip audio DSP chain evaluated at 48 kHz / 32-bit float.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ClipAudioDsp {
+    /// Butterworth high-pass filter cutoff in Hz (0.0 = off; typical voice: 80–120 Hz).
+    #[serde(default)]
+    pub hpf_hz: f32,
+    /// Low-shelf EQ gain in dB at 120 Hz (`-12.0..=+12.0`).
+    #[serde(default)]
+    pub eq_low_db: f32,
+    /// Mid peaking EQ center frequency in Hz (`200.0..=6000.0`).
+    #[serde(default = "default_eq_mid_hz")]
+    pub eq_mid_hz: f32,
+    /// Mid peaking EQ gain in dB (`-12.0..=+12.0`).
+    #[serde(default)]
+    pub eq_mid_db: f32,
+    /// High-shelf EQ gain in dB at 8000 Hz (`-12.0..=+12.0`).
+    #[serde(default)]
+    pub eq_high_db: f32,
+    /// Soft-knee RMS compressor enabled.
+    #[serde(default)]
+    pub comp_enabled: bool,
+    /// Compressor threshold in dBFS (`-40.0..=0.0`).
+    #[serde(default = "default_comp_threshold")]
+    pub comp_threshold_db: f32,
+    /// Compressor ratio (`1.0..=12.0`).
+    #[serde(default = "default_comp_ratio")]
+    pub comp_ratio: f32,
+    /// Zero-VRAM downward-expander / noise gate denoiser enabled.
+    #[serde(default)]
+    pub denoise_enabled: bool,
+    /// Noise gate threshold in dBFS (`-60.0..=-18.0`).
+    #[serde(default = "default_noise_gate_db")]
+    pub noise_gate_db: f32,
+    /// Split-band 6.5 kHz de-esser strength (`0.0..=1.0`).
+    #[serde(default)]
+    pub deesser_strength: f32,
+}
+
+impl Default for ClipAudioDsp {
+    fn default() -> Self {
+        Self {
+            hpf_hz: 0.0,
+            eq_low_db: 0.0,
+            eq_mid_hz: default_eq_mid_hz(),
+            eq_mid_db: 0.0,
+            eq_high_db: 0.0,
+            comp_enabled: false,
+            comp_threshold_db: default_comp_threshold(),
+            comp_ratio: default_comp_ratio(),
+            denoise_enabled: false,
+            noise_gate_db: default_noise_gate_db(),
+            deesser_strength: 0.0,
+        }
+    }
+}
+
+impl ClipAudioDsp {
+    /// Returns true when all DSP stages are neutral/disabled so mixer skips per-clip DSP buffer work.
+    pub fn is_bypassed(&self) -> bool {
+        self.hpf_hz < 20.0
+            && self.eq_low_db.abs() < 0.05
+            && self.eq_mid_db.abs() < 0.05
+            && self.eq_high_db.abs() < 0.05
+            && !self.comp_enabled
+            && !self.denoise_enabled
+            && self.deesser_strength < 0.01
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ClipAudioSpec {
     #[serde(default)]
@@ -227,6 +309,9 @@ pub struct ClipAudioSpec {
     pub muted: bool,
     #[serde(default)]
     pub gain_db: Animatable<f32>,
+    /// Constant-power stereo pan (`-1.0` = hard left, `0.0` = center, `+1.0` = hard right).
+    #[serde(default)]
+    pub pan: f32,
     /// J-Cut / L-Cut: independent audio start offset relative to `timeline_start` (negative = J-cut pre-roll).
     #[serde(default)]
     pub audio_in_offset_ticks: Tick,
@@ -242,6 +327,9 @@ pub struct ClipAudioSpec {
     /// Optional clock-drift compensation in parts-per-million (computed by VAD+GCC-PHAT+RANSAC).
     #[serde(default)]
     pub drift_ppm: f64,
+    /// Per-clip non-destructive audio DSP chain (HPF, 3-Band EQ, Compressor, Noise Gate, De-Esser).
+    #[serde(default)]
+    pub dsp: ClipAudioDsp,
 }
 
 fn default_cut_fade() -> Tick {
@@ -254,11 +342,13 @@ impl Default for ClipAudioSpec {
             bus: AudioBusId::Voice,
             muted: false,
             gain_db: Animatable::Static(0.0),
+            pan: 0.0,
             audio_in_offset_ticks: 0,
             audio_out_offset_ticks: 0,
             fade_in_ticks: default_cut_fade(),
             fade_out_ticks: default_cut_fade(),
             drift_ppm: 0.0,
+            dsp: ClipAudioDsp::default(),
         }
     }
 }

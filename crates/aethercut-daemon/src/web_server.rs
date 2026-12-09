@@ -13,8 +13,8 @@ use crate::admin_config::{
 use crate::ai_director;
 use aethercut_gpu::ColorGradeParams;
 use aethercut_ir::{
-    Animatable, AudioBusId, BlendMode, ClipAudioSpec, ColorBranch, FrameRate, TICKS_PER_MS, Tick,
-    TrackKind, TransitionKind, TransitionSpec,
+    Animatable, AudioBusId, BlendMode, ClipAudioDsp, ClipAudioSpec, ColorBranch, FrameRate,
+    Keyframe, SidechainDuckConfig, TICKS_PER_MS, Tick, TrackKind, TransitionKind, TransitionSpec,
 };
 use aethercut_keyer::{ChromaKeyParams, DiagViewMode};
 use aethercut_mcp::AetherEngine;
@@ -116,9 +116,15 @@ pub fn build_router(state: WebState, static_dist_dir: PathBuf) -> Router {
         .route("/api/project/open", post(api_project_open))
         .route("/api/project/save_as", post(api_project_save_as))
         .route("/api/clip/properties", post(api_clip_properties))
+        .route("/api/clip/keyframes", post(api_clip_keyframes))
+        .route("/api/clip/audio", post(api_clip_audio_editor))
         .route("/api/audio/mixer", get(api_audio_mixer))
         .route("/api/audio/bus", post(api_audio_bus))
+        .route("/api/audio/bus_ducking", post(api_audio_bus_ducking))
         .route("/api/audio/master", post(api_audio_master))
+        .route("/api/audio/clip_analyze", get(api_audio_clip_analyze))
+        .route("/api/audio/clip_normalize", post(api_audio_clip_normalize))
+        .route("/api/audio/clip_remove_silences", post(api_audio_clip_remove_silences))
         .route("/api/ai/status", get(api_ai_status))
         .route("/api/ai/chat", post(api_ai_chat))
         .route("/api/comments", get(api_list_comments).post(api_add_comment))
@@ -1918,6 +1924,264 @@ async fn api_audio_master(
     }
 }
 
+#[derive(Deserialize)]
+struct ClipKeyframesBody {
+    clip_id: String,
+    channel: String,
+    #[serde(default)]
+    keyframes: Vec<Keyframe<f32>>,
+    #[serde(default)]
+    static_value: Option<f32>,
+}
+
+async fn api_clip_keyframes(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ClipKeyframesBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let is_audio_ch = body.channel == "gain_db";
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || {
+        eng.clip_set_keyframes(&body.clip_id, &body.channel, body.keyframes, body.static_value)
+    })
+    .await
+    {
+        Ok(Ok(summary)) => {
+            if is_audio_ch {
+                *st.audio_mix_cache.lock().unwrap() = None;
+            }
+            Json(summary).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ClipAudioEditorBody {
+    clip_id: String,
+    #[serde(default)]
+    bus: Option<String>,
+    #[serde(default)]
+    muted: Option<bool>,
+    #[serde(default)]
+    pan: Option<f32>,
+    #[serde(default)]
+    static_gain_db: Option<f32>,
+    #[serde(default)]
+    fade_in_ms: Option<i64>,
+    #[serde(default)]
+    fade_out_ms: Option<i64>,
+    #[serde(default)]
+    j_cut_ms: Option<i64>,
+    #[serde(default)]
+    l_cut_ms: Option<i64>,
+    #[serde(default)]
+    dsp: Option<ClipAudioDsp>,
+}
+
+async fn api_clip_audio_editor(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ClipAudioEditorBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let bus = body.bus.as_deref().map(parse_audio_bus);
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || {
+        eng.clip_set_audio_editor(
+            &body.clip_id,
+            bus,
+            body.muted,
+            body.pan,
+            body.static_gain_db,
+            body.fade_in_ms,
+            body.fade_out_ms,
+            body.j_cut_ms,
+            body.l_cut_ms,
+            body.dsp,
+        )
+    })
+    .await
+    {
+        Ok(Ok(summary)) => {
+            *st.audio_mix_cache.lock().unwrap() = None;
+            Json(summary).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AudioBusDuckBody {
+    bus: String,
+    enabled: bool,
+    #[serde(default = "default_duck_src")]
+    source_bus: String,
+    #[serde(default = "default_duck_depth")]
+    depth_db: f32,
+    #[serde(default = "default_duck_lookahead")]
+    lookahead_ms: u32,
+}
+fn default_duck_src() -> String {
+    "voice".into()
+}
+fn default_duck_depth() -> f32 {
+    -14.0
+}
+fn default_duck_lookahead() -> u32 {
+    120
+}
+
+async fn api_audio_bus_ducking(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<AudioBusDuckBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let bus_id = parse_audio_bus(&body.bus);
+    let cfg = SidechainDuckConfig {
+        enabled: body.enabled,
+        source_bus: parse_audio_bus(&body.source_bus),
+        depth_db: body.depth_db.clamp(-36.0, 0.0),
+        lookahead_ms: body.lookahead_ms.clamp(0, 500),
+        attack_ms: 40,
+        release_ms: 250,
+    };
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.audio_set_bus_ducking(bus_id, Some(cfg))).await {
+        Ok(Ok(summary)) => {
+            *st.audio_mix_cache.lock().unwrap() = None;
+            Json(summary).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AudioClipAnalyzeQuery {
+    clip_id: String,
+    #[serde(default = "default_analyze_bins")]
+    bins: usize,
+    #[serde(default = "default_silence_thresh")]
+    threshold_db: f32,
+    #[serde(default = "default_silence_min_ms")]
+    min_ms: u32,
+}
+fn default_analyze_bins() -> usize {
+    240
+}
+fn default_silence_thresh() -> f32 {
+    -38.0
+}
+fn default_silence_min_ms() -> u32 {
+    350
+}
+
+async fn api_audio_clip_analyze(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<AudioClipAnalyzeQuery>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || {
+        eng.clip_audio_analyze(&q.clip_id, q.bins, q.threshold_db, q.min_ms)
+    })
+    .await
+    {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AudioClipNormalizeBody {
+    clip_id: String,
+    #[serde(default = "default_norm_mode")]
+    mode: String,
+    #[serde(default = "default_norm_target")]
+    target_db: f32,
+}
+fn default_norm_mode() -> String {
+    "lufs".into()
+}
+fn default_norm_target() -> f32 {
+    -16.0
+}
+
+async fn api_audio_clip_normalize(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<AudioClipNormalizeBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || {
+        eng.clip_audio_normalize(&body.clip_id, &body.mode, body.target_db)
+    })
+    .await
+    {
+        Ok(Ok(val)) => {
+            *st.audio_mix_cache.lock().unwrap() = None;
+            Json(val).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AudioClipSilenceBody {
+    clip_id: String,
+    #[serde(default = "default_silence_thresh")]
+    threshold_db: f32,
+    #[serde(default = "default_silence_min_ms")]
+    min_ms: u32,
+    #[serde(default = "default_silence_pad_ms")]
+    pad_ms: u32,
+}
+fn default_silence_pad_ms() -> u32 {
+    60
+}
+
+async fn api_audio_clip_remove_silences(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<AudioClipSilenceBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || {
+        eng.clip_audio_remove_silences(&body.clip_id, body.threshold_db, body.min_ms, body.pad_ms)
+    })
+    .await
+    {
+        Ok(Ok(val)) => {
+            *st.audio_mix_cache.lock().unwrap() = None;
+            Json(val).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 async fn api_ai_status(State(st): State<WebState>, headers: HeaderMap) -> Response {
     if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
         return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
@@ -2103,5 +2367,175 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp_proj);
         let _ = std::fs::remove_file(&tmp_copy);
+    }
+
+    #[test]
+    fn studio_v5_keyframes_and_audio_editor_roundtrip() {
+        use aethercut_ir::{AssetKind, AssetRecord, Interpolation, IrOp, IrTransaction, TICKS_PER_SEC};
+
+        let engine = Arc::new(AetherEngine::new(None).unwrap());
+        let added_v = engine.track_add(TrackKind::Video, Some("V1".into())).unwrap();
+        let vid = added_v["track_id"].as_str().unwrap().to_string();
+        let rev = engine.project_snapshot().revision_id;
+        engine
+            .project_apply_patch(
+                IrTransaction {
+                    base_revision_id: rev,
+                    reason: "add asset for v5 test".into(),
+                    ops: vec![IrOp::UpsertAsset {
+                        asset: AssetRecord {
+                            id: "a_v5".into(),
+                            path: "dummy.mp4".into(),
+                            sha256: "v5".into(),
+                            kind: AssetKind::Video,
+                            color_branch: ColorBranch::Camera,
+                            duration_ticks: 4 * TICKS_PER_SEC,
+                            width: Some(1920),
+                            height: Some(1080),
+                            fps: None,
+                            is_vfr: false,
+                            audio_sample_rate: Some(48_000),
+                            audio_channels: Some(2),
+                        },
+                    }],
+                },
+                false,
+            )
+            .unwrap();
+        engine.timeline_place_asset(&vid, "a_v5", 0, None).unwrap();
+        let clip_id = engine.project_snapshot().tracks[0].clips[0].id.clone();
+
+        // 1. Set Bezier keyframes on pos_x and Spring keyframes on scale_x
+        engine
+            .clip_set_keyframes(
+                &clip_id,
+                "pos_x",
+                vec![
+                    Keyframe {
+                        tick: 0,
+                        value: -200.0,
+                        interpolation: Interpolation::CubicBezier {
+                            x1: 0.42,
+                            y1: 0.0,
+                            x2: 0.58,
+                            y2: 1.0,
+                        },
+                    },
+                    Keyframe {
+                        tick: 2 * TICKS_PER_SEC,
+                        value: 100.0,
+                        interpolation: Interpolation::Linear,
+                    },
+                ],
+                None,
+            )
+            .unwrap();
+        engine
+            .clip_set_keyframes(
+                &clip_id,
+                "scale_x",
+                vec![
+                    Keyframe {
+                        tick: 0,
+                        value: 1.0,
+                        interpolation: Interpolation::Spring {
+                            mass: 1.0,
+                            stiffness: 180.0,
+                            damping: 12.0,
+                        },
+                    },
+                    Keyframe {
+                        tick: 2 * TICKS_PER_SEC,
+                        value: 1.35,
+                        interpolation: Interpolation::Linear,
+                    },
+                ],
+                None,
+            )
+            .unwrap();
+        // Also keyframe audio gain_db
+        engine
+            .clip_set_keyframes(
+                &clip_id,
+                "gain_db",
+                vec![
+                    Keyframe {
+                        tick: 0,
+                        value: 0.0,
+                        interpolation: Interpolation::Linear,
+                    },
+                    Keyframe {
+                        tick: TICKS_PER_SEC,
+                        value: -12.0,
+                        interpolation: Interpolation::Linear,
+                    },
+                ],
+                None,
+            )
+            .unwrap();
+
+        let snap = engine.project_snapshot();
+        let c = &snap.tracks[0].clips[0];
+        assert!((c.transform.position.evaluate(0)[0] - (-200.0)).abs() < 1e-3);
+        assert!((c.transform.position.evaluate(TICKS_PER_SEC)[0] - (-50.0)).abs() < 1.0);
+        assert!(c.transform.scale.evaluate(TICKS_PER_SEC / 4)[0] > 1.35);
+        assert!((c.audio.gain_db.evaluate(TICKS_PER_SEC / 2) - (-6.0)).abs() < 0.1);
+
+        // 2. Update audio editor DSP + Pan + Bus Ducking without destroying gain_db keyframes
+        engine
+            .clip_set_audio_editor(
+                &clip_id,
+                Some(AudioBusId::Voice),
+                Some(false),
+                Some(-0.35),
+                None,
+                Some(120),
+                Some(250),
+                None,
+                Some(300),
+                Some(ClipAudioDsp {
+                    hpf_hz: 90.0,
+                    eq_low_db: -2.0,
+                    eq_mid_hz: 2400.0,
+                    eq_mid_db: 3.0,
+                    eq_high_db: 1.5,
+                    comp_enabled: true,
+                    comp_threshold_db: -18.0,
+                    comp_ratio: 3.5,
+                    denoise_enabled: true,
+                    noise_gate_db: -42.0,
+                    deesser_strength: 0.4,
+                }),
+            )
+            .unwrap();
+        engine
+            .audio_set_bus_ducking(
+                AudioBusId::Music,
+                Some(SidechainDuckConfig {
+                    enabled: true,
+                    source_bus: AudioBusId::Voice,
+                    depth_db: -15.0,
+                    lookahead_ms: 120,
+                    attack_ms: 40,
+                    release_ms: 250,
+                }),
+            )
+            .unwrap();
+
+        let snap2 = engine.project_snapshot();
+        let c2 = &snap2.tracks[0].clips[0];
+        assert!((c2.audio.pan - (-0.35)).abs() < 1e-4);
+        assert_eq!(c2.audio.dsp.hpf_hz, 90.0);
+        assert!(c2.audio.dsp.comp_enabled);
+        // Gain keyframes still intact!
+        assert!((c2.audio.gain_db.evaluate(TICKS_PER_SEC / 2) - (-6.0)).abs() < 0.1);
+        assert_eq!(
+            snap2.audio_buses[&AudioBusId::Music]
+                .sidechain_duck
+                .as_ref()
+                .unwrap()
+                .depth_db,
+            -15.0
+        );
     }
 }
