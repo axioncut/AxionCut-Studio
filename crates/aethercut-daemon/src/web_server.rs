@@ -11,6 +11,7 @@ use crate::admin_config::{
     self, AdminConfig, AiModelProfile, KEEP_SECRET_SENTINEL,
 };
 use crate::ai_director;
+use crate::recent_projects::{self, RecentProjectsData};
 use aethercut_gpu::ColorGradeParams;
 use aethercut_ir::{
     Animatable, AudioBusId, BlendMode, ClipAudioDsp, ClipAudioSpec, ColorBranch, FrameRate,
@@ -44,6 +45,8 @@ pub struct WebState {
     pub audio_mix_cache: Arc<Mutex<Option<(u64, f32, Vec<u8>)>>>,
     pub admin_config: Arc<Mutex<AdminConfig>>,
     pub admin_config_path: PathBuf,
+    pub recent_projects: Arc<Mutex<RecentProjectsData>>,
+    pub recent_projects_path: PathBuf,
 }
 
 impl WebState {
@@ -51,6 +54,12 @@ impl WebState {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let admin_config_path = PathBuf::from("aethercut.admin.json");
         let admin_config = admin_config::load_or_default(&admin_config_path);
+        let recent_projects_path = PathBuf::from("aethercut.recent.json");
+        let mut recent_data = recent_projects::load_recent(&recent_projects_path);
+        if let Some(p) = engine.project_path() {
+            let doc = engine.project_snapshot();
+            recent_projects::record_project(&recent_projects_path, &mut recent_data, &doc, &p);
+        }
         Self {
             engine,
             session_token: token,
@@ -60,6 +69,16 @@ impl WebState {
             audio_mix_cache: Arc::new(Mutex::new(None)),
             admin_config: Arc::new(Mutex::new(admin_config)),
             admin_config_path,
+            recent_projects: Arc::new(Mutex::new(recent_data)),
+            recent_projects_path,
+        }
+    }
+
+    pub fn record_active_project_recent(&self) {
+        if let Some(p) = self.engine.project_path() {
+            let doc = self.engine.project_snapshot();
+            let mut guard = self.recent_projects.lock().unwrap();
+            recent_projects::record_project(&self.recent_projects_path, &mut guard, &doc, &p);
         }
     }
 
@@ -114,7 +133,17 @@ pub fn build_router(state: WebState, static_dist_dir: PathBuf) -> Router {
         .route("/api/project/list", get(api_project_list))
         .route("/api/project/new", post(api_project_new))
         .route("/api/project/open", post(api_project_open))
+        .route("/api/project/save", post(api_project_save))
         .route("/api/project/save_as", post(api_project_save_as))
+        .route("/api/project/browse_open", post(api_project_browse_open))
+        .route("/api/project/browse_save", post(api_project_browse_save))
+        .route("/api/project/duplicate", post(api_project_duplicate))
+        .route("/api/project/rename", post(api_project_rename))
+        .route("/api/project/pin", post(api_project_pin))
+        .route("/api/project/remove_recent", post(api_project_remove_recent))
+        .route("/api/project/delete_file", post(api_project_delete_file))
+        .route("/api/project/reveal", post(api_project_reveal))
+        .route("/api/project/archive", post(api_project_archive))
         .route("/api/clip/properties", post(api_clip_properties))
         .route("/api/clip/keyframes", post(api_clip_keyframes))
         .route("/api/clip/audio", post(api_clip_audio_editor))
@@ -1533,73 +1562,111 @@ async fn api_project_list(State(st): State<WebState>, headers: HeaderMap) -> Res
     if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
         return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
     }
-    let current_path = st
+    st.record_active_project_recent();
+
+    let doc = st.engine.project_snapshot();
+    let current_path_norm = st
         .engine
         .project_path()
-        .map(|p| p.to_string_lossy().into_owned());
+        .map(|p| recent_projects::normalize_path_string(&p));
+    let current_lower = current_path_norm.as_deref().map(|s| s.to_lowercase());
     let broadcast = st.admin_config.lock().unwrap().broadcast.clone();
 
-    let mut found: Vec<serde_json::Value> = Vec::new();
-    let mut scan_dirs: Vec<PathBuf> = vec![PathBuf::from("demo_output"), PathBuf::from("projects")];
+    let clip_count: usize = doc.tracks.iter().map(|t| t.clips.len()).sum();
+    let duration_sec = (doc.total_duration_ticks() as f64) / (aethercut_ir::TICKS_PER_SEC as f64);
+    let current_info = json!({
+        "name": doc.name,
+        "path": current_path_norm,
+        "revision_id": doc.revision_id,
+        "width": doc.canvas.width,
+        "height": doc.canvas.height,
+        "fps_num": doc.canvas.fps.num,
+        "fps_den": doc.canvas.fps.den,
+        "duration_sec": duration_sec,
+        "track_count": doc.tracks.len(),
+        "clip_count": clip_count,
+        "asset_count": doc.assets.len(),
+        "exists": current_path_norm.as_deref().is_some_and(|p| std::path::Path::new(p).exists()),
+    });
+
+    // 1. Persisted recent projects (excluding currently active one; pinned first, then newest)
+    let recent_snapshot = st.recent_projects.lock().unwrap().clone();
+    let mut seen_paths = std::collections::HashSet::new();
+    if let Some(ref cl) = current_lower {
+        seen_paths.insert(cl.clone());
+    }
+
+    let mut recent_previous: Vec<recent_projects::InspectedProjectInfo> = Vec::new();
+    for entry in &recent_snapshot.entries {
+        let lower = entry.path.to_lowercase();
+        if !seen_paths.insert(lower) {
+            continue;
+        }
+        recent_previous.push(recent_projects::enrich_recent_entry(entry));
+    }
+    recent_previous.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.last_opened_unix.cmp(&a.last_opened_unix))
+    });
+
+    // 2. Auto-discover additional project JSON files on disk (projects/, demo_output/, current dir)
+    let mut scan_dirs: Vec<PathBuf> = vec![PathBuf::from("projects"), PathBuf::from("demo_output")];
     if let Some(dir) = st.engine.project_dir() {
         if !scan_dirs.contains(&dir) {
             scan_dirs.insert(0, dir);
         }
     }
-    let mut seen_paths = std::collections::HashSet::new();
-    if let Some(ref cur) = current_path {
-        if std::path::Path::new(cur).exists() {
-            seen_paths.insert(cur.to_lowercase());
-            let doc = st.engine.project_snapshot();
-            found.push(json!({
-                "name": doc.name,
-                "path": cur,
-                "current": true,
-            }));
-        }
-    }
+    let mut discovered: Vec<recent_projects::InspectedProjectInfo> = Vec::new();
     for dir in scan_dirs {
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for ent in entries.flatten() {
                 let p = ent.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                    let fname = p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or_default()
-                        .to_lowercase();
-                    if fname.contains("admin") || fname.contains("package") || fname.contains("tsconfig") {
-                        continue;
-                    }
-                    let abs = std::fs::canonicalize(&p).unwrap_or(p);
-                    let path_str = abs.to_string_lossy().trim_start_matches(r"\\?\").to_string();
-                    if seen_paths.insert(path_str.to_lowercase()) {
-                        let name = std::fs::read_to_string(&abs)
-                            .ok()
-                            .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
-                            .and_then(|v| {
-                                if v.get("schema_version").is_some() && v.get("tracks").is_some() {
-                                    v.get("name").and_then(|n| n.as_str()).map(|s| s.to_string())
-                                } else {
-                                    None
-                                }
-                            });
-                        if let Some(proj_name) = name {
-                            found.push(json!({
-                                "name": proj_name,
-                                "path": path_str,
-                                "current": current_path.as_deref() == Some(path_str.as_str()),
-                            }));
-                        }
-                    }
+                if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let fname = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_lowercase();
+                if fname.contains("admin")
+                    || fname.contains("recent")
+                    || fname.contains("package")
+                    || fname.contains("tsconfig")
+                {
+                    continue;
+                }
+                let norm = recent_projects::normalize_path_string(&p);
+                if !seen_paths.insert(norm.to_lowercase()) {
+                    continue;
+                }
+                if let Some(info) = recent_projects::inspect_project_file(&p, false, 0) {
+                    discovered.push(info);
                 }
             }
         }
     }
+    discovered.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix));
+
+    // Legacy combined list for backwards compatibility
+    let mut projects_compat: Vec<serde_json::Value> = Vec::new();
+    if let Some(ref cur) = current_path_norm {
+        projects_compat.push(json!({ "name": doc.name, "path": cur, "current": true }));
+    }
+    for r in &recent_previous {
+        projects_compat.push(json!({ "name": r.name, "path": r.path, "current": false }));
+    }
+    for d in &discovered {
+        projects_compat.push(json!({ "name": d.name, "path": d.path, "current": false }));
+    }
 
     Json(json!({
-        "current_path": current_path,
-        "projects": found,
+        "current_path": current_path_norm,
+        "current": current_info,
+        "recent_previous": recent_previous,
+        "discovered": discovered,
+        "projects": projects_compat,
         "defaults": {
             "fps": broadcast.default_fps,
             "target_lufs": broadcast.target_lufs,
@@ -1678,6 +1745,7 @@ async fn api_project_new(
             st.thumb_cache.lock().unwrap().clear();
             st.waveform_cache.lock().unwrap().clear();
             *st.audio_mix_cache.lock().unwrap() = None;
+            st.record_active_project_recent();
             Json(summary).into_response()
         }
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -1712,7 +1780,23 @@ async fn api_project_open(
             st.thumb_cache.lock().unwrap().clear();
             st.waveform_cache.lock().unwrap().clear();
             *st.audio_mix_cache.lock().unwrap() = None;
+            st.record_active_project_recent();
             Json(summary).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_project_save(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.project_save_current()).await {
+        Ok(Ok(val)) => {
+            st.record_active_project_recent();
+            Json(val).into_response()
         }
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -1734,6 +1818,268 @@ async fn api_project_save_as(
     let p = PathBuf::from(raw);
     let eng = st.engine.clone();
     match tokio::task::spawn_blocking(move || eng.project_save_as(p)).await {
+        Ok(Ok(val)) => {
+            st.record_active_project_recent();
+            Json(val).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct BrowseOpenBody {
+    #[serde(default)]
+    auto_open: bool,
+}
+
+async fn api_project_browse_open(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    body: Option<Json<BrowseOpenBody>>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let auto_open = body.map(|b| b.auto_open).unwrap_or(false);
+    let init_dir = st.engine.project_dir().or_else(|| {
+        let p = PathBuf::from("projects");
+        if p.is_dir() { Some(p) } else { std::env::current_dir().ok() }
+    });
+
+    let picked = tokio::task::spawn_blocking(move || {
+        recent_projects::open_native_project_dialog(init_dir.as_deref())
+    })
+    .await;
+
+    let chosen = match picked {
+        Ok(Ok(Some(p))) => p,
+        Ok(Ok(None)) => {
+            return Json(json!({ "cancelled": true, "path": null, "opened": false })).into_response();
+        }
+        Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    let norm = recent_projects::normalize_path_string(&chosen);
+    if !auto_open {
+        return Json(json!({ "cancelled": false, "path": norm, "opened": false })).into_response();
+    }
+
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.project_open(chosen)).await {
+        Ok(Ok(summary)) => {
+            st.thumb_cache.lock().unwrap().clear();
+            st.waveform_cache.lock().unwrap().clear();
+            *st.audio_mix_cache.lock().unwrap() = None;
+            st.record_active_project_recent();
+            Json(json!({
+                "cancelled": false,
+                "path": norm,
+                "opened": true,
+                "name": summary["name"],
+                "summary": summary,
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct BrowseSaveBody {
+    #[serde(default)]
+    default_name: Option<String>,
+}
+
+async fn api_project_browse_save(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    body: Option<Json<BrowseSaveBody>>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let default_name = body
+        .and_then(|Json(b)| b.default_name)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let snap = st.engine.project_snapshot();
+            let safe: String = snap
+                .name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+                .collect();
+            Some(format!("{safe}.aethercut.json"))
+        });
+    let init_dir = st.engine.project_dir().or_else(|| {
+        let p = PathBuf::from("projects");
+        let _ = std::fs::create_dir_all(&p);
+        Some(p)
+    });
+
+    match tokio::task::spawn_blocking(move || {
+        recent_projects::save_native_project_dialog(init_dir.as_deref(), default_name.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(Some(p))) => {
+            Json(json!({ "cancelled": false, "path": recent_projects::normalize_path_string(&p) }))
+                .into_response()
+        }
+        Ok(Ok(None)) => Json(json!({ "cancelled": true, "path": null })).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ProjectDuplicateBody {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn api_project_duplicate(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    body: Option<Json<ProjectDuplicateBody>>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let name = body.and_then(|Json(b)| b.name);
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.project_duplicate(name.as_deref())).await {
+        Ok(Ok(val)) => {
+            if let Some(p_str) = val["path"].as_str() {
+                let p = PathBuf::from(p_str);
+                if let Ok(doc) = aethercut_ir::load_project(&p) {
+                    let mut guard = st.recent_projects.lock().unwrap();
+                    recent_projects::record_project(&st.recent_projects_path, &mut guard, &doc, &p);
+                }
+            }
+            Json(val).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProjectRenameBody {
+    name: String,
+}
+
+async fn api_project_rename(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ProjectRenameBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.project_rename(&body.name)).await {
+        Ok(Ok(summary)) => {
+            st.record_active_project_recent();
+            Json(summary).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProjectPinBody {
+    path: String,
+    pinned: bool,
+}
+
+async fn api_project_pin(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ProjectPinBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let mut guard = st.recent_projects.lock().unwrap();
+    let ok = recent_projects::set_pinned(&st.recent_projects_path, &mut guard, &body.path, body.pinned);
+    Json(json!({ "ok": ok, "pinned": body.pinned })).into_response()
+}
+
+async fn api_project_remove_recent(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ProjectPathBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let mut guard = st.recent_projects.lock().unwrap();
+    let removed = recent_projects::remove_recent(&st.recent_projects_path, &mut guard, &body.path);
+    Json(json!({ "removed": removed })).into_response()
+}
+
+async fn api_project_delete_file(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ProjectPathBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let target = PathBuf::from(body.path.trim());
+    let target_norm = recent_projects::normalize_path_string(&target);
+    if let Some(cur) = st.engine.project_path() {
+        if recent_projects::normalize_path_string(&cur).eq_ignore_ascii_case(&target_norm) {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Das aktuell geöffnete Projekt kann nicht gelöscht werden.",
+            )
+                .into_response();
+        }
+    }
+    if target.exists() {
+        // Safety: only delete verified AetherCut project JSON files
+        if recent_projects::inspect_project_file(&target, false, 0).is_none() {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Sicherheitsabbruch: Datei ist keine gültige AetherCut-Projektdatei.",
+            )
+                .into_response();
+        }
+        if let Err(e) = std::fs::remove_file(&target) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        }
+    }
+    let mut guard = st.recent_projects.lock().unwrap();
+    recent_projects::remove_recent(&st.recent_projects_path, &mut guard, &target_norm);
+    Json(json!({ "deleted": true, "path": target_norm })).into_response()
+}
+
+async fn api_project_reveal(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ProjectPathBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let p = PathBuf::from(body.path.trim());
+    match recent_projects::reveal_in_explorer(&p) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn api_project_archive(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.project_create_backup_archive()).await {
         Ok(Ok(val)) => Json(val).into_response(),
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),

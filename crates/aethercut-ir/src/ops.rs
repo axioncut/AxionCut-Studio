@@ -147,6 +147,9 @@ pub enum IrOp {
     AddMarker {
         marker: Marker,
     },
+    RenameProject {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -643,6 +646,16 @@ pub fn apply_op(doc: &mut ProjectDocument, op: IrOp) -> Result<(), IrError> {
             }
             doc.markers.push(marker);
             doc.markers.sort_by_key(|m| m.tick);
+            Ok(())
+        }
+        IrOp::RenameProject { name } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(IrError::InvalidRange(
+                    "project name cannot be empty".into(),
+                ));
+            }
+            doc.name = trimmed.to_string();
             Ok(())
         }
     }

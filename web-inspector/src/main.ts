@@ -3803,6 +3803,16 @@ for (const btnId of ["btn-open-audio-editor", "btn-tl-audio-editor", "btn-fl-ope
 }
 
 window.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "S")) {
+    e.preventDefault();
+    void studioV4.quickSaveProject();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && (e.key === "o" || e.key === "O")) {
+    e.preventDefault();
+    void studioV4.openProjectModal();
+    return;
+  }
   if (e.shiftKey && (e.key === "A" || e.key === "a")) {
     const tag = (e.target as HTMLElement | null)?.tagName ?? "";
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;

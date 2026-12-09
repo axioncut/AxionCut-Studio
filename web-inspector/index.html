@@ -883,25 +883,63 @@
     </div>
   </section>
 
-  <!-- PROJECT MANAGER MODAL (STUDIO UI V4) -->
+  <!-- PROJECT MANAGER MODAL (STUDIO UI V5.2 — RECENT 3+, NATIVE WINDOWS FILE DIALOGS, DUPLICATE/RENAME/BACKUP) -->
   <div id="project-modal" class="studio-modal-backdrop hidden">
-    <div class="studio-modal">
+    <div class="studio-modal pm-modal-lg">
       <div class="studio-modal-hdr">
         <div>
           <h3>Projekt-Manager</h3>
           <span id="pm-defaults-note" class="micro-lbl">Admin-Defaults werden geladen…</span>
         </div>
-        <button id="btn-proj-modal-close" class="icon-btn" title="Schließen">✕</button>
+        <div class="pm-hdr-actions">
+          <button id="btn-pm-quick-save" class="studio-btn" title="Aktives Projekt sofort speichern (Ctrl+S)">💾 Speichern</button>
+          <button id="btn-pm-browse-open" class="studio-btn accent" title="Windows-Dateimanager öffnen und Projektdatei laden">📂 Projektdatei öffnen…</button>
+          <button id="btn-proj-modal-close" class="icon-btn" title="Schließen (Esc)">✕</button>
+        </div>
       </div>
-      <div class="studio-modal-body">
+
+      <!-- ACTIVE PROJECT SUMMARY & QUICK ACTIONS BAR -->
+      <div class="pm-active-banner" id="pm-active-banner">
+        <div class="pm-active-main">
+          <div class="pm-active-title-row">
+            <span class="pm-badge">AKTIV</span>
+            <input type="text" id="pm-active-name" class="studio-text-input pm-rename-input" value="" title="Projektname bearbeiten und Umbenennen klicken" />
+            <button id="btn-pm-rename" class="mini-btn" title="Aktives Projekt umbenennen &amp; speichern">Umbenennen</button>
+          </div>
+          <div id="pm-active-meta" class="pm-meta-pills"></div>
+          <div id="pm-active-path" class="pm-proj-path mono">--</div>
+        </div>
+        <div class="pm-active-btns">
+          <button id="btn-pm-duplicate" class="mini-btn" title="Sichere Arbeitskopie dieses Projekts erstellen">📋 Duplizieren</button>
+          <button id="btn-pm-archive" class="mini-btn" title="Portables Backup-Archiv (Projekt + Assets + Lockfile) erzeugen">📦 Backup-Archiv</button>
+          <button id="btn-pm-reveal-active" class="mini-btn" title="Projektdatei im Windows Explorer anzeigen">📁 Explorer</button>
+        </div>
+      </div>
+
+      <div class="studio-modal-body pm-modal-body-lg">
+        <!-- LEFT COLUMN: RECENT 3+ PREVIOUS PROJECTS & DISCOVERED PROJECTS -->
         <div class="pm-col">
-          <div class="insp-section-hdr"><span>PROJEKT ÖFFNEN</span></div>
-          <div id="pm-projects-list" class="pm-projects-list"></div>
+          <div class="insp-section-hdr">
+            <span>ZULETZT GEÖFFNET (LETZTE 3+ PROJEKTE)</span>
+            <input type="search" id="pm-search" class="studio-text-input pm-search-input" placeholder="Filtern…" />
+          </div>
+          <div id="pm-recent-list" class="pm-projects-list"></div>
+
+          <div class="insp-section-hdr" style="margin-top:8px">
+            <span>WEITERE PROJEKTE AUF FESTPLATTE</span>
+            <span id="pm-discovered-count" class="micro-lbl">0</span>
+          </div>
+          <div id="pm-projects-list" class="pm-projects-list pm-discovered-list"></div>
+
+          <div class="insp-section-hdr" style="margin-top:8px"><span>PROJEKTDATEI ÖFFNEN (DATEIMANAGER / PFAD)</span></div>
           <div class="pm-inline-form">
-            <input type="text" id="pm-open-path" class="studio-text-input" placeholder="Pfad zu beliebiger .json Projektdatei…" />
-            <button id="btn-pm-open" class="studio-btn">Öffnen</button>
+            <input type="text" id="pm-open-path" class="studio-text-input" placeholder="Pfad eingeben oder links „Durchsuchen…“ wählen" />
+            <button id="btn-pm-open-browse-inline" class="studio-btn" title="Windows-Dateimanager öffnen">📂 Durchsuchen…</button>
+            <button id="btn-pm-open" class="studio-btn accent" title="Eingegebenen Pfad öffnen (oder Dateimanager öffnen wenn leer)">Öffnen</button>
           </div>
         </div>
+
+        <!-- RIGHT COLUMN: CREATE NEW PROJECT & SAVE AS -->
         <div class="pm-col">
           <div class="insp-section-hdr"><span>NEUES PROJEKT ERSTELLEN</span></div>
           <div class="pm-form">
@@ -911,23 +949,34 @@
             <select id="pm-new-preset" class="studio-select full">
               <option value="1920x1080x30" selected>Full HD 1080p · 30 fps (YouTube / Erklärvideo)</option>
               <option value="1920x1080x24">Full HD 1080p · 24 fps (Kino / Zeitraffer)</option>
+              <option value="1920x1080x60">Full HD 1080p · 60 fps (Screencast / Flüssig)</option>
+              <option value="1080x1920x30">Hochformat 9:16 (1080×1920) · 30 fps (Reels / Shorts)</option>
+              <option value="1080x1080x30">Quadrat 1:1 (1080×1080) · 30 fps (Social Feed)</option>
               <option value="1280x720x24">HD 720p · 24 fps (Schnell / Kompakt)</option>
               <option value="3840x2160x30">4K UHD 2160p · 30 fps (Master)</option>
             </select>
-            <label class="t-lbl">Speicherpfad (optional)</label>
-            <input type="text" id="pm-new-path" class="studio-text-input" placeholder="projects/mein_projekt.aethercut.json" />
+            <label class="t-lbl">Speicherort (optional)</label>
+            <div class="pm-inline-form">
+              <input type="text" id="pm-new-path" class="studio-text-input" placeholder="projects/mein_projekt.aethercut.json" />
+              <button id="btn-pm-new-browse" class="studio-btn" title="Speicherort im Windows-Dateimanager wählen">📂</button>
+            </div>
             <button id="btn-pm-create" class="studio-btn accent full-btn">Neues Projekt anlegen</button>
           </div>
 
           <div class="insp-section-hdr" style="margin-top:14px"><span>SPEICHERN UNTER</span></div>
           <div class="pm-inline-form">
-            <input type="text" id="pm-save-path" class="studio-text-input" placeholder="projects/kopie.aethercut.json" />
-            <button id="btn-pm-save-as" class="studio-btn">Speichern</button>
+            <input type="text" id="pm-save-path" class="studio-text-input" placeholder="Zielpfad wählen…" />
+            <button id="btn-pm-save-browse" class="studio-btn" title="Zielort im Windows-Dateimanager wählen">📂</button>
+            <button id="btn-pm-save-as" class="studio-btn accent">Speichern</button>
+          </div>
+          <div class="micro-status" style="margin-top:6px">
+            Tipp: Mit <strong>Ctrl+S</strong> speicherst du jederzeit sofort · <strong>Ctrl+O</strong> öffnet den Projekt-Manager.
           </div>
         </div>
       </div>
       <div class="studio-modal-ftr">
         <span id="pm-status" class="micro-status">Bereit</span>
+        <span class="micro-lbl">Atomare JSON-Speicherung · Verlauf in aethercut.recent.json</span>
       </div>
     </div>
   </div>

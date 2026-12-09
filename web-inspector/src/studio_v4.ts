@@ -46,6 +46,7 @@ export interface StudioV4Callbacks {
 export interface StudioV4Controller {
   openProjectModal: () => Promise<void>;
   closeProjectModal: () => void;
+  quickSaveProject: () => Promise<void>;
   syncSelectedClip: (clip: V4ClipLike | null) => void;
   refreshFairlight: () => Promise<void>;
   refreshAiStatus: () => Promise<void>;
@@ -53,8 +54,41 @@ export interface StudioV4Controller {
 
 const TICKS_PER_MS = 7_056_000;
 
+interface InspectedProj {
+  name: string;
+  path: string;
+  exists: boolean;
+  pinned: boolean;
+  last_opened_unix: number;
+  modified_unix: number;
+  file_size_bytes: number;
+  width: number;
+  height: number;
+  fps_num: number;
+  fps_den: number;
+  duration_sec: number;
+  track_count: number;
+  clip_count: number;
+}
+
 interface ProjectListResp {
   current_path: string | null;
+  current?: {
+    name: string;
+    path: string | null;
+    revision_id: number;
+    width: number;
+    height: number;
+    fps_num: number;
+    fps_den: number;
+    duration_sec: number;
+    track_count: number;
+    clip_count: number;
+    asset_count: number;
+    exists: boolean;
+  };
+  recent_previous?: InspectedProj[];
+  discovered?: InspectedProj[];
   projects: Array<{ name: string; path: string; current: boolean }>;
   defaults: { fps: number; target_lufs: number; output_colorspace: string };
 }
@@ -124,12 +158,29 @@ function readGainDb(val: unknown): number {
 
 export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
   // =========================================================================
-  // 1. PROJEKT-MANAGER MODAL
+  // 1. PROJEKT-MANAGER MODAL (LETZTE 3+, NATIVER WINDOWS-DATEIDIALOG, BACKUP)
   // =========================================================================
   const modal = document.getElementById("project-modal") as HTMLElement;
   const btnOpenModal = document.getElementById("btn-project-manager") as HTMLButtonElement;
   const btnCloseModal = document.getElementById("btn-proj-modal-close") as HTMLButtonElement;
+  const btnQuickSave = document.getElementById("btn-pm-quick-save") as HTMLButtonElement;
+  const btnBrowseOpenTop = document.getElementById("btn-pm-browse-open") as HTMLButtonElement;
+  const btnBrowseOpenInline = document.getElementById("btn-pm-open-browse-inline") as HTMLButtonElement;
+  const btnNewBrowse = document.getElementById("btn-pm-new-browse") as HTMLButtonElement;
+  const btnSaveBrowse = document.getElementById("btn-pm-save-browse") as HTMLButtonElement;
+
+  const pmActiveName = document.getElementById("pm-active-name") as HTMLInputElement;
+  const btnPmRename = document.getElementById("btn-pm-rename") as HTMLButtonElement;
+  const pmActiveMeta = document.getElementById("pm-active-meta") as HTMLElement;
+  const pmActivePath = document.getElementById("pm-active-path") as HTMLElement;
+  const btnPmDuplicate = document.getElementById("btn-pm-duplicate") as HTMLButtonElement;
+  const btnPmArchive = document.getElementById("btn-pm-archive") as HTMLButtonElement;
+  const btnPmRevealActive = document.getElementById("btn-pm-reveal-active") as HTMLButtonElement;
+
+  const pmSearch = document.getElementById("pm-search") as HTMLInputElement;
+  const pmRecentListEl = document.getElementById("pm-recent-list") as HTMLElement;
   const projListEl = document.getElementById("pm-projects-list") as HTMLElement;
+  const pmDiscoveredCount = document.getElementById("pm-discovered-count") as HTMLElement;
   const pmOpenPath = document.getElementById("pm-open-path") as HTMLInputElement;
   const btnPmOpen = document.getElementById("btn-pm-open") as HTMLButtonElement;
   const pmNewName = document.getElementById("pm-new-name") as HTMLInputElement;
@@ -141,38 +192,185 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
   const pmDefaultsNote = document.getElementById("pm-defaults-note") as HTMLElement;
   const pmStatusEl = document.getElementById("pm-status") as HTMLElement;
 
+  let cachedListData: ProjectListResp | null = null;
+  let activeProjectPath: string | null = null;
+
   function setPmStatus(msg: string, isErr = false) {
     pmStatusEl.textContent = msg;
     pmStatusEl.classList.toggle("err", isErr);
   }
 
+  function formatRelTime(unixSec: number): string {
+    if (!unixSec) return "--";
+    const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
+    if (diff < 60) return "gerade eben";
+    if (diff < 3600) return `vor ${Math.floor(diff / 60)} Min.`;
+    if (diff < 86400) return `vor ${Math.floor(diff / 3600)} Std.`;
+    const d = new Date(unixSec * 1000);
+    return d.toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit", year: "2-digit" });
+  }
+
+  function formatBytes(b: number): string {
+    if (!b) return "--";
+    if (b < 1024) return `${b} B`;
+    if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function buildProjectCard(p: InspectedProj, isRecentSlot: boolean, slotRank?: number): HTMLElement {
+    const fps = p.fps_den > 0 ? p.fps_num / p.fps_den : 30;
+    const row = document.createElement("div");
+    row.className = `pm-proj-row ${p.pinned ? "pinned" : ""} ${!p.exists ? "missing" : ""}`;
+    const rankBadge =
+      isRecentSlot && slotRank !== undefined && slotRank < 3
+        ? `<span class="pm-rank-badge">#${slotRank + 1}</span>`
+        : "";
+    const missingBadge = !p.exists ? `<span class="pm-missing-badge">DATEI FEHLT</span>` : "";
+
+    row.innerHTML = `
+      <div class="pm-proj-info">
+        <div class="pm-proj-name">
+          ${rankBadge}
+          <button class="pm-star-btn ${p.pinned ? "active" : ""}" title="${p.pinned ? "Favorit lösen" : "Als Favorit anpinnen"}">${p.pinned ? "★" : "☆"}</button>
+          <span class="pm-name-txt">${escapeHtml(p.name)}</span>
+          ${missingBadge}
+        </div>
+        <div class="pm-meta-pills">
+          <span class="pm-meta-chip">${p.width}×${p.height}</span>
+          <span class="pm-meta-chip">${fps.toFixed(fps % 1 === 0 ? 0 : 2)} fps</span>
+          <span class="pm-meta-chip">${p.duration_sec.toFixed(1)}s</span>
+          <span class="pm-meta-chip">${p.track_count} Sp. · ${p.clip_count} Clips</span>
+          <span class="pm-meta-chip">${formatRelTime(p.last_opened_unix || p.modified_unix)}</span>
+          ${p.exists ? `<span class="pm-meta-chip">${formatBytes(p.file_size_bytes)}</span>` : ""}
+        </div>
+        <div class="pm-proj-path mono" title="${escapeHtml(p.path)}">${escapeHtml(p.path)}</div>
+      </div>
+      <div class="pm-row-actions">
+        <button class="studio-btn accent pm-act-open" ${!p.exists ? "disabled" : ""}>Öffnen</button>
+        <div class="pm-row-sub-acts">
+          <button class="mini-btn pm-act-reveal" title="Im Windows Explorer anzeigen">📁</button>
+          ${isRecentSlot ? `<button class="mini-btn pm-act-rm" title="Aus Zuletzt-geöffnet-Liste entfernen">×</button>` : ""}
+          ${p.exists ? `<button class="mini-btn danger-mini pm-act-del" title="Projektdatei von Festplatte löschen">🗑</button>` : ""}
+        </div>
+      </div>
+    `;
+
+    row.querySelector<HTMLButtonElement>(".pm-star-btn")!.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      await cb.fetchJson("/api/project/pin", {
+        method: "POST",
+        body: JSON.stringify({ path: p.path, pinned: !p.pinned }),
+      });
+      await loadProjectList();
+    });
+
+    row.querySelector<HTMLButtonElement>(".pm-act-open")!.addEventListener("click", () => {
+      void openProjectByPath(p.path);
+    });
+
+    row.querySelector<HTMLButtonElement>(".pm-act-reveal")!.addEventListener("click", async () => {
+      try {
+        await cb.fetchJson("/api/project/reveal", {
+          method: "POST",
+          body: JSON.stringify({ path: p.path }),
+        });
+      } catch (err) {
+        setPmStatus(`Explorer-Fehler: ${String(err)}`, true);
+      }
+    });
+
+    row.querySelector<HTMLButtonElement>(".pm-act-rm")?.addEventListener("click", async () => {
+      await cb.fetchJson("/api/project/remove_recent", {
+        method: "POST",
+        body: JSON.stringify({ path: p.path }),
+      });
+      setPmStatus(`„${p.name}“ aus dem Verlauf entfernt.`);
+      await loadProjectList();
+    });
+
+    row.querySelector<HTMLButtonElement>(".pm-act-del")?.addEventListener("click", async () => {
+      const ok = window.confirm(
+        `Projektdatei dauerhaft von der Festplatte löschen?\n\n${p.name}\n${p.path}\n\n(Medien-/Videodateien bleiben unberührt.)`,
+      );
+      if (!ok) return;
+      try {
+        await cb.fetchJson("/api/project/delete_file", {
+          method: "POST",
+          body: JSON.stringify({ path: p.path }),
+        });
+        setPmStatus(`Projektdatei „${p.name}“ gelöscht.`);
+        await loadProjectList();
+      } catch (err) {
+        setPmStatus(`Löschen fehlgeschlagen: ${String(err)}`, true);
+      }
+    });
+
+    return row;
+  }
+
+  function renderProjectLists() {
+    if (!cachedListData) return;
+    const q = pmSearch.value.trim().toLowerCase();
+    const matches = (p: InspectedProj) =>
+      !q || p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q);
+
+    // 1. Recent previous projects (highlights last 3 + any further recent/pinned)
+    const recent = (cachedListData.recent_previous ?? []).filter(matches);
+    pmRecentListEl.innerHTML = "";
+    if (recent.length === 0) {
+      pmRecentListEl.innerHTML = `<div class="empty-hint">${
+        q
+          ? "Keine passenden Projekte im Verlauf."
+          : "Noch keine vorherigen Projekte im Verlauf. Öffne oder erstelle Projekte — die letzten 3+ erscheinen automatisch hier."
+      }</div>`;
+    } else {
+      recent.forEach((p, idx) => {
+        pmRecentListEl.appendChild(buildProjectCard(p, true, idx));
+      });
+    }
+
+    // 2. Discovered projects on disk
+    const disc = (cachedListData.discovered ?? []).filter(matches);
+    pmDiscoveredCount.textContent = String(disc.length);
+    projListEl.innerHTML = "";
+    if (disc.length === 0) {
+      projListEl.innerHTML = `<div class="empty-hint">${
+        q ? "Keine weiteren Treffer." : "Keine weiteren lokalen Projektdateien in projects/ oder demo_output/ gefunden."
+      }</div>`;
+    } else {
+      disc.forEach((p) => {
+        projListEl.appendChild(buildProjectCard(p, false));
+      });
+    }
+  }
+
   async function loadProjectList() {
     try {
       const data = await cb.fetchJson<ProjectListResp>("/api/project/list");
+      cachedListData = data;
+      activeProjectPath = data.current_path;
       pmDefaultsNote.textContent = `Admin-Defaults: ${data.defaults.fps} fps · ${data.defaults.target_lufs.toFixed(1)} LUFS · ${data.defaults.output_colorspace.toUpperCase()}`;
+
+      if (data.current) {
+        const cur = data.current;
+        const fps = cur.fps_den > 0 ? cur.fps_num / cur.fps_den : 30;
+        pmActiveName.value = cur.name;
+        pmActivePath.textContent = cur.path ?? "Noch nicht auf Festplatte gespeichert";
+        pmActiveMeta.innerHTML = `
+          <span class="pm-meta-chip">${cur.width}×${cur.height}</span>
+          <span class="pm-meta-chip">${fps.toFixed(fps % 1 === 0 ? 0 : 2)} fps</span>
+          <span class="pm-meta-chip">${cur.duration_sec.toFixed(1)}s</span>
+          <span class="pm-meta-chip">${cur.track_count} Spuren · ${cur.clip_count} Clips</span>
+          <span class="pm-meta-chip">${cur.asset_count} Assets</span>
+          <span class="pm-meta-chip">REV ${cur.revision_id}</span>
+        `;
+        btnPmRevealActive.disabled = !cur.path;
+      }
+
       if (data.current_path) {
         pmSavePath.value = data.current_path;
       }
-      projListEl.innerHTML = "";
-      if (data.projects.length === 0) {
-        projListEl.innerHTML = `<div class="empty-hint">Noch keine gespeicherten Projekte gefunden.</div>`;
-      } else {
-        for (const p of data.projects) {
-          const row = document.createElement("div");
-          row.className = `pm-proj-row ${p.current ? "current" : ""}`;
-          row.innerHTML = `
-            <div class="pm-proj-info">
-              <div class="pm-proj-name">${escapeHtml(p.name)} ${p.current ? '<span class="pm-badge">AKTIV</span>' : ""}</div>
-              <div class="pm-proj-path mono">${escapeHtml(p.path)}</div>
-            </div>
-            <button class="studio-btn ${p.current ? "" : "accent"} pm-row-open">${p.current ? "Neu laden" : "Öffnen"}</button>
-          `;
-          row.querySelector("button")!.addEventListener("click", async () => {
-            await openProjectByPath(p.path);
-          });
-          projListEl.appendChild(row);
-        }
-      }
+      renderProjectLists();
     } catch (err) {
       setPmStatus(`Projektliste konnte nicht geladen werden: ${String(err)}`, true);
     }
@@ -196,6 +394,73 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
     }
   }
 
+  async function browseOpenNative(autoOpen: boolean) {
+    setPmStatus("Windows-Dateimanager wird geöffnet…");
+    try {
+      const res = await cb.fetchJson<{
+        cancelled: boolean;
+        path: string | null;
+        opened?: boolean;
+        name?: string;
+      }>("/api/project/browse_open", {
+        method: "POST",
+        body: JSON.stringify({ auto_open: autoOpen }),
+      });
+      if (res.cancelled || !res.path) {
+        setPmStatus("Dateiauswahl abgebrochen.");
+        return;
+      }
+      pmOpenPath.value = res.path;
+      if (res.opened) {
+        closeProjectModal();
+        await cb.refreshState();
+        await refreshFairlight();
+        cb.setStatusHint(`Projekt geöffnet: ${res.name ?? res.path}`);
+      } else {
+        setPmStatus(`Ausgewählt: ${res.path} — klicke „Öffnen“ oder direkt geladen.`);
+        await openProjectByPath(res.path);
+      }
+    } catch (err) {
+      setPmStatus(`Dateidialog-Fehler: ${String(err)}`, true);
+    }
+  }
+
+  async function browseSaveNative(targetInput: HTMLInputElement, defaultName?: string) {
+    setPmStatus("Windows-Speicherdialog wird geöffnet…");
+    try {
+      const res = await cb.fetchJson<{ cancelled: boolean; path: string | null }>("/api/project/browse_save", {
+        method: "POST",
+        body: JSON.stringify({ default_name: defaultName }),
+      });
+      if (res.cancelled || !res.path) {
+        setPmStatus("Zielauswahl abgebrochen.");
+        return;
+      }
+      targetInput.value = res.path;
+      setPmStatus(`Zielpfad gewählt: ${res.path}`);
+    } catch (err) {
+      setPmStatus(`Speicherdialog-Fehler: ${String(err)}`, true);
+    }
+  }
+
+  async function quickSaveProject() {
+    setPmStatus("Speichere Projekt atomar…");
+    try {
+      const res = await cb.fetchJson<{ saved_path: string; name: string }>("/api/project/save", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      setPmStatus(`Gespeichert: ${res.saved_path}`);
+      cb.setStatusHint(`Projekt gespeichert: ${res.name}`);
+      if (!modal.classList.contains("hidden")) {
+        await loadProjectList();
+      }
+    } catch (err) {
+      setPmStatus(`Speichern fehlgeschlagen: ${String(err)}`, true);
+      cb.setStatusHint(`Speichern fehlgeschlagen: ${String(err)}`);
+    }
+  }
+
   async function openProjectModal() {
     modal.classList.remove("hidden");
     setPmStatus("Bereit");
@@ -211,8 +476,92 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
   modal.addEventListener("click", (e) => {
     if (e.target === modal) closeProjectModal();
   });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !modal.classList.contains("hidden")) closeProjectModal();
+  });
 
-  btnPmOpen.addEventListener("click", () => void openProjectByPath(pmOpenPath.value));
+  pmSearch.addEventListener("input", renderProjectLists);
+  btnQuickSave.addEventListener("click", () => void quickSaveProject());
+  btnBrowseOpenTop.addEventListener("click", () => void browseOpenNative(true));
+  btnBrowseOpenInline.addEventListener("click", () => void browseOpenNative(true));
+
+  // If the user clicks "Öffnen" with an empty path input, open the native Windows file manager automatically!
+  btnPmOpen.addEventListener("click", () => {
+    if (!pmOpenPath.value.trim()) {
+      void browseOpenNative(true);
+    } else {
+      void openProjectByPath(pmOpenPath.value);
+    }
+  });
+
+  btnNewBrowse.addEventListener("click", () => {
+    const safe = (pmNewName.value.trim() || "projekt").toLowerCase().replace(/[^a-z0-9]+/g, "_");
+    void browseSaveNative(pmNewPath, `${safe}.aethercut.json`);
+  });
+
+  btnSaveBrowse.addEventListener("click", () => {
+    const safe = (pmActiveName.value.trim() || "projekt").toLowerCase().replace(/[^a-z0-9]+/g, "_");
+    void browseSaveNative(pmSavePath, `${safe}.aethercut.json`);
+  });
+
+  btnPmRename.addEventListener("click", async () => {
+    const nextName = pmActiveName.value.trim();
+    if (!nextName) return;
+    setPmStatus("Benenne Projekt um…");
+    try {
+      await cb.fetchJson("/api/project/rename", {
+        method: "POST",
+        body: JSON.stringify({ name: nextName }),
+      });
+      await cb.refreshState();
+      await loadProjectList();
+      setPmStatus(`Projekt umbenannt in „${nextName}“.`);
+      cb.setStatusHint(`Projekt umbenannt: ${nextName}`);
+    } catch (err) {
+      setPmStatus(`Umbenennen fehlgeschlagen: ${String(err)}`, true);
+    }
+  });
+
+  btnPmDuplicate.addEventListener("click", async () => {
+    setPmStatus("Erstelle Projekt-Kopie…");
+    try {
+      const res = await cb.fetchJson<{ name: string; path: string }>("/api/project/duplicate", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      setPmStatus(`Kopie erstellt: ${res.name} (${res.path})`);
+      await loadProjectList();
+      cb.setStatusHint(`Projekt dupliziert: ${res.name}`);
+    } catch (err) {
+      setPmStatus(`Duplizieren fehlgeschlagen: ${String(err)}`, true);
+    }
+  });
+
+  btnPmArchive.addEventListener("click", async () => {
+    setPmStatus("Erzeuge portables Backup-Archiv inkl. Assets & Lockfile…");
+    try {
+      const res = await cb.fetchJson<{ archive_dir: string; asset_count: number }>("/api/project/archive", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      setPmStatus(`Backup-Archiv erstellt (${res.asset_count} Assets): ${res.archive_dir}`);
+      cb.setStatusHint(`Projekt-Backup gesichert: ${res.archive_dir}`);
+    } catch (err) {
+      setPmStatus(`Backup fehlgeschlagen: ${String(err)}`, true);
+    }
+  });
+
+  btnPmRevealActive.addEventListener("click", async () => {
+    if (!activeProjectPath) return;
+    try {
+      await cb.fetchJson("/api/project/reveal", {
+        method: "POST",
+        body: JSON.stringify({ path: activeProjectPath }),
+      });
+    } catch (err) {
+      setPmStatus(`Explorer-Fehler: ${String(err)}`, true);
+    }
+  });
 
   btnPmCreate.addEventListener("click", async () => {
     const name = pmNewName.value.trim() || "Neues Studio-Projekt";
@@ -242,7 +591,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
   btnPmSaveAs.addEventListener("click", async () => {
     const path = pmSavePath.value.trim();
     if (!path) {
-      setPmStatus("Bitte einen gültigen Zielpfad eingeben.", true);
+      void browseSaveNative(pmSavePath);
       return;
     }
     setPmStatus("Speichere atomar…");
@@ -581,6 +930,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
   return {
     openProjectModal,
     closeProjectModal,
+    quickSaveProject,
     syncSelectedClip,
     refreshFairlight,
     refreshAiStatus,

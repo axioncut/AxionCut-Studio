@@ -301,6 +301,93 @@ impl AetherEngine {
         }))
     }
 
+    /// Save active project to its current path (or auto-create under `projects/<safe>.aethercut.json`).
+    pub fn project_save_current(&self) -> anyhow::Result<serde_json::Value> {
+        let existing = self.project_path.lock().unwrap().clone();
+        let target = existing.unwrap_or_else(|| {
+            let name = self.store.lock().unwrap().snapshot_cow().name.clone();
+            let safe: String = name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+                .collect();
+            PathBuf::from("projects").join(format!("{safe}.aethercut.json"))
+        });
+        self.project_save_as(target)
+    }
+
+    /// Rename the active project atomically (Undo-able) and persist to disk if a project path is bound.
+    pub fn project_rename(&self, new_name: &str) -> anyhow::Result<serde_json::Value> {
+        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        let summary = self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: rev,
+                reason: format!("project.rename '{new_name}'"),
+                ops: vec![IrOp::RenameProject {
+                    name: new_name.trim().to_string(),
+                }],
+            },
+            false,
+        )?;
+        if let Some(p) = self.project_path.lock().unwrap().clone() {
+            let doc = self.store.lock().unwrap().snapshot_cow();
+            save_atomic(&doc, &p)?;
+        }
+        Ok(summary)
+    }
+
+    /// Duplicate the active project snapshot into a sibling copy without switching away (or optionally switch).
+    pub fn project_duplicate(&self, new_name: Option<&str>) -> anyhow::Result<serde_json::Value> {
+        let mut copy = (*self.store.lock().unwrap().snapshot_cow()).clone();
+        let base_name = new_name
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("{} (Kopie)", copy.name));
+        copy.name = base_name.clone();
+        copy.project_id = uuid::Uuid::new_v4();
+
+        let dir = self
+            .project_dir()
+            .unwrap_or_else(|| PathBuf::from("projects"));
+        std::fs::create_dir_all(&dir)?;
+        let safe: String = base_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+            .collect();
+        let mut target = dir.join(format!("{safe}.aethercut.json"));
+        let mut idx = 2u32;
+        while target.exists() {
+            target = dir.join(format!("{safe}_{idx}.aethercut.json"));
+            idx += 1;
+        }
+        save_atomic(&copy, &target)?;
+        Ok(serde_json::json!({
+            "name": copy.name,
+            "path": target.to_string_lossy(),
+        }))
+    }
+
+    /// Export a self-contained backup archive (`project.json` + `aethercut.lock` + copied assets).
+    pub fn project_create_backup_archive(&self) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap().snapshot_cow();
+        let safe: String = doc
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+            .collect();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let out_dir = PathBuf::from("archives").join(format!("{safe}_{ts}"));
+        let manifest = collect_project_archive(&doc, &out_dir, "de")?;
+        Ok(serde_json::json!({
+            "archive_dir": out_dir.to_string_lossy(),
+            "asset_count": manifest.assets.len(),
+            "project_name": doc.name,
+        }))
+    }
+
     /// Update a clip's BlendMode, Transitions (In/Out), and/or ClipAudioSpec in 1 atomic OCC patch.
     pub fn clip_set_properties(
         &self,

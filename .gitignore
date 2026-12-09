@@ -28,3 +28,6 @@ Thumbs.db
 demo_output/
 aethercut.admin.json
 *.admin.json
+aethercut.recent.json
+projects/
+archives/
