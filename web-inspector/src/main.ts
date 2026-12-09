@@ -3,7 +3,7 @@ import { initAdminCenter } from "./admin";
 import { initStudioV4, type V4ClipAudio, type V4TransitionSpec } from "./studio_v4";
 import { collectClipKeyframeTicks, initKeyframeEditor } from "./keyframes";
 import { initAudioEditor, type FullAudioClipLike } from "./audio_editor";
-import { attachClipVolumeCurveOverlay, initLayoutResizers } from "./layout_resizer";
+import { attachClipTransitionRamps, attachClipVolumeCurveOverlay, initLayoutResizers } from "./layout_resizer";
 
 interface ProjectSummary {
   name: string;
@@ -1225,51 +1225,63 @@ function showDragHud(clientX: number, clientY: number, text: string | null) {
   dragHud.classList.remove("hidden");
 }
 
+let isRenderingTimeline = false;
+
 function renderTimeline() {
-  trackHeadersList.innerHTML = "";
-  tracksContainer.innerHTML = "";
-  timecodeRuler.innerHTML = "";
-  if (!summary || !details) return;
-
-  const totalTicks = timelineDurationTicks();
-  const totalSec = totalTicks / TICKS_PER_SEC;
-  const zoomPct = Number(tlZoomSlider.value);
-  timelineLanesInner.style.width = `${zoomPct}%`;
-
-  const lanesWidthPx = Math.max(600, timelineLanesInner.getBoundingClientRect().width || timelineLanesScroll.clientWidth * (zoomPct / 100));
-
-  // Render Ruler Ticks
-  const stepSec = zoomPct >= 220 ? 0.5 : 1.0;
-  for (let s = 0; s <= totalSec + 0.001; s += stepSec) {
-    const pct = Math.min(100, (s / totalSec) * 100);
-    const isMajor = Math.abs(s - Math.round(s)) < 0.01;
-    const tickEl = document.createElement("div");
-    tickEl.className = `ruler-tick ${isMajor ? "major" : "minor"}`;
-    tickEl.style.left = `${pct}%`;
-    timecodeRuler.appendChild(tickEl);
-    if (isMajor && s < totalSec - 0.12) {
-      const lbl = document.createElement("span");
-      lbl.className = "ruler-label";
-      lbl.style.left = `${pct}%`;
-      lbl.textContent = formatTc(Math.round(s * TICKS_PER_SEC));
-      timecodeRuler.appendChild(lbl);
+  const savedScrollTop = timelineLanesScroll.scrollTop;
+  const savedScrollLeft = timelineLanesScroll.scrollLeft;
+  isRenderingTimeline = true;
+  try {
+    if (!summary || !details) {
+      trackHeadersList.replaceChildren();
+      tracksContainer.replaceChildren();
+      timecodeRuler.replaceChildren();
+      return;
     }
-  }
 
-  // Chapter marker diamonds in ruler
-  for (const m of details.markers) {
-    const pct = Math.max(0, Math.min(100, (m.tick / totalTicks) * 100));
-    const flag = document.createElement("div");
-    flag.className = "ruler-marker";
-    flag.style.left = `${pct}%`;
-    flag.title = `${m.label} (${formatTc(m.tick)})`;
-    flag.addEventListener("pointerdown", (e) => {
-      e.stopPropagation();
-      stopPlayback();
-      requestFrame(m.tick, { draft: false });
-    });
-    timecodeRuler.appendChild(flag);
-  }
+    const rulerFrag = document.createDocumentFragment();
+    const headersFrag = document.createDocumentFragment();
+    const lanesFrag = document.createDocumentFragment();
+
+    const totalTicks = timelineDurationTicks();
+    const totalSec = totalTicks / TICKS_PER_SEC;
+    const zoomPct = Number(tlZoomSlider.value);
+    timelineLanesInner.style.width = `${zoomPct}%`;
+
+    const lanesWidthPx = Math.max(600, timelineLanesInner.getBoundingClientRect().width || timelineLanesScroll.clientWidth * (zoomPct / 100));
+
+    // Render Ruler Ticks
+    const stepSec = zoomPct >= 220 ? 0.5 : 1.0;
+    for (let s = 0; s <= totalSec + 0.001; s += stepSec) {
+      const pct = Math.min(100, (s / totalSec) * 100);
+      const isMajor = Math.abs(s - Math.round(s)) < 0.01;
+      const tickEl = document.createElement("div");
+      tickEl.className = `ruler-tick ${isMajor ? "major" : "minor"}`;
+      tickEl.style.left = `${pct}%`;
+      rulerFrag.appendChild(tickEl);
+      if (isMajor && s < totalSec - 0.12) {
+        const lbl = document.createElement("span");
+        lbl.className = "ruler-label";
+        lbl.style.left = `${pct}%`;
+        lbl.textContent = formatTc(Math.round(s * TICKS_PER_SEC));
+        rulerFrag.appendChild(lbl);
+      }
+    }
+
+    // Chapter marker diamonds in ruler
+    for (const m of details.markers) {
+      const pct = Math.max(0, Math.min(100, (m.tick / totalTicks) * 100));
+      const flag = document.createElement("div");
+      flag.className = "ruler-marker";
+      flag.style.left = `${pct}%`;
+      flag.title = `${m.label} (${formatTc(m.tick)})`;
+      flag.addEventListener("pointerdown", (e) => {
+        e.stopPropagation();
+        stopPlayback();
+        requestFrame(m.tick, { draft: false });
+      });
+      rulerFrag.appendChild(flag);
+    }
 
   // Order tracks like DaVinci Resolve: Video Vn..V1 top-to-bottom, then Audio A1..An
   const videoTracks = details.tracks
@@ -1381,7 +1393,7 @@ function renderTimeline() {
       await deleteTrack(track);
     });
 
-    trackHeadersList.appendChild(hdr);
+    headersFrag.appendChild(hdr);
 
     // Right Clip Lane (accepts Media Pool Drag & Drop + external Explorer file drops!)
     const lane = document.createElement("div");
@@ -1525,22 +1537,17 @@ function renderTimeline() {
         bar.appendChild(strip);
       }
 
-      // Visual transition fade corner indicators on timeline clip
-      if (clip.transition_in && clip.transition_in.duration_ticks > 0) {
-        const trW = Math.min(45, Math.max(6, (clip.transition_in.duration_ticks / Math.max(1, clip.duration)) * 100));
-        const trInEl = document.createElement("div");
-        trInEl.className = "clip-tr-indicator in";
-        trInEl.style.width = `${trW}%`;
-        trInEl.title = `Transition In: ${clip.transition_in.kind.kind} (${Math.round(clip.transition_in.duration_ticks / TICKS_PER_MS)} ms)`;
-        bar.appendChild(trInEl);
-      }
-      if (clip.transition_out && clip.transition_out.duration_ticks > 0) {
-        const trW = Math.min(45, Math.max(6, (clip.transition_out.duration_ticks / Math.max(1, clip.duration)) * 100));
-        const trOutEl = document.createElement("div");
-        trOutEl.className = "clip-tr-indicator out";
-        trOutEl.style.width = `${trW}%`;
-        trOutEl.title = `Transition Out: ${clip.transition_out.kind.kind} (${Math.round(clip.transition_out.duration_ticks / TICKS_PER_MS)} ms)`;
-        bar.appendChild(trOutEl);
+      // Interactive draggable Transition In / Out ramps directly on video/graphics timeline clips
+      if (!isAudio) {
+        attachClipTransitionRamps(bar, clip, {
+          fetchJson,
+          refreshState,
+          showHud: (x, y, txt) => showDragHud(x, y, txt),
+          hideHud: () => showDragHud(0, 0, null),
+          setStatusHint,
+          onSelectClip: () => selectClip(clip, track, asset ?? null),
+          isBladeMode: () => activeTool === "blade",
+        });
       }
 
       // Visual keyframe diamonds directly on timeline clips
@@ -1635,7 +1642,7 @@ function renderTimeline() {
 
       lane.appendChild(bar);
     }
-    tracksContainer.appendChild(lane);
+    lanesFrag.appendChild(lane);
   }
 
   // Place "+ Video" / "+ Audio" cleanly BELOW the last track row (never covering A1!)
@@ -1653,9 +1660,18 @@ function renderTimeline() {
   fBtnA.addEventListener("click", () => void addTrack("audio"));
   footer.appendChild(fBtnV);
   footer.appendChild(fBtnA);
-  trackHeadersList.appendChild(footer);
+  headersFrag.appendChild(footer);
 
+  timecodeRuler.replaceChildren(rulerFrag);
+  trackHeadersList.replaceChildren(headersFrag);
+  tracksContainer.replaceChildren(lanesFrag);
   tracksContainer.classList.toggle("blade-mode", activeTool === "blade");
+  } finally {
+    timelineLanesScroll.scrollTop = savedScrollTop;
+    timelineLanesScroll.scrollLeft = savedScrollLeft;
+    trackHeadersList.scrollTop = savedScrollTop;
+    isRenderingTimeline = false;
+  }
 }
 
 function beginClipDrag(
@@ -3249,6 +3265,7 @@ document.getElementById("btn-chroma-prescan")!.addEventListener("click", async (
 
 // Sync vertical scroll between track headers and clip lanes (both directions via wheel)
 timelineLanesScroll.addEventListener("scroll", () => {
+  if (isRenderingTimeline) return;
   trackHeadersList.scrollTop = timelineLanesScroll.scrollTop;
 });
 trackHeadersList.addEventListener(

@@ -486,6 +486,7 @@ export function attachClipVolumeCurveOverlay(
         const onUp = (ev: PointerEvent) => {
           dot.removeEventListener("pointermove", onMove);
           dot.removeEventListener("pointerup", onUp);
+          dot.removeEventListener("pointercancel", onUp);
           cb.hideHud();
           try {
             dot.releasePointerCapture(ev.pointerId);
@@ -502,6 +503,7 @@ export function attachClipVolumeCurveOverlay(
 
         dot.addEventListener("pointermove", onMove);
         dot.addEventListener("pointerup", onUp);
+        dot.addEventListener("pointercancel", onUp);
       });
 
       dot.addEventListener("contextmenu", (e) => {
@@ -652,4 +654,301 @@ export function attachClipVolumeCurveOverlay(
 
   renderOverlay();
   bar.appendChild(overlay);
+}
+
+// ============================================================================
+// INTERACTIVE DRAGGABLE TRANSITION RAMPS DIRECTLY ON TIMELINE CLIPS
+// ============================================================================
+
+export interface InlineTransitionSpec {
+  kind: { kind: string; rgba?: number[]; angle_deg?: number };
+  duration_ticks: number;
+}
+
+export interface InlineTransitionClip {
+  id: string;
+  duration: number;
+  transition_in?: InlineTransitionSpec | null;
+  transition_out?: InlineTransitionSpec | null;
+}
+
+export interface InlineTransitionCallbacks {
+  fetchJson: <T>(url: string, init?: RequestInit) => Promise<T>;
+  refreshState: () => Promise<void>;
+  showHud: (x: number, y: number, text: string) => void;
+  hideHud: () => void;
+  setStatusHint: (msg: string) => void;
+  onSelectClip: () => void;
+  isBladeMode: () => boolean;
+}
+
+function transitionKindLabel(kind: string): string {
+  switch (kind.toLowerCase()) {
+    case "dip_to_color":
+    case "dip_to_black":
+      return "Dip to Black";
+    case "wipe":
+      return "Wipe";
+    default:
+      return "Cross Dissolve";
+  }
+}
+
+/**
+ * Renders and wires interactive Transition-In / Transition-Out ramps & top-corner
+ * drag handles directly on non-audio timeline clips (DaVinci Resolve style).
+ *
+ * Interactions:
+ *   - Drag the yellow diagonal ramp OR top corner handle horizontally: resizes transition duration live (ms)
+ *   - Drag from 0 ms inward: creates a CrossDissolve transition immediately
+ *   - Drag back to < 40 ms (or right-click): removes the transition cleanly
+ *   - Double-click ramp or handle: toggles CrossDissolve <-> DipToColor (or adds 500 ms if none)
+ *   - Hold Shift while dragging: snaps to 100 ms steps
+ */
+export function attachClipTransitionRamps(
+  bar: HTMLElement,
+  clip: InlineTransitionClip,
+  cb: InlineTransitionCallbacks,
+) {
+  const durTicks = Math.max(1, clip.duration);
+  const durMs = durTicks / TICKS_PER_MS;
+
+  let inMs =
+    clip.transition_in && clip.transition_in.duration_ticks > 0
+      ? Math.round(clip.transition_in.duration_ticks / TICKS_PER_MS)
+      : 0;
+  let outMs =
+    clip.transition_out && clip.transition_out.duration_ticks > 0
+      ? Math.round(clip.transition_out.duration_ticks / TICKS_PER_MS)
+      : 0;
+  let inKind = clip.transition_in?.kind?.kind || "cross_dissolve";
+  let outKind = clip.transition_out?.kind?.kind || "cross_dissolve";
+
+  const svgNS = "http://www.w3.org/2000/svg";
+
+  const buildRampEl = (side: "in" | "out") => {
+    const el = document.createElement("div");
+    el.className = `clip-tr-indicator ${side}`;
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("class", "clip-tr-svg");
+    svg.setAttribute("viewBox", "0 0 100 100");
+    svg.setAttribute("preserveAspectRatio", "none");
+    const line = document.createElementNS(svgNS, "line");
+    line.setAttribute("class", "clip-tr-line");
+    if (side === "in") {
+      line.setAttribute("x1", "100");
+      line.setAttribute("y1", "0");
+      line.setAttribute("x2", "0");
+      line.setAttribute("y2", "100");
+    } else {
+      line.setAttribute("x1", "0");
+      line.setAttribute("y1", "0");
+      line.setAttribute("x2", "100");
+      line.setAttribute("y2", "100");
+    }
+    svg.appendChild(line);
+    el.appendChild(svg);
+    return el;
+  };
+
+  const trInEl = buildRampEl("in");
+  const trOutEl = buildRampEl("out");
+
+  const trInHandle = document.createElement("div");
+  trInHandle.className = "clip-tr-handle in";
+  const trOutHandle = document.createElement("div");
+  trOutHandle.className = "clip-tr-handle out";
+
+  function renderRamps() {
+    const inPct = inMs > 0 ? Math.min(85, Math.max(1.5, (inMs / Math.max(1, durMs)) * 100)) : 0;
+    const outPct = outMs > 0 ? Math.min(85, Math.max(1.5, (outMs / Math.max(1, durMs)) * 100)) : 0;
+
+    if (inMs > 0) {
+      trInEl.style.display = "";
+      trInEl.style.width = `${inPct}%`;
+      const lbl = transitionKindLabel(inKind);
+      trInEl.title = `Transition In: ${lbl} (${inMs} ms)\nZiehen = Dauer ändern · Doppelklick = Typ wechseln · Rechtsklick = Entfernen`;
+      trInHandle.classList.add("active");
+      trInHandle.style.left = `clamp(0px, calc(${inPct}% - 6px), calc(100% - 12px))`;
+      trInHandle.title = trInEl.title;
+    } else {
+      trInEl.style.display = "none";
+      trInEl.style.width = "0%";
+      trInHandle.classList.remove("active");
+      trInHandle.style.left = "0px";
+      trInHandle.title = "Transition In aufziehen (Ziehen = Cross Dissolve · Doppelklick = 500 ms)";
+    }
+
+    if (outMs > 0) {
+      trOutEl.style.display = "";
+      trOutEl.style.width = `${outPct}%`;
+      const lbl = transitionKindLabel(outKind);
+      trOutEl.title = `Transition Out: ${lbl} (${outMs} ms)\nZiehen = Dauer ändern · Doppelklick = Typ wechseln · Rechtsklick = Entfernen`;
+      trOutHandle.classList.add("active");
+      trOutHandle.style.right = `clamp(0px, calc(${outPct}% - 6px), calc(100% - 12px))`;
+      trOutHandle.title = trOutEl.title;
+    } else {
+      trOutEl.style.display = "none";
+      trOutEl.style.width = "0%";
+      trOutHandle.classList.remove("active");
+      trOutHandle.style.right = "0px";
+      trOutHandle.title = "Transition Out aufziehen (Ziehen = Cross Dissolve · Doppelklick = 500 ms)";
+    }
+  }
+
+  async function commitTransition(isIn: boolean, ms: number, kind: string) {
+    const cleanKind = ms > 0 ? (kind === "none" ? "cross_dissolve" : kind) : "none";
+    const cleanMs = ms > 0 ? Math.max(50, Math.min(10_000, Math.round(ms))) : 0;
+    const payload: Record<string, unknown> = { clip_id: clip.id };
+    if (isIn) {
+      payload.transition_in = { kind: cleanKind, duration_ms: cleanMs };
+    } else {
+      payload.transition_out = { kind: cleanKind, duration_ms: cleanMs };
+    }
+    try {
+      await cb.fetchJson("/api/clip/properties", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      await cb.refreshState();
+      const side = isIn ? "In" : "Out";
+      cb.setStatusHint(
+        cleanMs > 0
+          ? `Transition ${side} (${clip.id}): ${transitionKindLabel(cleanKind)} · ${cleanMs} ms`
+          : `Transition ${side} aus ${clip.id} entfernt`,
+      );
+    } catch (err) {
+      cb.setStatusHint(`Transition-Fehler: ${String(err)}`);
+    }
+  }
+
+  const bindInteractive = (el: HTMLElement, isIn: boolean) => {
+    el.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || cb.isBladeMode()) return;
+      e.stopPropagation();
+      e.preventDefault();
+      cb.onSelectClip();
+      try {
+        el.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore synthetic events
+      }
+
+      const startX = e.clientX;
+      const startMs = isIn ? inMs : outMs;
+      const activeRamp = isIn ? trInEl : trOutEl;
+      const activeHandle = isIn ? trInHandle : trOutHandle;
+      let moved = false;
+
+      const onMove = (ev: PointerEvent) => {
+        const dx = ev.clientX - startX;
+        if (!moved && Math.abs(dx) < 2) return;
+        if (!moved) {
+          moved = true;
+          bar.classList.add("dragging-tr");
+          activeRamp.classList.add("dragging");
+          activeHandle.classList.add("dragging");
+        }
+        const rect = bar.getBoundingClientRect();
+        const deltaMs = (dx / Math.max(1, rect.width)) * durMs;
+        const rawMs = isIn ? startMs + deltaMs : startMs - deltaMs;
+        const otherMs = isIn ? outMs : inMs;
+        const maxAllowed = Math.min(10_000, Math.max(0, Math.min(durMs * 0.85, durMs - otherMs)));
+        const step = ev.shiftKey ? 100 : 10;
+
+        let nextMs = 0;
+        if (rawMs >= 40 && maxAllowed >= 50) {
+          const snapped = Math.round(rawMs / step) * step;
+          nextMs = Math.max(50, Math.min(Math.floor(maxAllowed), snapped));
+        }
+
+        if (isIn) {
+          inMs = nextMs;
+          if (inMs > 0 && inKind === "none") inKind = "cross_dissolve";
+        } else {
+          outMs = nextMs;
+          if (outMs > 0 && outKind === "none") outKind = "cross_dissolve";
+        }
+        renderRamps();
+
+        const side = isIn ? "In" : "Out";
+        const kLbl = transitionKindLabel(isIn ? inKind : outKind);
+        cb.showHud(
+          ev.clientX,
+          ev.clientY,
+          nextMs > 0
+            ? `Transition ${side} (${kLbl}): ${nextMs} ms (${(nextMs / 1000).toFixed(2)}s)`
+            : `Transition ${side}: Aus (0 ms)`,
+        );
+      };
+
+      const onUp = (ev: PointerEvent) => {
+        el.removeEventListener("pointermove", onMove);
+        el.removeEventListener("pointerup", onUp);
+        el.removeEventListener("pointercancel", onUp);
+        bar.classList.remove("dragging-tr");
+        activeRamp.classList.remove("dragging");
+        activeHandle.classList.remove("dragging");
+        cb.hideHud();
+        try {
+          el.releasePointerCapture(ev.pointerId);
+        } catch {
+          // ignore
+        }
+        const finalMs = isIn ? inMs : outMs;
+        if (moved && finalMs !== startMs) {
+          void commitTransition(isIn, finalMs, isIn ? inKind : outKind);
+        }
+      };
+
+      el.addEventListener("pointermove", onMove);
+      el.addEventListener("pointerup", onUp);
+      el.addEventListener("pointercancel", onUp);
+    });
+
+    el.addEventListener("contextmenu", (e) => {
+      if (cb.isBladeMode()) return;
+      const cur = isIn ? inMs : outMs;
+      if (cur <= 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (isIn) inMs = 0;
+      else outMs = 0;
+      renderRamps();
+      void commitTransition(isIn, 0, "none");
+    });
+
+    el.addEventListener("dblclick", (e) => {
+      if (cb.isBladeMode()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (isIn) {
+        if (inMs <= 0) {
+          inMs = Math.min(500, Math.max(50, Math.floor(Math.min(durMs * 0.45, durMs - outMs))));
+          inKind = "cross_dissolve";
+        } else {
+          inKind = inKind === "dip_to_color" ? "cross_dissolve" : "dip_to_color";
+        }
+        renderRamps();
+        void commitTransition(true, inMs, inKind);
+      } else {
+        if (outMs <= 0) {
+          outMs = Math.min(500, Math.max(50, Math.floor(Math.min(durMs * 0.45, durMs - inMs))));
+          outKind = "cross_dissolve";
+        } else {
+          outKind = outKind === "dip_to_color" ? "cross_dissolve" : "dip_to_color";
+        }
+        renderRamps();
+        void commitTransition(false, outMs, outKind);
+      }
+    });
+  };
+
+  bindInteractive(trInEl, true);
+  bindInteractive(trInHandle, true);
+  bindInteractive(trOutEl, false);
+  bindInteractive(trOutHandle, false);
+
+  renderRamps();
+  bar.append(trInEl, trOutEl, trInHandle, trOutHandle);
 }
