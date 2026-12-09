@@ -165,7 +165,7 @@ impl VoiceDenoiser for CpuNoiseGateDenoiser {
         let floor_gain = 10.0f32.powf(self.reduction_db / 20.0);
         let mut env = 0.0f32;
         let mut gain = 1.0f32;
-        for frame in samples.chunks_exact_mut(2) {
+        for frame in samples.as_chunks_mut::<2>().0 {
             let level = frame[0].abs().max(frame[1].abs());
             env = if level > env {
                 0.98 * env + 0.02 * level
@@ -229,7 +229,7 @@ pub fn process_voice_chain(
     denoiser: Option<&dyn VoiceDenoiser>,
 ) {
     let sr = 48_000.0;
-    let mut hpf = [Biquad::high_pass(sr, cfg.hpf_hz, 0.7071); 2];
+    let mut hpf = [Biquad::high_pass(sr, cfg.hpf_hz, std::f64::consts::FRAC_1_SQRT_2); 2];
     let mut eq_mud = [Biquad::peaking_eq(sr, 250.0, 1.2, cfg.mud_cut_db); 2];
     let mut eq_box = [Biquad::peaking_eq(sr, 600.0, 1.5, -1.2); 2];
     let mut eq_pres = [Biquad::peaking_eq(sr, 3500.0, 1.0, cfg.presence_boost_db); 2];
@@ -237,7 +237,7 @@ pub fn process_voice_chain(
     let mut deess_sc = [Biquad::band_pass(sr, 6500.0, 2.0); 2];
 
     // 1. HPF + 4-Band EQ
-    for frame in stereo_48k.chunks_exact_mut(2) {
+    for frame in stereo_48k.as_chunks_mut::<2>().0 {
         for c in 0..2 {
             let mut s = frame[c] as f64;
             s = hpf[c].process(s);
@@ -265,7 +265,7 @@ pub fn process_voice_chain(
     let att = (-1.0f32 / (0.010 * 48_000.0)).exp();
     let rel = (-1.0f32 / (0.120 * 48_000.0)).exp();
 
-    for frame in stereo_48k.chunks_exact_mut(2) {
+    for frame in stereo_48k.as_chunks_mut::<2>().0 {
         let lvl = frame[0].abs().max(frame[1].abs());
         comp_env = if lvl > comp_env {
             att * comp_env + (1.0 - att) * lvl
@@ -309,7 +309,11 @@ pub fn process_clip_dsp(stereo_48k: &mut [f32], dsp: &ClipAudioDsp) {
     let use_mid = dsp.eq_mid_db.abs() >= 0.05;
     let use_high = dsp.eq_high_db.abs() >= 0.05;
 
-    let mut hpf = [Biquad::high_pass(sr, dsp.hpf_hz.clamp(20.0, 500.0) as f64, 0.7071); 2];
+    let mut hpf = [Biquad::high_pass(
+        sr,
+        dsp.hpf_hz.clamp(20.0, 500.0) as f64,
+        std::f64::consts::FRAC_1_SQRT_2,
+    ); 2];
     let mut eq_low = [Biquad::low_shelf(sr, 120.0, 0.7, dsp.eq_low_db.clamp(-18.0, 18.0) as f64); 2];
     let mut eq_mid = [Biquad::peaking_eq(
         sr,
@@ -321,7 +325,7 @@ pub fn process_clip_dsp(stereo_48k: &mut [f32], dsp: &ClipAudioDsp) {
         [Biquad::high_shelf(sr, 8000.0, 0.7, dsp.eq_high_db.clamp(-18.0, 18.0) as f64); 2];
 
     if use_hpf || use_low || use_mid || use_high {
-        for frame in stereo_48k.chunks_exact_mut(2) {
+        for frame in stereo_48k.as_chunks_mut::<2>().0 {
             for c in 0..2 {
                 let mut s = frame[c] as f64;
                 if use_hpf {
@@ -361,7 +365,7 @@ pub fn process_clip_dsp(stereo_48k: &mut [f32], dsp: &ClipAudioDsp) {
         let att = (-1.0f32 / (0.010 * 48_000.0)).exp();
         let rel = (-1.0f32 / (0.120 * 48_000.0)).exp();
 
-        for frame in stereo_48k.chunks_exact_mut(2) {
+        for frame in stereo_48k.as_chunks_mut::<2>().0 {
             let mut gr = 1.0f32;
             if use_comp {
                 let lvl = frame[0].abs().max(frame[1].abs());
@@ -421,7 +425,7 @@ pub fn detect_silence_regions(
         return Vec::new();
     }
     let thresh_lin = 10.0f32.powf(threshold_db.clamp(-80.0, -6.0) / 20.0);
-    let min_windows = ((min_duration_ms.max(60) as usize) + 19) / 20;
+    let min_windows = (min_duration_ms.max(60) as usize).div_ceil(20);
 
     let mut regions = Vec::new();
     let mut run_start: Option<usize> = None;
@@ -520,7 +524,7 @@ pub fn measure_ebu_r128_lufs(stereo_48k: &[f32]) -> f64 {
     let mut s2 = [Biquad::itu_k_stage2_48k(); 2];
 
     let mut energy = Vec::with_capacity(n_frames);
-    for frame in stereo_48k.chunks_exact(2) {
+    for frame in stereo_48k.as_chunks::<2>().0 {
         let l = s2[0].process(s1[0].process(frame[0] as f64));
         let r = s2[1].process(s1[1].process(frame[1] as f64));
         energy.push(l * l + r * r);
@@ -528,7 +532,7 @@ pub fn measure_ebu_r128_lufs(stereo_48k: &[f32]) -> f64 {
 
     // 400 ms gating blocks (19,200 frames) with 75% overlap (100 ms = 4,800 frame hop)
     let block_len = 19_200usize.min(n_frames);
-    let hop = 4_800usize.max(1);
+    let hop = 4_800usize;
     let mut block_powers = Vec::new();
     let mut start = 0usize;
     while start + block_len <= n_frames {

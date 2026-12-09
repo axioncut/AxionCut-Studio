@@ -364,7 +364,7 @@ export function attachClipVolumeCurveOverlay(
   overlay.append(fadeInHandle, fadeOutHandle);
 
   const gData = extractChannelData(clip, "gain_db");
-  let kfs: ScalarKeyframe[] = gData.keyframes.map((k) => ({ ...k, interpolation: { ...k.interpolation } }));
+  const kfs: ScalarKeyframe[] = gData.keyframes.map((k) => ({ ...k, interpolation: { ...k.interpolation } }));
   let staticDb = gData.staticValue;
   let fadeInMs = Math.round((clip.audio?.fade_in_ticks ?? 5 * TICKS_PER_MS) / TICKS_PER_MS);
   let fadeOutMs = Math.round((clip.audio?.fade_out_ticks ?? 5 * TICKS_PER_MS) / TICKS_PER_MS);
@@ -388,32 +388,40 @@ export function attachClipVolumeCurveOverlay(
 
   async function commitKeyframes(msg: string) {
     const sorted = kfs.slice().sort((a, b) => a.tick - b.tick);
-    await cb.fetchJson("/api/clip/keyframes", {
-      method: "POST",
-      body: JSON.stringify({
-        clip_id: clip.id,
-        channel: "gain_db",
-        keyframes: sorted,
-        static_value: sorted.length === 0 ? staticDb : undefined,
-      }),
-    });
-    await cb.refreshState();
-    await cb.refreshAudioMix();
-    cb.setStatusHint(msg);
+    try {
+      await cb.fetchJson("/api/clip/keyframes", {
+        method: "POST",
+        body: JSON.stringify({
+          clip_id: clip.id,
+          channel: "gain_db",
+          keyframes: sorted,
+          static_value: sorted.length === 0 ? staticDb : undefined,
+        }),
+      });
+      await cb.refreshState();
+      await cb.refreshAudioMix();
+      cb.setStatusHint(msg);
+    } catch (err) {
+      cb.setStatusHint(`Volumen-Fehler: ${String(err)}`);
+    }
   }
 
   async function commitFades(msg: string) {
-    await cb.fetchJson("/api/clip/audio", {
-      method: "POST",
-      body: JSON.stringify({
-        clip_id: clip.id,
-        fade_in_ms: Math.max(0, Math.round(fadeInMs)),
-        fade_out_ms: Math.max(0, Math.round(fadeOutMs)),
-      }),
-    });
-    await cb.refreshState();
-    await cb.refreshAudioMix();
-    cb.setStatusHint(msg);
+    try {
+      await cb.fetchJson("/api/clip/audio", {
+        method: "POST",
+        body: JSON.stringify({
+          clip_id: clip.id,
+          fade_in_ms: Math.max(0, Math.round(fadeInMs)),
+          fade_out_ms: Math.max(0, Math.round(fadeOutMs)),
+        }),
+      });
+      await cb.refreshState();
+      await cb.refreshAudioMix();
+      cb.setStatusHint(msg);
+    } catch (err) {
+      cb.setStatusHint(`Fade-Fehler: ${String(err)}`);
+    }
   }
 
   function renderOverlay() {
@@ -566,13 +574,14 @@ export function attachClipVolumeCurveOverlay(
     const onUp = (ev: PointerEvent) => {
       hitPath.removeEventListener("pointermove", onMove);
       hitPath.removeEventListener("pointerup", onUp);
+      hitPath.removeEventListener("pointercancel", onUp);
       cb.hideHud();
       try {
         hitPath.releasePointerCapture(ev.pointerId);
       } catch {
         // ignore
       }
-      if (moved) {
+      if (moved && ev.type === "pointerup") {
         void commitKeyframes(
           kfs.length === 0
             ? `Clip-Volumen: ${staticDb >= 0 ? "+" : ""}${staticDb.toFixed(1)} dB`
@@ -583,6 +592,7 @@ export function attachClipVolumeCurveOverlay(
 
     hitPath.addEventListener("pointermove", onMove);
     hitPath.addEventListener("pointerup", onUp);
+    hitPath.addEventListener("pointercancel", onUp);
   });
 
   // Double-click on volume line -> insert Volume Keyframe point!
@@ -634,19 +644,21 @@ export function attachClipVolumeCurveOverlay(
       const onUp = (ev: PointerEvent) => {
         el.removeEventListener("pointermove", onMove);
         el.removeEventListener("pointerup", onUp);
+        el.removeEventListener("pointercancel", onUp);
         cb.hideHud();
         try {
           el.releasePointerCapture(ev.pointerId);
         } catch {
           // ignore
         }
-        if (moved) {
+        if (moved && ev.type === "pointerup") {
           void commitFades(`Audio Fade ${isIn ? "In" : "Out"}: ${isIn ? fadeInMs : fadeOutMs} ms`);
         }
       };
 
       el.addEventListener("pointermove", onMove);
       el.addEventListener("pointerup", onUp);
+      el.addEventListener("pointercancel", onUp);
     });
   };
   bindFadeHandle(fadeInHandle, true);

@@ -16,3 +16,6 @@ wgpu.workspace = true
 naga.workspace = true
 bytemuck.workspace = true
 qoi.workspace = true
+
+[lints]
+workspace = true

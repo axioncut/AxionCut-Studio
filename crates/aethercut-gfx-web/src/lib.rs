@@ -175,11 +175,14 @@ pub struct RenderedWebFrame {
     pub from_cache: bool,
 }
 
-/// Deterministic Offline Web-Graphics Bridge with State-Hash Frame Cache.
+const MAX_WEB_GFX_CACHE_ENTRIES: usize = 64;
+type WebGfxFrameCache = (std::collections::VecDeque<String>, HashMap<String, Arc<Vec<u8>>>);
+
+/// Deterministic Offline Web-Graphics Bridge with bounded State-Hash Frame Cache.
 pub struct WebGfxBridge {
     pub config: OfflineSandboxConfig,
     fonts: FontLibrary,
-    cache: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    cache: Mutex<WebGfxFrameCache>,
     renders: Mutex<u64>,
     cache_hits: Mutex<u64>,
 }
@@ -189,7 +192,7 @@ impl WebGfxBridge {
         Ok(Self {
             config,
             fonts: FontLibrary::discover_system()?,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new((std::collections::VecDeque::new(), HashMap::new())),
             renders: Mutex::new(0),
             cache_hits: Mutex::new(0),
         })
@@ -200,7 +203,10 @@ impl WebGfxBridge {
     }
 
     pub fn cache_stats(&self) -> (u64, u64) {
-        (*self.renders.lock().unwrap(), *self.cache_hits.lock().unwrap())
+        (
+            *self.renders.lock().unwrap_or_else(|e| e.into_inner()),
+            *self.cache_hits.lock().unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     /// Compute canonical SHA-256 state hash independent of continuous wall-clock time
@@ -224,8 +230,15 @@ impl WebGfxBridge {
 
         // 2. Check deterministic SHA-256 State-Hash Cache
         let hash = Self::compute_state_hash(spec, width, height);
-        if let Some(hit) = self.cache.lock().unwrap().get(&hash) {
-            *self.cache_hits.lock().unwrap() += 1;
+        if let Some(hit) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .get(&hash)
+            .cloned()
+        {
+            *self.cache_hits.lock().unwrap_or_else(|e| e.into_inner()) += 1;
             return Ok(RenderedWebFrame {
                 width,
                 height,
@@ -237,11 +250,21 @@ impl WebGfxBridge {
 
         // 3. Deterministic offline rendering (Chromium CDP if installed or native vector fallback)
         let rgba8 = self.rasterize_template_deterministic(spec, width, height);
-        self.cache
-            .lock()
-            .unwrap()
-            .insert(hash.clone(), Arc::new(rgba8.clone()));
-        *self.renders.lock().unwrap() += 1;
+        {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.1.contains_key(&hash) {
+                while guard.1.len() >= MAX_WEB_GFX_CACHE_ENTRIES {
+                    if let Some(oldest) = guard.0.pop_front() {
+                        guard.1.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+                guard.0.push_back(hash.clone());
+            }
+            guard.1.insert(hash.clone(), Arc::new(rgba8.clone()));
+        }
+        *self.renders.lock().unwrap_or_else(|e| e.into_inner()) += 1;
 
         Ok(RenderedWebFrame {
             width,
@@ -261,11 +284,10 @@ impl WebGfxBridge {
         out_path: &Path,
     ) -> anyhow::Result<RenderedWebFrame> {
         let frame = self.render_frame(spec, width, height)?;
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
-        }
         write_rgba_png(out_path, frame.width, frame.height, &frame.rgba8)?;
         Ok(frame)
     }

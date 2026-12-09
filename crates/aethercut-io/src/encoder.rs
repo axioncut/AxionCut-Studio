@@ -99,13 +99,11 @@ pub fn probe_available_encoders(width: u32, height: u32, fps: FrameRate) -> Resu
 }
 
 fn pick_audio_sample_fmt(codec: ffmpeg_next::Codec) -> ffmpeg_next::format::Sample {
-    if let Ok(ac) = codec.audio() {
-        if let Some(mut fmts) = ac.formats() {
-            if let Some(first) = fmts.next() {
+    if let Ok(ac) = codec.audio()
+        && let Some(mut fmts) = ac.formats()
+            && let Some(first) = fmts.next() {
                 return first;
             }
-        }
-    }
     ffmpeg_next::format::Sample::F32(ffmpeg_next::format::sample::Type::Planar)
 }
 
@@ -134,11 +132,10 @@ impl Mp4Exporter {
         ensure_ffmpeg_init();
         let selected = probe_available_encoders(cfg.width, cfg.height, cfg.fps)?;
 
-        if let Some(parent) = path.as_ref().parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = path.as_ref().parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
-        }
 
         let mut octx = ffmpeg_next::format::output(path.as_ref())?;
         let global_header = octx
@@ -217,7 +214,7 @@ impl Mp4Exporter {
         mux_opts.set("movflags", "+faststart");
         octx.write_header_with(mux_opts)?;
 
-        let v_scaler = SwsContext::get(
+        let mut v_scaler = SwsContext::get(
             Pixel::RGBA,
             cfg.width,
             cfg.height,
@@ -226,6 +223,20 @@ impl Mp4Exporter {
             cfg.height,
             SwsFlags::BILINEAR,
         )?;
+        // Enforce Rec.709 (BT.709) matrix & MPEG TV-range output to match stream/frame 1-1-1 tags!
+        unsafe {
+            let coeffs_709 = ffmpeg_next::ffi::sws_getCoefficients(ffmpeg_next::ffi::SWS_CS_ITU709);
+            ffmpeg_next::ffi::sws_setColorspaceDetails(
+                v_scaler.as_mut_ptr(),
+                coeffs_709,
+                1, // srcRange = 1 (RGBA full range 0..255)
+                coeffs_709,
+                0, // dstRange = 0 (YUV420P TV/MPEG range 16..235)
+                0,
+                1 << 16,
+                1 << 16,
+            );
+        }
 
         let a_resampler = ffmpeg_next::software::resampling::Context::get(
             ffmpeg_next::format::Sample::F32(ffmpeg_next::format::sample::Type::Packed),

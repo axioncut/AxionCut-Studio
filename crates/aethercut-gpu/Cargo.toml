@@ -16,3 +16,6 @@ bytemuck.workspace = true
 qoi.workspace = true
 png.workspace = true
 pollster = "0.4"
+
+[lints]
+workspace = true

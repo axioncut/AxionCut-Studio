@@ -17,3 +17,6 @@ whisper-rs = { workspace = true, optional = true }
 [features]
 default = []
 whisper = ["dep:whisper-rs"]
+
+[lints]
+workspace = true

@@ -889,7 +889,7 @@ export function initKeyframeEditor(cb: KeyframeEditorCallbacks): KeyframeEditorC
   // =========================================================================
 
   async function commitKeyframes(
-    channelOverride?: KfChannelId,
+    channelOverride?: KfChannelId | "scale_xy",
     kfsOverride?: ScalarKeyframe[],
     staticOverride?: number,
     hint?: string,
@@ -1021,7 +1021,7 @@ export function initKeyframeEditor(cb: KeyframeEditorCallbacks): KeyframeEditorC
     }
   });
 
-  canvas.addEventListener("pointerup", (e) => {
+  const endCanvasDrag = (e: PointerEvent, commit: boolean) => {
     if (!dragMode) return;
     const finished = dragMode;
     dragMode = null;
@@ -1030,11 +1030,13 @@ export function initKeyframeEditor(cb: KeyframeEditorCallbacks): KeyframeEditorC
     } catch {
       // ignore
     }
-    if (finished.kind !== "playhead") {
+    if (commit && finished.kind !== "playhead") {
       renderPointsList();
       void commitKeyframes();
     }
-  });
+  };
+  canvas.addEventListener("pointerup", (e) => endCanvasDrag(e, true));
+  canvas.addEventListener("pointercancel", (e) => endCanvasDrag(e, false));
 
   // Double-click inside plot -> add keyframe at cursor!
   canvas.addEventListener("dblclick", (e) => {
@@ -1206,7 +1208,7 @@ export function initKeyframeEditor(cb: KeyframeEditorCallbacks): KeyframeEditorC
     b.textContent = preset.label;
     b.addEventListener("click", () => {
       if (!activeClip || keyframes.length === 0) return;
-      const idx = selectedIdx >= 0 ? selectedIdx : 0;
+      const idx = Math.max(selectedIdx, 0);
       keyframes[idx].interpolation = { ...preset.interp } as KfInterpolation;
       selectedIdx = idx;
       autoFitY();
@@ -1229,9 +1231,8 @@ export function initKeyframeEditor(cb: KeyframeEditorCallbacks): KeyframeEditorC
           { tick: 0, value: 1.0, interpolation: { mode: "cubic_bezier", x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 } },
           { tick: dur, value: 1.15, interpolation: { mode: "linear" } },
         ];
-        await commitKeyframes("scale_x", kfs, undefined, "Ken Burns Zoom (1.00× → 1.15×) angewendet");
-        await commitKeyframes("scale_y", kfs, undefined, "Ken Burns Zoom (1.00× → 1.15×) angewendet");
         activeChannel = "scale_x";
+        await commitKeyframes("scale_xy", kfs, undefined, "Ken Burns Zoom (1.00× → 1.15×) angewendet");
       } else if (kind === "fade_inout" && !activeIsAudio) {
         const fade = Math.min(Math.round(dur * 0.2), TICKS_PER_SEC);
         const kfs: ScalarKeyframe[] = [
@@ -1248,9 +1249,8 @@ export function initKeyframeEditor(cb: KeyframeEditorCallbacks): KeyframeEditorC
           { tick: 0, value: 0.25, interpolation: { mode: "spring", mass: 1.0, stiffness: 200, damping: 11 } },
           { tick: settle, value: 1.0, interpolation: { mode: "linear" } },
         ];
-        await commitKeyframes("scale_x", kfs, undefined, "Spring Pop-In angewendet");
-        await commitKeyframes("scale_y", kfs, undefined, "Spring Pop-In angewendet");
         activeChannel = "scale_x";
+        await commitKeyframes("scale_xy", kfs, undefined, "Spring Pop-In angewendet");
       } else if (kind === "slide_left" && !activeIsAudio) {
         const slideDur = Math.min(Math.round(dur * 0.35), Math.round(0.9 * TICKS_PER_SEC));
         const kfs: ScalarKeyframe[] = [

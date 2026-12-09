@@ -125,8 +125,8 @@ pub fn spring_reveal(t: f32) -> f32 {
 
 pub fn parse_hex_color(hex: &str, alpha: f32) -> AlphaColor<Srgb> {
     let clean = hex.trim().trim_start_matches('#');
-    if clean.len() == 6 {
-        if let (Ok(r), Ok(g), Ok(b)) = (
+    if clean.len() == 6
+        && let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&clean[0..2], 16),
             u8::from_str_radix(&clean[2..4], 16),
             u8::from_str_radix(&clean[4..6], 16),
@@ -138,7 +138,6 @@ pub fn parse_hex_color(hex: &str, alpha: f32) -> AlphaColor<Srgb> {
                 alpha.clamp(0.0, 1.0),
             ]);
         }
-    }
     AlphaColor::<Srgb>::new([0.23, 0.51, 0.96, alpha.clamp(0.0, 1.0)])
 }
 
@@ -165,7 +164,7 @@ pub fn render_native_template(
 
     let mut ctx = RenderContext::new(w, h);
     let mut resources = Resources::new();
-    let bbox: [f32; 4];
+    
 
     // 16:9 Broadcast Title Safe-Zone (5% margin on all sides)
     let safe_x = fw * 0.05;
@@ -173,7 +172,7 @@ pub fn render_native_template(
     let safe_w = fw * 0.90;
     let safe_h = fh * 0.90;
 
-    match tpl {
+    let bbox: [f32; 4] = match tpl {
         NativeOverlayTemplate::LowerThird {
             title,
             subtitle,
@@ -250,12 +249,12 @@ pub fn render_native_template(
                 cur_y += sub_fit.line_height;
             }
 
-            bbox = [
+            [
                 base_x as f32,
                 base_y as f32,
                 (base_x + card_w) as f32,
                 (base_y + card_h) as f32,
-            ];
+            ]
         }
 
         NativeOverlayTemplate::ChapterCard {
@@ -318,7 +317,7 @@ pub fn render_native_template(
                 ty += fit.line_height;
             }
 
-            bbox = [x0 as f32, y0 as f32, (x0 + card_w) as f32, (y0 + card_h) as f32];
+            [x0 as f32, y0 as f32, (x0 + card_w) as f32, (y0 + card_h) as f32]
         }
 
         NativeOverlayTemplate::CalloutBox {
@@ -372,7 +371,7 @@ pub fn render_native_template(
                     .fill_glyphs(glyphs.into_iter());
                 cy += body_fit.line_height;
             }
-            bbox = [x0 as f32, y0 as f32, (x0 + max_w) as f32, (y0 + box_h) as f32];
+            [x0 as f32, y0 as f32, (x0 + max_w) as f32, (y0 + box_h) as f32]
         }
 
         NativeOverlayTemplate::WordSubtitle {
@@ -421,7 +420,7 @@ pub fn render_native_template(
                     .fill_glyphs(glyphs.into_iter());
                 cur_x += ww + space_w;
             }
-            bbox = [x0, y0, x0 + box_w, y0 + box_h];
+            [x0, y0, x0 + box_w, y0 + box_h]
         }
 
         NativeOverlayTemplate::TrimPathArrow {
@@ -456,12 +455,12 @@ pub fn render_native_template(
                 head_path.close_path();
                 ctx.fill_path(&head_path);
             }
-            bbox = [
+            [
                 p0.x.min(p1.x) as f32,
                 p0.y.min(p1.y) as f32,
                 p0.x.max(p1.x) as f32,
                 p0.y.max(p1.y) as f32,
-            ];
+            ]
         }
 
         NativeOverlayTemplate::HighlightBox {
@@ -481,7 +480,7 @@ pub fn render_native_template(
             ctx.set_paint(parse_hex_color(color_hex, alpha));
             ctx.set_stroke(Stroke::new(*stroke_px as f64 * scale));
             ctx.stroke_path(&rr.to_path(0.1));
-            bbox = [x0 as f32, y0 as f32, (x0 + bw) as f32, (y0 + bh) as f32];
+            [x0 as f32, y0 as f32, (x0 + bw) as f32, (y0 + bh) as f32]
         }
 
         NativeOverlayTemplate::ShortcutBadge { keys, pos_norm } => {
@@ -522,7 +521,7 @@ pub fn render_native_template(
                     cur_x += 22.0 * scale;
                 }
             }
-            bbox = [start_x as f32, y0 as f32, cur_x as f32, (y0 + kh) as f32];
+            [start_x as f32, y0 as f32, cur_x as f32, (y0 + kh) as f32]
         }
 
         NativeOverlayTemplate::ClickRipple {
@@ -538,7 +537,7 @@ pub fn render_native_template(
             ctx.set_paint(parse_hex_color(color_hex, alpha));
             ctx.set_stroke(Stroke::new(4.0 * scale));
             ctx.stroke_path(&Circle::new((cx, cy), r).to_path(0.1));
-            bbox = [(cx - r) as f32, (cy - r) as f32, (cx + r) as f32, (cy + r) as f32];
+            [(cx - r) as f32, (cy - r) as f32, (cx + r) as f32, (cy + r) as f32]
         }
 
         NativeOverlayTemplate::ProgressBar {
@@ -560,9 +559,9 @@ pub fn render_native_template(
                 let mx = fw * m.clamp(0.0, 1.0) as f64;
                 ctx.fill_rect(&Rect::new(mx - 1.5 * scale, y0, mx + 1.5 * scale, fh));
             }
-            bbox = [0.0, y0 as f32, fw as f32, fh as f32];
+            [0.0, y0 as f32, fw as f32, fh as f32]
         }
-    }
+    };
 
     let mut target = Pixmap::new(w, h);
     ctx.flush();

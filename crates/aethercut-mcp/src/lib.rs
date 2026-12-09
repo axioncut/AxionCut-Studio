@@ -111,7 +111,7 @@ mod gate1_e2e_test {
                 },
                 IrOp::PlaceClip {
                     track_id: "v1".into(),
-                    clip: Clip {
+                    clip: Box::new(Clip {
                         id: "c_vfr".into(),
                         asset_id: "a_vfr".into(),
                         timeline_start: 0,
@@ -128,11 +128,11 @@ mod gate1_e2e_test {
                             duration_ticks: 300 * TICKS_PER_MS,
                         }),
                         trigger_anchor: None,
-                    },
+                    }),
                 },
                 IrOp::PlaceClip {
                     track_id: "v1".into(),
-                    clip: Clip {
+                    clip: Box::new(Clip {
                         id: "c_gs".into(),
                         asset_id: "a_gs".into(),
                         timeline_start: 1500 * TICKS_PER_MS,
@@ -149,7 +149,7 @@ mod gate1_e2e_test {
                         }),
                         transition_out: None,
                         trigger_anchor: None,
-                    },
+                    }),
                 },
                 IrOp::ApplyJCut {
                     clip_id: "c_gs".into(),
@@ -350,7 +350,7 @@ mod gate1_e2e_test {
                 },
                 IrOp::PlaceClip {
                     track_id: "v1_slides".into(),
-                    clip: Clip {
+                    clip: Box::new(Clip {
                         id: "c_slide_1".into(),
                         asset_id: slide_id,
                         timeline_start: 0,
@@ -364,11 +364,11 @@ mod gate1_e2e_test {
                         transition_in: None,
                         transition_out: None,
                         trigger_anchor: None,
-                    },
+                    }),
                 },
                 IrOp::PlaceClip {
                     track_id: "v2_presenter".into(),
-                    clip: Clip {
+                    clip: Box::new(Clip {
                         id: "c_presenter".into(),
                         asset_id: "a_presenter".into(),
                         timeline_start: 0,
@@ -382,7 +382,7 @@ mod gate1_e2e_test {
                         transition_in: None,
                         transition_out: None,
                         trigger_anchor: None,
-                    },
+                    }),
                 },
             ],
         };
@@ -595,7 +595,7 @@ mod gate1_e2e_test {
                 IrOp::AddTrack { id: "v3_gfx".into(), name: "Motion Graphics".into(), kind: TrackKind::Video },
                 IrOp::PlaceClip {
                     track_id: "v1_bg".into(),
-                    clip: Clip {
+                    clip: Box::new(Clip {
                         id: "c_slide".into(),
                         asset_id: slide_id,
                         timeline_start: 0,
@@ -609,11 +609,11 @@ mod gate1_e2e_test {
                         transition_in: None,
                         transition_out: None,
                         trigger_anchor: None,
-                    },
+                    }),
                 },
                 IrOp::PlaceClip {
                     track_id: "v1_bg".into(),
-                    clip: Clip {
+                    clip: Box::new(Clip {
                         id: "c_screen".into(),
                         asset_id: "a_vfr".into(),
                         timeline_start: 1000 * TICKS_PER_MS,
@@ -627,11 +627,11 @@ mod gate1_e2e_test {
                         transition_in: None,
                         transition_out: None,
                         trigger_anchor: None,
-                    },
+                    }),
                 },
                 IrOp::PlaceClip {
                     track_id: "v2_pres".into(),
-                    clip: Clip {
+                    clip: Box::new(Clip {
                         id: "c_pres".into(),
                         asset_id: "a_gs".into(),
                         timeline_start: 0,
@@ -645,11 +645,11 @@ mod gate1_e2e_test {
                         transition_in: None,
                         transition_out: None,
                         trigger_anchor: None,
-                    },
+                    }),
                 },
                 IrOp::PlaceClip {
                     track_id: "v3_gfx".into(),
-                    clip: Clip {
+                    clip: Box::new(Clip {
                         id: "c_lt".into(),
                         asset_id: "a_lower_third".into(),
                         timeline_start: 0,
@@ -663,7 +663,7 @@ mod gate1_e2e_test {
                         transition_in: None,
                         transition_out: None,
                         trigger_anchor: None,
-                    },
+                    }),
                 },
             ],
         };

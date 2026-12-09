@@ -6,8 +6,10 @@
 export interface DecodedQoi {
   width: number;
   height: number;
-  rgba: Uint8ClampedArray;
+  rgba: Uint8ClampedArray<ArrayBuffer>;
 }
+
+const MAX_QOI_PIXELS = 7680 * 4320; // 8K safety cap against corrupt headers
 
 export function decodeQoi(bytes: Uint8Array): DecodedQoi {
   if (bytes.length < 22 || bytes[0] !== 0x71 || bytes[1] !== 0x6f || bytes[2] !== 0x69 || bytes[3] !== 0x66) {
@@ -17,6 +19,9 @@ export function decodeQoi(bytes: Uint8Array): DecodedQoi {
   const width = view.getUint32(4, false);
   const height = view.getUint32(8, false);
   const pixelCount = width * height;
+  if (width === 0 || height === 0 || !Number.isSafeInteger(pixelCount) || pixelCount > MAX_QOI_PIXELS) {
+    throw new Error(`Invalid QOI dimensions: ${width}x${height}`);
+  }
   const out = new Uint8ClampedArray(pixelCount * 4);
 
   const index = new Uint8Array(64 * 4);
@@ -31,10 +36,12 @@ export function decodeQoi(bytes: Uint8Array): DecodedQoi {
     } else if (p < end) {
       const b1 = bytes[p++];
       if (b1 === 0xfe) {
+        if (p + 3 > end) throw new Error("Truncated QOI RGB opcode");
         r = bytes[p++];
         g = bytes[p++];
         b = bytes[p++];
       } else if (b1 === 0xff) {
+        if (p + 4 > end) throw new Error("Truncated QOI RGBA opcode");
         r = bytes[p++];
         g = bytes[p++];
         b = bytes[p++];
@@ -50,6 +57,7 @@ export function decodeQoi(bytes: Uint8Array): DecodedQoi {
         g = (g + ((b1 >> 2) & 0x03) - 2) & 0xff;
         b = (b + (b1 & 0x03) - 2) & 0xff;
       } else if ((b1 & 0xc0) === 0x80) {
+        if (p + 1 > end) throw new Error("Truncated QOI LUMA opcode");
         const b2 = bytes[p++];
         const vg = (b1 & 0x3f) - 32;
         r = (r + vg - 8 + ((b2 >> 4) & 0x0f)) & 0xff;

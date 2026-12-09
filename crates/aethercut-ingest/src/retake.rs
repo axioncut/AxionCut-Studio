@@ -146,7 +146,7 @@ pub fn build_cut_by_transcript_ops(
 
         ops.push(IrOp::PlaceClip {
             track_id: track_id.to_string(),
-            clip: Clip {
+            clip: Box::new(Clip {
                 id: format!("cut_{asset_id}_{kept_idx:03}"),
                 asset_id: asset_id.to_string(),
                 timeline_start: cursor,
@@ -160,7 +160,7 @@ pub fn build_cut_by_transcript_ops(
                 transition_in: None,
                 transition_out: None,
                 trigger_anchor: None,
-            },
+            }),
         });
         cursor += dur;
         kept_idx += 1;
@@ -190,7 +190,7 @@ pub fn build_remove_silences_ops(
         }
         ops.push(IrOp::PlaceClip {
             track_id: track_id.to_string(),
-            clip: Clip {
+            clip: Box::new(Clip {
                 id: format!("nosilence_{asset_id}_{idx:03}"),
                 asset_id: asset_id.to_string(),
                 timeline_start: cursor,
@@ -204,7 +204,7 @@ pub fn build_remove_silences_ops(
                 transition_in: None,
                 transition_out: None,
                 trigger_anchor: None,
-            },
+            }),
         });
         cursor += dur;
     }

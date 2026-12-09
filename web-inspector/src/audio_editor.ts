@@ -425,7 +425,9 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
       chkDenoise,
       slGate,
       slDeess,
-    ].forEach((el) => (el.disabled = disabled));
+    ].forEach((el) => {
+      el.disabled = disabled;
+    });
 
     if (!clip) {
       analysis = null;
@@ -494,13 +496,18 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
     valDeess.textContent = `${Math.round(curDsp.deesser_strength * 100)}%`;
   }
 
+  let analysisSeq = 0;
+
   async function refreshActiveAnalysis() {
     if (!activeClip) return;
+    const reqClipId = activeClip.id;
+    const reqSeq = ++analysisSeq;
     const thresh = Number(slSilThresh.value) || -38;
     try {
       const resp = await cb.fetchJson<ClipAnalyzeResp>(
-        `/api/audio/clip_analyze?clip_id=${encodeURIComponent(activeClip.id)}&bins=240&threshold_db=${thresh}&min_ms=320`,
+        `/api/audio/clip_analyze?clip_id=${encodeURIComponent(reqClipId)}&bins=240&threshold_db=${thresh}&min_ms=320`,
       );
+      if (reqSeq !== analysisSeq || activeClip?.id !== reqClipId) return;
       analysis = resp;
       mPeakEl.textContent = resp.peak_dbfs <= -90 ? "-∞" : `${resp.peak_dbfs.toFixed(1)} dB`;
       mPeakEl.className = `tele-val ${resp.peak_dbfs > -0.3 ? "bad" : "good"}`;
@@ -510,6 +517,7 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
       btnCutSil.disabled = resp.silences.length === 0;
       drawWaveform();
     } catch {
+      if (reqSeq !== analysisSeq || activeClip?.id !== reqClipId) return;
       analysis = null;
       mPeakEl.textContent = "Kein Audio";
       mRmsEl.textContent = "--";
@@ -799,7 +807,7 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
     // Active biquads
     const sr = 48000;
     const filters: BiquadCoeff[] = [];
-    if (curDsp.hpf_hz >= 20) filters.push(bqHighPass(sr, curDsp.hpf_hz, 0.7071));
+    if (curDsp.hpf_hz >= 20) filters.push(bqHighPass(sr, curDsp.hpf_hz, Math.SQRT1_2));
     if (Math.abs(curDsp.eq_low_db) >= 0.05) filters.push(bqLowShelf(sr, 120, 0.7, curDsp.eq_low_db));
     if (Math.abs(curDsp.eq_mid_db) >= 0.05) filters.push(bqPeaking(sr, curDsp.eq_mid_hz, 1.0, curDsp.eq_mid_db));
     if (Math.abs(curDsp.eq_high_db) >= 0.05) filters.push(bqHighShelf(sr, 8000, 0.7, curDsp.eq_high_db));
@@ -991,7 +999,7 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
     }
   });
 
-  wfCanvas.addEventListener("pointerup", (e) => {
+  const endWfDrag = (e: PointerEvent, commit: boolean) => {
     if (!wfDrag) return;
     const done = wfDrag;
     wfDrag = null;
@@ -1000,12 +1008,15 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
     } catch {
       // ignore
     }
+    if (!commit) return;
     if (done.kind === "fade_in" || done.kind === "fade_out") {
       void commitAudioEditor({ hint: `Audio Fade aktualisiert (In ${curFadeInMs}ms / Out ${curFadeOutMs}ms)` });
     } else if (done.kind === "env_kf") {
       void commitGainEnvelope();
     }
-  });
+  };
+  wfCanvas.addEventListener("pointerup", (e) => endWfDrag(e, true));
+  wfCanvas.addEventListener("pointercancel", (e) => endWfDrag(e, false));
 
   // Double-click on waveform -> add Volume Envelope Keyframe!
   wfCanvas.addEventListener("dblclick", (e) => {
@@ -1250,7 +1261,7 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
     winOffsetY = dragWin.origY + (e.clientY - dragWin.startY);
     popupWindow.style.transform = `translate(${winOffsetX}px, ${winOffsetY}px)`;
   });
-  titlebar.addEventListener("pointerup", (e) => {
+  const endTitleDrag = (e: PointerEvent) => {
     if (!dragWin) return;
     dragWin = null;
     try {
@@ -1258,7 +1269,9 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
     } catch {
       // ignore
     }
-  });
+  };
+  titlebar.addEventListener("pointerup", endTitleDrag);
+  titlebar.addEventListener("pointercancel", endTitleDrag);
   titlebar.addEventListener("dblclick", (e) => {
     if ((e.target as HTMLElement).closest("button, select, input")) return;
     winOffsetX = 0;

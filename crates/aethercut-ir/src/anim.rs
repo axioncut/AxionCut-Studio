@@ -4,10 +4,11 @@ use crate::time::{Tick, ticks_to_seconds};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum Interpolation {
     Hold,
+    #[default]
     Linear,
     CubicBezier {
         x1: f64,
@@ -20,12 +21,6 @@ pub enum Interpolation {
         stiffness: f64,
         damping: f64,
     },
-}
-
-impl Default for Interpolation {
-    fn default() -> Self {
-        Self::Linear
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -56,7 +51,7 @@ impl<T> Animatable<T> {
     }
 }
 
-pub trait Interpolate: Clone {
+pub trait Interpolate: Clone + Default {
     fn lerp(&self, other: &Self, t: f64) -> Self;
 }
 
@@ -95,10 +90,9 @@ impl<T: Interpolate> Animatable<T> {
         match self {
             Animatable::Static(v) => v.clone(),
             Animatable::Keyframed { keyframes } => {
-                assert!(
-                    !keyframes.is_empty(),
-                    "Animatable::Keyframed must contain at least one keyframe"
-                );
+                if keyframes.is_empty() {
+                    return T::default();
+                }
                 if keyframes.len() == 1 || tick <= keyframes[0].tick {
                     return keyframes[0].value.clone();
                 }
@@ -150,9 +144,11 @@ fn eval_cubic_bezier(x: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
     let sample_y = |t: f64| ((3.0 * (1.0 - t) * (1.0 - t) * y1) + (3.0 * (1.0 - t) * t * y2) + t * t) * t;
 
     let mut t = x;
+    let mut converged = false;
     for _ in 0..8 {
         let err = sample_x(t) - x;
         if err.abs() < 1e-7 {
+            converged = true;
             break;
         }
         let d = sample_dx(t);
@@ -160,6 +156,24 @@ fn eval_cubic_bezier(x: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
             break;
         }
         t = (t - err / d).clamp(0.0, 1.0);
+    }
+    if !converged {
+        // Deterministic bisection fallback for steep/flat tangents
+        let mut lo = 0.0f64;
+        let mut hi = 1.0f64;
+        t = x;
+        for _ in 0..24 {
+            let sx = sample_x(t);
+            if (sx - x).abs() < 1e-7 {
+                break;
+            }
+            if sx < x {
+                lo = t;
+            } else {
+                hi = t;
+            }
+            t = 0.5 * (lo + hi);
+        }
     }
     sample_y(t)
 }

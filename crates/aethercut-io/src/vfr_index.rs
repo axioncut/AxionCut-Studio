@@ -51,11 +51,10 @@ pub struct FrameIndexStore {
 
 impl FrameIndexStore {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, IndexError> {
-        if let Some(parent) = db_path.as_ref().parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = db_path.as_ref().parent()
+            && !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
             }
-        }
         let conn = Connection::open(db_path)?;
         Self::init(conn)
     }

@@ -19,3 +19,6 @@ ffmpeg-next = { workspace = true, optional = true }
 [features]
 default = ["ffmpeg"]
 ffmpeg = ["dep:ffmpeg-next"]
+
+[lints]
+workspace = true

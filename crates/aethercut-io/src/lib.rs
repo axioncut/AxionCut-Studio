@@ -68,7 +68,7 @@ mod integration_tests {
         };
         let mut exporter = Mp4Exporter::create(&out_path, &cfg).unwrap();
         let mut frame = vec![0u8; 320 * 180 * 4];
-        for px in frame.chunks_exact_mut(4) {
+        for px in frame.as_chunks_mut::<4>().0 {
             px[0] = 30;
             px[1] = 64;
             px[2] = 175;

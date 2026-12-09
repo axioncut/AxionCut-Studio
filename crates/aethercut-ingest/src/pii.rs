@@ -56,7 +56,8 @@ pub fn frame_diff_ratio(prev_rgba: &[u8], curr_rgba: &[u8]) -> f32 {
     // Sample every 16th pixel for sub-millisecond change detection on 1080p frames
     let mut sum = 0u64;
     let mut count = 0u64;
-    for idx in (0..prev_rgba.len()).step_by(64) {
+    let limit = prev_rgba.len().saturating_sub(2);
+    for idx in (0..limit).step_by(64) {
         sum += prev_rgba[idx].abs_diff(curr_rgba[idx]) as u64;
         sum += prev_rgba[idx + 1].abs_diff(curr_rgba[idx + 1]) as u64;
         sum += prev_rgba[idx + 2].abs_diff(curr_rgba[idx + 2]) as u64;

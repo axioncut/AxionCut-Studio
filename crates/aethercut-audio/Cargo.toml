@@ -10,3 +10,6 @@ thiserror.workspace = true
 serde.workspace = true
 rubato.workspace = true
 audioadapter-buffers = "5.2"
+
+[lints]
+workspace = true

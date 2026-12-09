@@ -28,11 +28,10 @@ pub struct IngestDb {
 
 impl IngestDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, rusqlite::Error> {
-        if let Some(parent) = path.as_ref().parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = path.as_ref().parent()
+            && !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
             }
-        }
         let conn = Connection::open(path)?;
         Self::init(conn)
     }

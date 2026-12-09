@@ -258,7 +258,7 @@ pub fn render_demo_explainer(out_dir: &Path, fixtures_dir: &Path) -> anyhow::Res
         .as_u64()
         .unwrap();
 
-    let mk_clip = |id: &str, aid: &str, start_ms: i64, dur_ms: i64, fade_ms: i64| Clip {
+    let mk_clip = |id: &str, aid: &str, start_ms: i64, dur_ms: i64, fade_ms: i64| Box::new(Clip {
         id: id.into(),
         asset_id: aid.into(),
         timeline_start: start_ms * TICKS_PER_MS,
@@ -286,7 +286,7 @@ pub fn render_demo_explainer(out_dir: &Path, fixtures_dir: &Path) -> anyhow::Res
             None
         },
         trigger_anchor: None,
-    };
+    });
 
     let tx = IrTransaction {
         base_revision_id: rev,

@@ -56,7 +56,10 @@ pub fn build_smart_zoom_transform(
         interpolation: ease,
     }];
 
-    for roi in rois {
+    let mut sorted_rois: Vec<&SmartZoomRoi> = rois.iter().collect();
+    sorted_rois.sort_by_key(|r| r.start_tick);
+
+    for roi in sorted_rois {
         let ramp = roi.ramp_ms.max(50) * TICKS_PER_MS;
         let rw = roi.roi_norm[2].clamp(0.20, 1.0);
         let rh = roi.roi_norm[3].clamp(0.20, 1.0);
@@ -72,7 +75,7 @@ pub fn build_smart_zoom_transform(
         let ty = ((0.5 - cy) * ch * zoom).clamp(-max_ty, max_ty);
 
         let pre = (roi.start_tick - ramp).max(0);
-        let hold_in = roi.start_tick;
+        let hold_in = roi.start_tick.max(pre);
         let hold_out = roi.end_tick.max(hold_in + ramp);
         let post = hold_out + ramp;
 
@@ -86,6 +89,24 @@ pub fn build_smart_zoom_transform(
         scale_kfs.push(Keyframe { tick: hold_out, value: [zoom, zoom], interpolation: ease });
         scale_kfs.push(Keyframe { tick: post, value: [1.0, 1.0], interpolation: Interpolation::Linear });
     }
+
+    // Ensure keyframes are strictly monotonic with unique ticks (latest value wins on ties)
+    let normalize_kfs = |kfs: &mut Vec<Keyframe<[f32; 2]>>| {
+        kfs.sort_by_key(|k| k.tick);
+        let mut deduped: Vec<Keyframe<[f32; 2]>> = Vec::with_capacity(kfs.len());
+        for kf in kfs.drain(..) {
+            if let Some(last) = deduped.last_mut()
+                && last.tick == kf.tick
+            {
+                *last = kf;
+            } else {
+                deduped.push(kf);
+            }
+        }
+        *kfs = deduped;
+    };
+    normalize_kfs(&mut pos_kfs);
+    normalize_kfs(&mut scale_kfs);
 
     Transform2D {
         position: Animatable::Keyframed { keyframes: pos_kfs },

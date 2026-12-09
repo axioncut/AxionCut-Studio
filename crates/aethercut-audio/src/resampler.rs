@@ -32,11 +32,19 @@ pub fn resample_stereo_f32(
     if in_frames == 0 {
         return Ok(Vec::new());
     }
+    if !drift_ppm.is_finite() || drift_ppm.abs() >= 500_000.0 {
+        return Err(AudioError::Resample(format!(
+            "drift_ppm out of valid range (-500000..500000): {drift_ppm}"
+        )));
+    }
     if in_rate == out_rate && drift_ppm.abs() < 1e-6 {
         return Ok(interleaved_in.to_vec());
     }
 
     let ratio = (out_rate as f64 / in_rate as f64) * (1.0 - drift_ppm * 1e-6);
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return Err(AudioError::Resample(format!("invalid resample ratio: {ratio}")));
+    }
     let params = SincInterpolationParameters {
         sinc_len: 128,
         f_cutoff: Some(0.95),

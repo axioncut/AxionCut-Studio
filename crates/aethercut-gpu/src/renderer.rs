@@ -163,6 +163,7 @@ impl GpuCompositor {
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
@@ -172,31 +173,30 @@ impl GpuCompositor {
         let mut canvas_a = make_canvas("canvas_a");
         let mut canvas_b = make_canvas("canvas_b");
 
-        // Zero-initialize canvas_a (transparent black in linear premultiplied)
-        let zero_f16 = vec![0u8; (width as usize) * (height as usize) * 8];
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &canvas_a,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &zero_f16,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 8),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-
         let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("compositor_encoder"),
         });
+
+        // Zero-initialize canvas_a directly on the GPU via LoadOp::Clear (no 16.6 MB CPU upload!)
+        {
+            let clear_view = canvas_a.create_view(&Default::default());
+            let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear_canvas_a"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &clear_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
 
         let wg_x = width.div_ceil(16);
         let wg_y = height.div_ceil(16);
@@ -366,7 +366,7 @@ impl GpuCompositor {
                 BlendMode::Screen => 2,
                 BlendMode::Overlay => 3,
                 BlendMode::Add => 4,
-                BlendMode::SoftLight => 3,
+                BlendMode::SoftLight => 5,
             };
             let uni = LayerUniforms {
                 canvas_size: [width as f32, height as f32],
@@ -630,7 +630,7 @@ pub fn build_contact_sheet(
     let out_w = cols * tile_w;
     let out_h = rows * tile_h;
     let mut out = vec![16u8; (out_w as usize) * (out_h as usize) * 4];
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
 
@@ -639,6 +639,9 @@ pub fn build_contact_sheet(
         let r = (idx as u32) / cols;
         if r >= rows {
             break;
+        }
+        if *sw == 0 || *sh == 0 {
+            continue;
         }
         let ox = c * tile_w;
         let oy = r * tile_h;
@@ -662,9 +665,9 @@ pub fn build_contact_sheet(
         for by in 0..bar_h {
             for bx in 0..bar_w {
                 let d_off = (((oy + by) * out_w + (ox + bx)) * 4) as usize;
-                out[d_off] = out[d_off] / 4;
-                out[d_off + 1] = out[d_off + 1] / 4;
-                out[d_off + 2] = out[d_off + 2] / 4;
+                out[d_off] /= 4;
+                out[d_off + 1] /= 4;
+                out[d_off + 2] /= 4;
                 out[d_off + 3] = 255;
             }
         }
@@ -778,8 +781,10 @@ mod tests {
 
         // Verify live GPU color_grade.wgsl pass shifts RGB gain accurately
         let mid_gray = vec![128u8; 64 * 64 * 4];
-        let mut warm_grade = ColorGradeParams::default();
-        warm_grade.gain = [1.5, 1.0, 0.6];
+        let warm_grade = ColorGradeParams {
+            gain: [1.5, 1.0, 0.6],
+            ..Default::default()
+        };
         let graded = comp
             .render_layers(
                 64,

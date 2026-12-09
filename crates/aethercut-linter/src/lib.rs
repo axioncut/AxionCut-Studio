@@ -127,8 +127,8 @@ pub fn lint_project(doc: &ProjectDocument, ctx: &LintContext) -> LintReport {
 
         // Orphaned Word-Anchor check
         for clip in &sorted {
-            if let Some(ref anchor) = clip.trigger_anchor {
-                if !all_clip_ids.contains(anchor.clip_id.as_str()) {
+            if let Some(ref anchor) = clip.trigger_anchor
+                && !all_clip_ids.contains(anchor.clip_id.as_str()) {
                     issues.push(LintIssue {
                         code: "ORPHANED_ANCHOR".into(),
                         severity: LintSeverity::Error,
@@ -141,7 +141,6 @@ pub fn lint_project(doc: &ProjectDocument, ctx: &LintContext) -> LintReport {
                         suggested_fix_tool: Some("project.apply_patch".into()),
                     });
                 }
-            }
         }
     }
 
@@ -205,8 +204,8 @@ pub fn lint_project(doc: &ProjectDocument, ctx: &LintContext) -> LintReport {
     }
 
     // 4. Audio Clipping Check (> -0.5 dBFS / dBTP)
-    if let Some(peak_db) = ctx.audio_peak_dbfs {
-        if peak_db > -0.5 {
+    if let Some(peak_db) = ctx.audio_peak_dbfs
+        && peak_db > -0.5 {
             issues.push(LintIssue {
                 code: "AUDIO_CLIPPING".into(),
                 severity: LintSeverity::Error,
@@ -216,7 +215,6 @@ pub fn lint_project(doc: &ProjectDocument, ctx: &LintContext) -> LintReport {
                 suggested_fix_tool: Some("audio.normalize_loudness".into()),
             });
         }
-    }
 
     // 5. Mandatory Human Signoff Gate when PII was detected in screencasts
     if ctx.unresolved_pii_count > 0 {

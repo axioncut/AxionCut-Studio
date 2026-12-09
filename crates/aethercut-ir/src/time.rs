@@ -68,6 +68,12 @@ impl FrameRate {
 
     /// Convert a frame index to exact ticks.
     pub fn frame_to_ticks(self, frame_index: i64) -> Result<Tick, TimeError> {
+        if self.num == 0 || self.den == 0 {
+            return Err(TimeError::InvalidRate {
+                num: self.num,
+                den: self.den,
+            });
+        }
         let numer = (frame_index as i128)
             .checked_mul(TICKS_PER_SEC as i128)
             .and_then(|v| v.checked_mul(self.den as i128))
@@ -78,6 +84,12 @@ impl FrameRate {
 
     /// Convert ticks to the floor frame index.
     pub fn ticks_to_frame_floor(self, ticks: Tick) -> Result<i64, TimeError> {
+        if self.num == 0 || self.den == 0 {
+            return Err(TimeError::InvalidRate {
+                num: self.num,
+                den: self.den,
+            });
+        }
         let numer = (ticks as i128)
             .checked_mul(self.num as i128)
             .ok_or(TimeError::Overflow)?;
@@ -89,6 +101,9 @@ impl FrameRate {
     }
 
     pub fn as_f64(self) -> f64 {
+        if self.den == 0 {
+            return 0.0;
+        }
         (self.num as f64) / (self.den as f64)
     }
 }
@@ -195,6 +210,12 @@ impl AudioCadenceAccumulator {
 
     /// Returns the exact integer number of audio samples belonging to the next video frame.
     pub fn next_frame_samples(&mut self) -> Result<usize, TimeError> {
+        if self.fps.num == 0 || self.fps.den == 0 {
+            return Err(TimeError::InvalidRate {
+                num: self.fps.num,
+                den: self.fps.den,
+            });
+        }
         self.frame_index += 1;
         // Exact cumulative sample position at end of `frame_index`, rounded to nearest integer:
         // round(frame_index * sample_rate * fps.den / fps.num)

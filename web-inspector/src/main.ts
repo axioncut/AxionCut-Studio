@@ -381,7 +381,6 @@ let lastRequestStart = 0;
 let pendingPin: { tick: number; x: number; y: number } | null = null;
 let selectedClipId: string | null = null;
 let isScrubbingTimeline = false;
-let scrubPointerId: number | null = null;
 let activeTool: TimelineTool = "select";
 let snappingEnabled = true;
 let activeDrag: ActiveDrag | null = null;
@@ -409,11 +408,34 @@ let exportPollTimer: number | null = null;
 let completedExportJobId: string | null = null;
 let completedExportFilename = "aethercut_export.mp4";
 
-// Caches for zero-flicker timeline thumbnails & audio waveforms
+// Caches for zero-flicker timeline thumbnails & audio waveforms (bounded + revoked!)
+const MAX_THUMB_CACHE = 300;
 const thumbUrlCache = new Map<string, string>();
 const thumbPromiseCache = new Map<string, Promise<string | null>>();
 const waveformCache = new Map<string, number[]>();
 const waveformPromiseCache = new Map<string, Promise<number[] | null>>();
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function clearProjectMediaCaches() {
+  for (const url of thumbUrlCache.values()) {
+    URL.revokeObjectURL(url);
+  }
+  thumbUrlCache.clear();
+  thumbPromiseCache.clear();
+  waveformCache.clear();
+  waveformPromiseCache.clear();
+  audioRawWavRev = null;
+  audioDecodedRev = null;
+  audioBuffer = null;
+}
 
 function fpsValue(): number {
   return summary ? summary.fps[0] / summary.fps[1] : 30;
@@ -505,6 +527,14 @@ function loadThumbnailUrl(assetId: string, tick: number, w = 160, h = 90): Promi
       if (!res.ok) return null;
       const blob = await res.blob();
       const objUrl = URL.createObjectURL(blob);
+      if (thumbUrlCache.size >= MAX_THUMB_CACHE) {
+        const oldestKey = thumbUrlCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          const oldUrl = thumbUrlCache.get(oldestKey);
+          if (oldUrl) URL.revokeObjectURL(oldUrl);
+          thumbUrlCache.delete(oldestKey);
+        }
+      }
       thumbUrlCache.set(key, objUrl);
       return objUrl;
     })
@@ -569,7 +599,7 @@ function drawQoiToCanvas(qoiBytes: Uint8Array) {
     canvas.height = decoded.height;
   }
   ctx.putImageData(
-    new ImageData(new Uint8ClampedArray(decoded.rgba), decoded.width, decoded.height),
+    new ImageData(decoded.rgba, decoded.width, decoded.height),
     0,
     0,
   );
@@ -639,10 +669,19 @@ async function bootstrap() {
   connectWebSocket();
 }
 
+let refreshEpoch = 0;
+
 async function refreshState() {
-  summary = await fetchJson<ProjectSummary>("/api/summary");
-  details = await fetchJson<ProjectDetails>("/api/project");
-  comments = await fetchJson<ReviewComment[]>("/api/comments");
+  const epoch = ++refreshEpoch;
+  const [nextSummary, nextDetails, nextComments] = await Promise.all([
+    fetchJson<ProjectSummary>("/api/summary"),
+    fetchJson<ProjectDetails>("/api/project"),
+    fetchJson<ReviewComment[]>("/api/comments"),
+  ]);
+  if (epoch !== refreshEpoch) return;
+  summary = nextSummary;
+  details = nextDetails;
+  comments = nextComments;
 
   const fpsStr = fpsValue().toFixed(2);
   projectNameEl.textContent = summary.name;
@@ -951,13 +990,13 @@ function renderMediaPool() {
     info.className = "media-info";
     info.innerHTML = `
       <div class="media-top">
-        <span class="media-name" title="${asset.path}">${asset.id}</span>
+        <span class="media-name" title="${escapeHtml(asset.path)}">${escapeHtml(asset.id)}</span>
         <div class="media-actions">
           ${asset.is_vfr ? `<span class="media-tag vfr">VFR</span>` : ""}
-          <span class="media-tag">${asset.kind.toUpperCase()}</span>
+          <span class="media-tag">${escapeHtml(asset.kind.toUpperCase())}</span>
         </div>
       </div>
-      <div class="media-meta" title="${fname}">${fname} · ${dim} · ${dur}</div>
+      <div class="media-meta" title="${escapeHtml(fname)}">${escapeHtml(fname)} · ${escapeHtml(dim)} · ${escapeHtml(dur)}</div>
     `;
 
     const addBtn = document.createElement("button");
@@ -998,7 +1037,7 @@ function renderMediaPool() {
 async function placeAssetOnTimeline(asset: AssetRecord, explicitTrackId?: string, explicitStartTick?: number) {
   if (!details) return;
   const isAudio = asset.kind.toLowerCase() === "audio";
-  let targetTrack =
+  const targetTrack =
     (explicitTrackId ? details.tracks.find((t) => t.id === explicitTrackId) : undefined) ??
     (selectedTargetTrackId
       ? details.tracks.find((t) => t.id === selectedTargetTrackId && (t.kind === "audio") === isAudio)
@@ -1142,7 +1181,7 @@ function renderMarkers() {
     row.innerHTML = `
       <span class="marker-flag"></span>
       <div style="flex:1;min-width:0">
-        <div class="media-name">${m.label}</div>
+        <div class="media-name">${escapeHtml(m.label)}</div>
         <div class="media-meta">${formatTc(m.tick)}</div>
       </div>
     `;
@@ -1250,16 +1289,25 @@ function renderTimeline() {
 
     const lanesWidthPx = Math.max(600, timelineLanesInner.getBoundingClientRect().width || timelineLanesScroll.clientWidth * (zoomPct / 100));
 
-    // Render Ruler Ticks
-    const stepSec = zoomPct >= 220 ? 0.5 : 1.0;
-    for (let s = 0; s <= totalSec + 0.001; s += stepSec) {
+    // Render Adaptive Ruler Ticks (zero overlapping HH:MM:SS:FF labels at any zoom/duration!)
+    const pxPerSec = lanesWidthPx / Math.max(0.1, totalSec);
+    const majorSteps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+    const majorSec = majorSteps.find((st) => st * pxPerSec >= 84) ?? 600;
+    const minorDiv = majorSec >= 10 ? 5 : 2;
+    const minorSec = majorSec / minorDiv;
+    const drawMinors = minorSec * pxPerSec >= 14;
+    const stepSec = drawMinors ? minorSec : majorSec;
+    const maxTicks = Math.min(2000, Math.ceil(totalSec / stepSec));
+    for (let idx = 0; idx <= maxTicks; idx++) {
+      const s = idx * stepSec;
+      if (s > totalSec + 0.0001) break;
       const pct = Math.min(100, (s / totalSec) * 100);
-      const isMajor = Math.abs(s - Math.round(s)) < 0.01;
+      const isMajor = !drawMinors || idx % minorDiv === 0;
       const tickEl = document.createElement("div");
       tickEl.className = `ruler-tick ${isMajor ? "major" : "minor"}`;
       tickEl.style.left = `${pct}%`;
       rulerFrag.appendChild(tickEl);
-      if (isMajor && s < totalSec - 0.12) {
+      if (isMajor && s * pxPerSec <= lanesWidthPx - 76) {
         const lbl = document.createElement("span");
         lbl.className = "ruler-label";
         lbl.style.left = `${pct}%`;
@@ -1312,8 +1360,8 @@ function renderTimeline() {
     hdr.style.height = `${trackH}px`;
     hdr.title = `Klicken = Zielspur · Unteren Rand ziehen = Spur-Höhe ändern`;
     hdr.innerHTML = `
-      <span class="track-badge ${isAudio ? "audio" : ""}">${badge}</span>
-      <span class="track-hdr-name" title="${track.name}">${track.name}</span>
+      <span class="track-badge ${isAudio ? "audio" : ""}">${escapeHtml(badge)}</span>
+      <span class="track-hdr-name" title="${escapeHtml(track.name)}">${escapeHtml(track.name)}</span>
       <div class="track-ms">
         ${isAudio ? `<button class="ms-pill audio-ed-pill" data-act="audio-edit" title="Audio-Editor Popup-Fenster für diese Spur öffnen">♪</button>` : ""}
         <button class="ms-pill ${track.muted ? "active-m" : ""}" data-act="mute" title="Track stumm/ausblenden">M</button>
@@ -1342,7 +1390,9 @@ function renderTimeline() {
     hdr.addEventListener("click", (e) => {
       if ((e.target as HTMLElement).closest("button")) return;
       selectedTargetTrackId = track.id;
-      document.querySelectorAll<HTMLElement>(".track-hdr-row").forEach((r) => r.classList.remove("target-track"));
+      document.querySelectorAll<HTMLElement>(".track-hdr-row").forEach((r) => {
+        r.classList.remove("target-track");
+      });
       hdr.classList.add("target-track");
       setStatusHint(`Zielspur gewählt: ${badge} · ${track.name}`);
     });
@@ -1350,42 +1400,32 @@ function renderTimeline() {
     btnM.addEventListener("click", async (e) => {
       e.stopPropagation();
       stopPlayback();
-      await fetchJson("/api/track/mute", {
-        method: "POST",
-        body: JSON.stringify({ track_id: track.id, muted: !track.muted }),
-      });
-      setStatusHint(`Track ${track.name}: ${!track.muted ? "Stumm/Aus" : "Aktiv"}`);
-      await refreshState();
+      try {
+        await fetchJson("/api/track/mute", {
+          method: "POST",
+          body: JSON.stringify({ track_id: track.id, muted: !track.muted }),
+        });
+        setStatusHint(`Track ${track.name}: ${!track.muted ? "Stumm/Aus" : "Aktiv"}`);
+        await refreshState();
+      } catch (err) {
+        setStatusHint(`Track-Mute-Fehler: ${String(err)}`);
+      }
     });
 
     btnS.addEventListener("click", async (e) => {
       e.stopPropagation();
       if (!details) return;
       stopPlayback();
-      const group = details.tracks.filter((t) => (t.kind === "audio") === isAudio);
-      if (soloed) {
-        for (const t of group) {
-          if (t.muted) {
-            await fetchJson("/api/track/mute", {
-              method: "POST",
-              body: JSON.stringify({ track_id: t.id, muted: false }),
-            });
-          }
-        }
-        setStatusHint(`Solo aufgehoben`);
-      } else {
-        for (const t of group) {
-          const wantMuted = t.id !== track.id;
-          if (t.muted !== wantMuted) {
-            await fetchJson("/api/track/mute", {
-              method: "POST",
-              body: JSON.stringify({ track_id: t.id, muted: wantMuted }),
-            });
-          }
-        }
-        setStatusHint(`Solo aktiv: ${track.name}`);
+      try {
+        await fetchJson("/api/track/solo", {
+          method: "POST",
+          body: JSON.stringify({ track_id: track.id }),
+        });
+        setStatusHint(soloed ? "Solo aufgehoben" : `Solo aktiv: ${track.name}`);
+        await refreshState();
+      } catch (err) {
+        setStatusHint(`Track-Solo-Fehler: ${String(err)}`);
       }
-      await refreshState();
     });
 
     btnDel.addEventListener("click", async (e) => {
@@ -1577,7 +1617,7 @@ function renderTimeline() {
       const overlay = document.createElement("div");
       overlay.className = "clip-overlay-bar";
       overlay.innerHTML = `
-        <span class="clip-title">${clip.id} · ${assetFname}</span>
+        <span class="clip-title">${escapeHtml(clip.id)} · ${escapeHtml(assetFname)}</span>
         <span class="clip-meta-right">
           ${isAudio ? `<button class="clip-audio-edit-btn" title="Im Audio-Editor Popup bearbeiten">♪ Edit</button>` : ""}
           <span class="clip-dur-tag">${durSec.toFixed(1)}s</span>
@@ -1804,7 +1844,9 @@ async function finishClipDrag() {
   const d = activeDrag;
   activeDrag = null;
   d.barEl.classList.remove("dragging");
-  document.querySelectorAll(".track-lane.drop-target").forEach((el) => el.classList.remove("drop-target"));
+  document.querySelectorAll(".track-lane.drop-target").forEach((el) => {
+    el.classList.remove("drop-target");
+  });
   showSnapGuide(null);
   showDragHud(0, 0, null);
 
@@ -1972,7 +2014,9 @@ function refreshSelectedClipInspector() {
     document.getElementById("clip-inspector-empty")!.classList.remove("hidden");
     document.getElementById("clip-inspector-body")!.classList.add("hidden");
     ciTransformNote.classList.add("hidden");
-    inputs.forEach((inp) => (inp.disabled = true));
+    inputs.forEach((inp) => {
+      inp.disabled = true;
+    });
     studioV4.syncSelectedClip(null);
     keyframeEditor.syncClip(null, false);
     syncAudioEditorClips();
@@ -2013,7 +2057,9 @@ function populateInspectorForClip(clip: FullClip, track: FullTrack, asset: Asset
   inOpacity.value = Math.round(opa.val * 100).toString();
 
   const inputs = [inPosX, inPosY, inScaleX, inScaleY, inRot, inOpacity];
-  inputs.forEach((inp) => (inp.disabled = isAudio));
+  inputs.forEach((inp) => {
+    inp.disabled = isAudio;
+  });
   ciTransformNote.classList.toggle("hidden", !(pos.keyframed || sc.keyframed || rot.keyframed || opa.keyframed));
 
   // If this clip has chroma keyer params, load them into the Keyer sliders
@@ -2131,7 +2177,7 @@ function populateChromaClips() {
 
 function getSelectedChromaTarget(): { clipId: string; assetId: string } | null {
   const val = chromaClipSelect.value;
-  if (!val || !val.includes("::")) return null;
+  if (!val?.includes("::")) return null;
   const [clipId, assetId] = val.split("::");
   return { clipId, assetId };
 }
@@ -2238,8 +2284,7 @@ async function commitChromaParams() {
       }),
     });
     chromaCommitStatus.textContent = `Gespeichert für ${target.clipId} (1 atomarer Patch)`;
-    summary = await fetchJson<ProjectSummary>("/api/summary");
-    revDisplay.textContent = `REV ${summary.revision_id}`;
+    await refreshState();
   } catch (err) {
     chromaCommitStatus.textContent = `Fehler: ${String(err)}`;
   }
@@ -2308,12 +2353,16 @@ function renderFxNodeGraph() {
     led.addEventListener("click", async (e) => {
       e.stopPropagation();
       stopPlayback();
-      await fetchJson("/api/fx/toggle", {
-        method: "POST",
-        body: JSON.stringify({ clip_id: clip.id, node_id: node.id, enabled: !node.enabled }),
-      });
-      setStatusHint(`FX Node ${node.id}: ${!node.enabled ? "Aktiv" : "Bypass"}`);
-      await refreshState();
+      try {
+        await fetchJson("/api/fx/toggle", {
+          method: "POST",
+          body: JSON.stringify({ clip_id: clip.id, node_id: node.id, enabled: !node.enabled }),
+        });
+        setStatusHint(`FX Node ${node.id}: ${!node.enabled ? "Aktiv" : "Bypass"}`);
+        await refreshState();
+      } catch (err) {
+        setStatusHint(`FX-Toggle-Fehler: ${String(err)}`);
+      }
     });
 
     const lbl = document.createElement("span");
@@ -2326,12 +2375,16 @@ function renderFxNodeGraph() {
     del.addEventListener("click", async (e) => {
       e.stopPropagation();
       stopPlayback();
-      await fetchJson("/api/fx/remove", {
-        method: "POST",
-        body: JSON.stringify({ clip_id: clip.id, node_id: node.id }),
-      });
-      setStatusHint(`FX Node ${node.id} entfernt (Ctrl+Z zum Rückgängigmachen)`);
-      await refreshState();
+      try {
+        await fetchJson("/api/fx/remove", {
+          method: "POST",
+          body: JSON.stringify({ clip_id: clip.id, node_id: node.id }),
+        });
+        setStatusHint(`FX Node ${node.id} entfernt (Ctrl+Z zum Rückgängigmachen)`);
+        await refreshState();
+      } catch (err) {
+        setStatusHint(`FX-Entfernen-Fehler: ${String(err)}`);
+      }
     });
 
     el.addEventListener("click", () => {
@@ -2654,11 +2707,18 @@ function bindColorWheel(
     if (!dragging) return;
     updateFromPointer(e);
   });
-  c.addEventListener("pointerup", () => {
+  const endWheelDrag = (e: PointerEvent, commit: boolean) => {
     if (!dragging) return;
     dragging = false;
-    void commitColorGrade();
-  });
+    try {
+      c.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    if (commit) void commitColorGrade();
+  };
+  c.addEventListener("pointerup", (e) => endWheelDrag(e, true));
+  c.addEventListener("pointercancel", (e) => endWheelDrag(e, false));
   c.addEventListener("dblclick", () => {
     wheelState[key] = { dx: 0, dy: 0, y: neutralY };
     ySlider.value = String(neutralY);
@@ -2865,9 +2925,9 @@ async function runLinter() {
       card.className = `studio-card sev-${iss.severity}`;
       const tc = iss.tick !== null ? formatTc(iss.tick) : "PROJEKT";
       card.innerHTML = `
-        <div class="card-hdr"><span>${iss.code}</span><span>${tc}</span></div>
-        <div>${iss.message}</div>
-        ${iss.suggested_fix_tool ? `<div class="micro-status" style="margin-top:4px">MCP Tool: ${iss.suggested_fix_tool}</div>` : ""}
+        <div class="card-hdr"><span>${escapeHtml(iss.code)}</span><span>${escapeHtml(tc)}</span></div>
+        <div>${escapeHtml(iss.message)}</div>
+        ${iss.suggested_fix_tool ? `<div class="micro-status" style="margin-top:4px">MCP Tool: ${escapeHtml(iss.suggested_fix_tool)}</div>` : ""}
       `;
       if (iss.tick !== null) {
         card.addEventListener("click", () => {
@@ -2907,16 +2967,20 @@ function connectWebSocket() {
 
   ws.onmessage = (ev) => {
     if (typeof ev.data === "string") {
-      const msg = JSON.parse(ev.data);
-      if (msg.type === "auth_ok") {
-        wsReady = true;
-        wsInFlight = false;
-        wsPending = null;
-        wsStatus.className = "status-chip ws-ok";
-        wsStatusTxt.textContent = "GPU LIVE";
-        requestFrame(currentTick, { draft: false });
-      } else if (msg.type === "project_updated") {
-        void refreshState();
+      try {
+        const msg = JSON.parse(ev.data) as { type?: string };
+        if (msg.type === "auth_ok") {
+          wsReady = true;
+          wsInFlight = false;
+          wsPending = null;
+          wsStatus.className = "status-chip ws-ok";
+          wsStatusTxt.textContent = "GPU LIVE";
+          requestFrame(currentTick, { draft: false });
+        } else if (msg.type === "project_updated") {
+          void refreshState();
+        }
+      } catch {
+        // Ignore malformed WS text frames
       }
       return;
     }
@@ -3045,7 +3109,7 @@ function renderComments() {
         <span>PIN #${idx + 1} · ${formatTc(c.tick)}</span>
         <span>${c.resolved ? "ERLEDIGT" : "OFFEN"}</span>
       </div>
-      <div>${c.text}</div>
+      <div>${escapeHtml(c.text)}</div>
     `;
     card.addEventListener("click", () => {
       stopPlayback();
@@ -3058,8 +3122,12 @@ function renderComments() {
       resolveBtn.style.marginTop = "6px";
       resolveBtn.addEventListener("click", async (ev) => {
         ev.stopPropagation();
-        await fetchJson(`/api/comments/${c.id}/resolve`, { method: "POST" });
-        await refreshState();
+        try {
+          await fetchJson(`/api/comments/${c.id}/resolve`, { method: "POST" });
+          await refreshState();
+        } catch (err) {
+          setStatusHint(`Pin-Fehler: ${String(err)}`);
+        }
       });
       card.appendChild(resolveBtn);
     }
@@ -3081,7 +3149,9 @@ function switchRightTab(tab: string) {
   document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === tab);
   });
-  document.querySelectorAll(".inspector-panel").forEach((p) => p.classList.add("hidden"));
+  document.querySelectorAll(".inspector-panel").forEach((p) => {
+    p.classList.add("hidden");
+  });
   document.getElementById(`tab-${tab}`)!.classList.remove("hidden");
   if (tab === "linter") void runLinter();
   if (tab === "scopes") void refreshScopes();
@@ -3106,7 +3176,9 @@ document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
 document.querySelectorAll<HTMLButtonElement>("[data-left-tab]").forEach((btn) => {
   btn.addEventListener("click", () => {
     const t = btn.dataset.leftTab!;
-    document.querySelectorAll("[data-left-tab]").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll("[data-left-tab]").forEach((b) => {
+      b.classList.remove("active");
+    });
     btn.classList.add("active");
     document.getElementById("left-tab-media")!.classList.toggle("hidden", t !== "media");
     document.getElementById("left-tab-markers")!.classList.toggle("hidden", t !== "markers");
@@ -3117,7 +3189,9 @@ document.querySelectorAll<HTMLButtonElement>("[data-left-tab]").forEach((btn) =>
 document.querySelectorAll<HTMLButtonElement>(".page-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     const page = btn.dataset.page!;
-    document.querySelectorAll(".page-btn").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".page-btn").forEach((b) => {
+      b.classList.remove("active");
+    });
     btn.classList.add("active");
 
     if (page === "admin") {
@@ -3245,22 +3319,26 @@ for (const [sl, defVal] of sliderDefaults) {
 document.getElementById("btn-chroma-prescan")!.addEventListener("click", async () => {
   const target = getSelectedChromaTarget();
   if (!target) return;
-  const scan = await fetchJson<{ suggested_params: ChromaKeyParams; recommend_ibk: boolean }>("/api/chroma/prescan", {
-    method: "POST",
-    body: JSON.stringify({ asset_id: target.assetId, tick: currentTick }),
-  });
-  const p = scan.suggested_params;
-  chromaKeyColor = p.key_color;
-  chromaUseIbk = p.use_ibk;
-  slClipBlack.value = String(p.clip_black);
-  slClipWhite.value = String(p.clip_white);
-  slDespill.value = String(p.despill_strength);
-  slChoke.value = String(p.choke_px);
-  slLightWrap.value = String(p.light_wrap_intensity);
-  slShadow.value = String(p.soft_shadow_opacity);
-  updateSliderLabels();
-  setChromaLive(true, chromaViewMode);
-  await commitChromaParams();
+  try {
+    const scan = await fetchJson<{ suggested_params: ChromaKeyParams; recommend_ibk: boolean }>("/api/chroma/prescan", {
+      method: "POST",
+      body: JSON.stringify({ asset_id: target.assetId, tick: currentTick }),
+    });
+    const p = scan.suggested_params;
+    chromaKeyColor = p.key_color;
+    chromaUseIbk = p.use_ibk;
+    slClipBlack.value = String(p.clip_black);
+    slClipWhite.value = String(p.clip_white);
+    slDespill.value = String(p.despill_strength);
+    slChoke.value = String(p.choke_px);
+    slLightWrap.value = String(p.light_wrap_intensity);
+    slShadow.value = String(p.soft_shadow_opacity);
+    updateSliderLabels();
+    setChromaLive(true, chromaViewMode);
+    await commitChromaParams();
+  } catch (err) {
+    chromaCommitStatus.textContent = `Auto-Scan fehlgeschlagen: ${String(err)}`;
+  }
 });
 
 // Sync vertical scroll between track headers and clip lanes (both directions via wheel)
@@ -3282,7 +3360,6 @@ function startTimelineScrub(ev: PointerEvent, captureEl: HTMLElement) {
   ev.preventDefault();
   stopPlayback();
   isScrubbingTimeline = true;
-  scrubPointerId = ev.pointerId;
   try {
     captureEl.setPointerCapture(ev.pointerId);
   } catch {
@@ -3321,7 +3398,6 @@ window.addEventListener("pointerup", () => {
   }
   if (isScrubbingTimeline) {
     isScrubbingTimeline = false;
-    scrubPointerId = null;
     // Settle crisp full-res 1080p frame on release
     requestFrame(currentTick, { draft: false });
   }
@@ -3332,7 +3408,6 @@ window.addEventListener("pointercancel", () => {
     void finishClipDrag();
   }
   isScrubbingTimeline = false;
-  scrubPointerId = null;
 });
 
 tlZoomSlider.addEventListener("input", () => {
@@ -3377,20 +3452,24 @@ document.getElementById("btn-cancel-comment")!.addEventListener("click", () => {
 });
 document.getElementById("btn-submit-comment")!.addEventListener("click", async () => {
   if (!pendingPin || !commentInput.value.trim()) return;
-  await fetchJson("/api/comments", {
-    method: "POST",
-    body: JSON.stringify({
-      tick: pendingPin.tick,
-      x_norm: pendingPin.x,
-      y_norm: pendingPin.y,
-      text: commentInput.value.trim(),
-      author: "human_reviewer",
-    }),
-  });
-  pendingPin = null;
-  commentInput.value = "";
-  composer.classList.add("hidden");
-  await refreshState();
+  try {
+    await fetchJson("/api/comments", {
+      method: "POST",
+      body: JSON.stringify({
+        tick: pendingPin.tick,
+        x_norm: pendingPin.x,
+        y_norm: pendingPin.y,
+        text: commentInput.value.trim(),
+        author: "human_reviewer",
+      }),
+    });
+    pendingPin = null;
+    commentInput.value = "";
+    composer.classList.add("hidden");
+    await refreshState();
+  } catch (err) {
+    setStatusHint(`Kommentar-Fehler: ${String(err)}`);
+  }
 });
 
 // Transport controls & Frame-indexed Scrubber
@@ -3428,11 +3507,15 @@ btnLoop.addEventListener("click", () => {
 
 branchSelect.addEventListener("change", async () => {
   stopPlayback();
-  await fetchJson("/api/branch/checkout", {
-    method: "POST",
-    body: JSON.stringify({ name: branchSelect.value }),
-  });
-  await refreshState();
+  try {
+    await fetchJson("/api/branch/checkout", {
+      method: "POST",
+      body: JSON.stringify({ name: branchSelect.value }),
+    });
+    await refreshState();
+  } catch (err) {
+    setStatusHint(`Branch-Wechsel fehlgeschlagen: ${String(err)}`);
+  }
 });
 
 function stopPlayback() {
@@ -3572,7 +3655,7 @@ window.addEventListener("keydown", (e) => {
     });
     return;
   }
-  if (adminCtrl.isOpen()) return;
+  if (adminCtrl.isOpen() || audioEditor.isOpen() || studioV4.isModalOpen()) return;
 
   const tag = (document.activeElement?.tagName ?? "").toLowerCase();
   if (tag === "textarea" || tag === "input" || tag === "select") return;
@@ -3710,24 +3793,35 @@ btnResetGrade.addEventListener("click", () => {
 btnNodeAddKeyer.addEventListener("click", async () => {
   const clip = resolveActiveFxClip();
   if (!clip) return;
-  chromaClipSelect.value = `${clip.id}::${clip.asset_id}`;
-  await commitChromaParams();
-  await refreshState();
+  try {
+    chromaClipSelect.value = `${clip.id}::${clip.asset_id}`;
+    await commitChromaParams();
+  } catch (err) {
+    setStatusHint(`Keyer-Node-Fehler: ${String(err)}`);
+  }
 });
 
 btnNodeAddColor.addEventListener("click", async () => {
   const clip = resolveActiveFxClip();
   if (!clip) return;
-  colorClipSelect.value = clip.id;
-  await commitColorGrade();
-  setChromaLive(false);
-  switchRightTab("scopes");
+  try {
+    colorClipSelect.value = clip.id;
+    await commitColorGrade();
+    setChromaLive(false);
+    switchRightTab("scopes");
+  } catch (err) {
+    setStatusHint(`Color-Node-Fehler: ${String(err)}`);
+  }
 });
 
 btnExportStart.addEventListener("click", () => void startMp4Export());
 btnExportCancel.addEventListener("click", async () => {
   if (!activeExportJobId) return;
-  await fetchJson(`/api/export/cancel/${activeExportJobId}`, { method: "POST" });
+  try {
+    await fetchJson(`/api/export/cancel/${activeExportJobId}`, { method: "POST" });
+  } catch (err) {
+    expDetailLog.textContent = `Abbruch fehlgeschlagen: ${String(err)}`;
+  }
 });
 btnExportDownload.addEventListener("click", async () => {
   if (!completedExportJobId) return;
@@ -3763,6 +3857,7 @@ const studioV4 = initStudioV4({
   fetchJson,
   refreshState,
   refreshAudioMix: refreshAudioMixNow,
+  onProjectChanged: clearProjectMediaCaches,
   getPlayheadTick: () => currentTick,
   getSelectedClipId: () => selectedClipId,
   openAdminRouting: () => {
@@ -3820,6 +3915,7 @@ for (const btnId of ["btn-open-audio-editor", "btn-tl-audio-editor", "btn-fl-ope
 }
 
 window.addEventListener("keydown", (e) => {
+  if (adminCtrl.isOpen()) return;
   if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "S")) {
     e.preventDefault();
     void studioV4.quickSaveProject();
@@ -3830,6 +3926,7 @@ window.addEventListener("keydown", (e) => {
     void studioV4.openProjectModal();
     return;
   }
+  if (audioEditor.isOpen() || studioV4.isModalOpen()) return;
   if (e.shiftKey && (e.key === "A" || e.key === "a")) {
     const tag = (e.target as HTMLElement | null)?.tagName ?? "";
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
@@ -3839,4 +3936,6 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
-void bootstrap();
+void bootstrap().catch((err) => {
+  setStatusHint(`Bootstrap fehlgeschlagen: ${String(err)}`);
+});

@@ -352,16 +352,13 @@ Erlaubte Action-Objekte in "actions":
 Gib nur JSON ohne Markdown-Codeblock zurück."##
 }
 
-fn escape_curl_val(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
 fn call_llm_for_plan(
     profile: &AiModelProfile,
     user_prompt: &str,
     context_summary: &str,
 ) -> anyhow::Result<PlannedPlan> {
     let base = profile.base_url.trim().trim_end_matches('/');
+    crate::admin_config::validate_http_url(base).map_err(|e| anyhow::anyhow!(e))?;
     let api_key = profile.resolve_api_key();
     let sys = director_system_prompt();
     let user_msg = format!("KONTEXT: {context_summary}\nANWEISUNG: {user_prompt}");
@@ -471,16 +468,22 @@ fn call_llm_for_plan(
         25
     };
     let mut cfg_stdin = String::new();
-    cfg_stdin.push_str(&format!("url = \"{}\"\n", escape_curl_val(&url)));
+    cfg_stdin.push_str(&format!(
+        "url = \"{}\"\n",
+        crate::admin_config::escape_curl_val(&url)
+    ));
     cfg_stdin.push_str("request = \"POST\"\n");
     cfg_stdin.push_str(&format!("max-time = {timeout_sec}\n"));
     cfg_stdin.push_str("silent\nshow-error\n");
     cfg_stdin.push_str(&format!(
         "data-binary = \"@{}\"\n",
-        escape_curl_val(&tmp_body.to_string_lossy())
+        crate::admin_config::escape_curl_val(&tmp_body.to_string_lossy())
     ));
     for h in &headers {
-        cfg_stdin.push_str(&format!("header = \"{}\"\n", escape_curl_val(h)));
+        cfg_stdin.push_str(&format!(
+            "header = \"{}\"\n",
+            crate::admin_config::escape_curl_val(h)
+        ));
     }
 
     let mut child = Command::new("curl.exe")
@@ -678,8 +681,8 @@ fn parse_offline_director_plan(
             target_lufs: Some(target),
         });
         notes.push(format!("Fairlight EBU R128 Auto-Mastering ({target:.1} LUFS)"));
-    } else if low.contains("musik") || low.contains("music") || low.contains("stimme") || low.contains("voice") || low.contains("atmo") {
-        if let Some(db) = extract_signed_number(&low) {
+    } else if (low.contains("musik") || low.contains("music") || low.contains("stimme") || low.contains("voice") || low.contains("atmo"))
+        && let Some(db) = extract_signed_number(&low) {
             let bus = if low.contains("musik") || low.contains("music") {
                 "music"
             } else if low.contains("atmo") || low.contains("ambience") {
@@ -696,7 +699,6 @@ fn parse_offline_director_plan(
             });
             notes.push(format!("Audio-Bus '{bus}' auf {db:+.1} dB gestellt"));
         }
-    }
 
     // Native Lower Third / Bauchbinde
     if low.contains("bauchbinde") || low.contains("lower third") || low.contains("lower-third") || low.contains("titel") {
@@ -766,13 +768,11 @@ fn extract_duration_ms(low: &str) -> Option<i64> {
             if let Ok(v) = num.replace(',', ".").parse::<f64>() {
                 return Some((v as i64).clamp(100, 10_000));
             }
-        } else if let Some(num) = clean.strip_suffix('s') {
-            if !num.is_empty() {
-                if let Ok(v) = num.replace(',', ".").parse::<f64>() {
+        } else if let Some(num) = clean.strip_suffix('s')
+            && !num.is_empty()
+                && let Ok(v) = num.replace(',', ".").parse::<f64>() {
                     return Some(((v * 1000.0).round() as i64).clamp(100, 10_000));
                 }
-            }
-        }
     }
     None
 }
@@ -835,11 +835,10 @@ fn resolve_target_clip_id(
     playhead_tick: Tick,
 ) -> Option<String> {
     let doc = engine.project_snapshot();
-    if let Some(id) = explicit.or(selected_clip_id) {
-        if doc.tracks.iter().any(|t| t.clips.iter().any(|c| c.id == id)) {
+    if let Some(id) = explicit.or(selected_clip_id)
+        && doc.tracks.iter().any(|t| t.clips.iter().any(|c| c.id == id)) {
             return Some(id.to_string());
         }
-    }
     // Prefer clip under playhead on a video track
     for t in doc.tracks.iter().rev() {
         if matches!(t.kind, TrackKind::Audio) {
@@ -1074,7 +1073,7 @@ fn execute_planned_action(
         }
         PlannedAction::AddMarker { label, is_chapter } => {
             let doc = engine.project_snapshot();
-            let mid = format!("m_{}", uuid::Uuid::new_v4().simple().to_string()[..8].to_string());
+            let mid = format!("m_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
             let tx = IrTransaction {
                 base_revision_id: doc.revision_id,
                 reason: format!("ai_director.add_marker {label}"),
@@ -1166,7 +1165,7 @@ fn execute_planned_action(
             };
             ops.push(IrOp::PlaceClip {
                 track_id: tid,
-                clip: Clip {
+                clip: Box::new(Clip {
                     id: format!("c_lt_{uid}"),
                     asset_id: aid,
                     timeline_start: playhead_tick.max(0),
@@ -1189,7 +1188,7 @@ fn execute_planned_action(
                         duration_ticks: 400 * TICKS_PER_MS,
                     }),
                     trigger_anchor: None,
-                },
+                }),
             });
             match engine.project_apply_patch(
                 IrTransaction {

@@ -107,12 +107,11 @@ impl VadEngine for AdaptiveEnergyVad {
         let min_gap_frames = (self.config.min_silence_ms / self.config.frame_ms.max(1)) as usize;
         let mut merged: Vec<(usize, usize)> = Vec::new();
         for (s, e) in raw_active {
-            if let Some(last) = merged.last_mut() {
-                if s.saturating_sub(last.1) <= min_gap_frames {
+            if let Some(last) = merged.last_mut()
+                && s.saturating_sub(last.1) <= min_gap_frames {
                     last.1 = e;
                     continue;
                 }
-            }
             merged.push((s, e));
         }
 
@@ -141,7 +140,7 @@ impl VadEngine for AdaptiveEnergyVad {
 /// Convert interleaved stereo `f32` samples to mono `f32`.
 pub fn stereo_to_mono(stereo: &[f32]) -> Vec<f32> {
     let mut mono = Vec::with_capacity(stereo.len() / 2);
-    for ch in stereo.chunks_exact(2) {
+    for ch in stereo.as_chunks::<2>().0 {
         mono.push(0.5 * (ch[0] + ch[1]));
     }
     mono
@@ -157,8 +156,11 @@ mod tests {
         let sr = 48_000u32;
         let mut mono = vec![0.0f32; sr as usize * 5];
         // Active 440 Hz tone from 2.0s to 3.5s
-        for i in (sr as usize * 2)..(sr as usize * 7 / 2) {
-            mono[i] = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / sr as f32).sin();
+        let start = sr as usize * 2;
+        let end = sr as usize * 7 / 2;
+        for (offset, sample) in mono[start..end].iter_mut().enumerate() {
+            let i = start + offset;
+            *sample = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / sr as f32).sin();
         }
         let vad = AdaptiveEnergyVad::default();
         let segs = vad.detect_activity(&mono, sr);

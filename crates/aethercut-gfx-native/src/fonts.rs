@@ -267,11 +267,10 @@ impl FontLibrary {
 fn load_first(family: &str, weight: &str, candidates: &[&str]) -> anyhow::Result<LoadedFont> {
     for p in candidates {
         let path = Path::new(p);
-        if path.exists() {
-            if let Ok(font) = LoadedFont::from_file(family, weight, path) {
+        if path.exists()
+            && let Ok(font) = LoadedFont::from_file(family, weight, path) {
                 return Ok(font);
             }
-        }
     }
     anyhow::bail!("no usable TrueType font found for {family}/{weight}")
 }

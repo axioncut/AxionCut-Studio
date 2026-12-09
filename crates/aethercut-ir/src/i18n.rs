@@ -165,6 +165,23 @@ pub struct AetherLockManifest {
     pub assets: Vec<LockAssetEntry>,
 }
 
+fn sha256_file_streaming(path: &Path) -> std::io::Result<(String, u64)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hex::encode(hasher.finalize()), total))
+}
+
 /// Collect a portable self-contained project archive (`project.json`, `media/*`, `aethercut.lock`).
 pub fn collect_project_archive(
     doc: &ProjectDocument,
@@ -189,8 +206,7 @@ pub fn collect_project_archive(
         let dest_name = format!("{aid}_{fname}");
         let dest_path = media_dir.join(&dest_name);
         std::fs::copy(src, &dest_path)?;
-        let bytes = std::fs::read(&dest_path)?;
-        let sha256 = hex::encode(Sha256::digest(&bytes));
+        let (sha256, size_bytes) = sha256_file_streaming(&dest_path)?;
         let rel_path = format!("media/{dest_name}");
         asset.path = dest_path.to_string_lossy().into_owned();
         asset.sha256 = sha256.clone();
@@ -198,11 +214,11 @@ pub fn collect_project_archive(
             asset_id: aid.clone(),
             rel_path,
             sha256,
-            size_bytes: bytes.len() as u64,
+            size_bytes,
         });
     }
 
-    save_atomic(&portable_doc, &archive_dir.join("project.json"))?;
+    save_atomic(&portable_doc, archive_dir.join("project.json"))?;
     let lock = AetherLockManifest {
         schema_version: "1.0.0".into(),
         project_name: doc.name.clone(),
@@ -224,21 +240,20 @@ pub fn relink_missing_assets_by_sha256(
         for entry in std::fs::read_dir(search_dir)? {
             let entry = entry?;
             let p = entry.path();
-            if p.is_file() {
-                if let Ok(bytes) = std::fs::read(&p) {
-                    let digest = hex::encode(Sha256::digest(&bytes));
-                    hash_map.insert(digest, p);
-                }
+            if p.is_file()
+                && let Ok((digest, _)) = sha256_file_streaming(&p)
+            {
+                hash_map.insert(digest, p);
             }
         }
     }
     let mut relinked = 0usize;
     for asset in doc.assets.values_mut() {
-        if !Path::new(&asset.path).exists() {
-            if let Some(found) = hash_map.get(&asset.sha256) {
-                asset.path = found.to_string_lossy().into_owned();
-                relinked += 1;
-            }
+        if !Path::new(&asset.path).exists()
+            && let Some(found) = hash_map.get(&asset.sha256)
+        {
+            asset.path = found.to_string_lossy().into_owned();
+            relinked += 1;
         }
     }
     Ok(relinked)

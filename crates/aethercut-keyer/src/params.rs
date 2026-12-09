@@ -6,33 +6,29 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum KeyMode {
+    #[default]
     Green,
     Blue,
 }
 
-impl Default for KeyMode {
-    fn default() -> Self {
-        Self::Green
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum DespillMethod {
+    #[default]
     LumaPreservingAverage,
     LumaPreservingMax,
 }
 
-impl Default for DespillMethod {
-    fn default() -> Self {
-        Self::LumaPreservingAverage
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum DiagViewMode {
+    #[default]
     Final = 0,
     AlphaMatte = 1,
     StatusMap = 2,
@@ -41,11 +37,6 @@ pub enum DiagViewMode {
     KeyedRgba = 5,
 }
 
-impl Default for DiagViewMode {
-    fn default() -> Self {
-        Self::Final
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ChromaKeyParams {

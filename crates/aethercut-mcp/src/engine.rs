@@ -152,7 +152,7 @@ impl AetherEngine {
     }
 
     pub fn system_capabilities(&self) -> anyhow::Result<SystemCapabilities> {
-        let mut bench_guard = self.cached_bench.lock().unwrap();
+        let mut bench_guard = self.cached_bench.lock().unwrap_or_else(|e| e.into_inner());
         let bench = match &*bench_guard {
             Some(b) => b.clone(),
             None => {
@@ -180,17 +180,26 @@ impl AetherEngine {
         fps: FrameRate,
         save_path: Option<PathBuf>,
     ) -> anyhow::Result<serde_json::Value> {
-        let mut canvas = CanvasSpec::default();
-        canvas.width = width;
-        canvas.height = height;
-        canvas.fps = fps;
+        let safe_w = (width.clamp(160, 7680) / 2) * 2;
+        let safe_h = (height.clamp(90, 4320) / 2) * 2;
+        let safe_fps = if fps.num == 0 || fps.den == 0 {
+            FrameRate::FPS_30
+        } else {
+            fps
+        };
+        let canvas = CanvasSpec {
+            width: safe_w,
+            height: safe_h,
+            fps: safe_fps,
+            ..CanvasSpec::default()
+        };
         let doc = ProjectDocument::new(name, canvas);
         let summary = doc.compact_summary();
         if let Some(ref p) = save_path {
             save_atomic(&doc, p)?;
         }
-        *self.store.lock().unwrap() = IrStore::new(doc);
-        *self.project_path.lock().unwrap() = save_path;
+        *self.store.lock().unwrap_or_else(|e| e.into_inner()) = IrStore::new(doc);
+        *self.project_path.lock().unwrap_or_else(|e| e.into_inner()) = save_path;
         Ok(summary)
     }
 
@@ -198,32 +207,29 @@ impl AetherEngine {
         let doc = load_project(&path)?;
         // Re-index all existing video assets into the SQLite VFR store
         {
-            let mut idx = self.index_store.lock().unwrap();
-            let mut vs_map = self.video_streams.lock().unwrap();
+            let mut idx = self.index_store.lock().unwrap_or_else(|e| e.into_inner());
+            let mut vs_map = self.video_streams.lock().unwrap_or_else(|e| e.into_inner());
             for asset in doc.assets.values() {
-                if Path::new(&asset.path).exists() {
-                    if let Ok(probed) =
+                if Path::new(&asset.path).exists()
+                    && let Ok(probed) =
                         probe_and_index(&asset.path, &asset.id, asset.color_branch, &mut idx)
-                    {
-                        if let Some(v_idx) = probed.video_stream_idx {
+                        && let Some(v_idx) = probed.video_stream_idx {
                             vs_map.insert(probed.asset.sha256, v_idx);
                         }
-                    }
-                }
             }
         }
         let summary = doc.compact_summary();
-        *self.store.lock().unwrap() = IrStore::new(doc);
-        *self.project_path.lock().unwrap() = Some(path);
+        *self.store.lock().unwrap_or_else(|e| e.into_inner()) = IrStore::new(doc);
+        *self.project_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
         Ok(summary)
     }
 
     pub fn project_get_summary(&self) -> serde_json::Value {
-        self.store.lock().unwrap().snapshot_cow().compact_summary()
+        self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow().compact_summary()
     }
 
     pub fn project_snapshot(&self) -> Arc<ProjectDocument> {
-        self.store.lock().unwrap().snapshot_cow()
+        self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow()
     }
 
     pub fn project_dir(&self) -> Option<PathBuf> {
@@ -235,7 +241,7 @@ impl AetherEngine {
     }
 
     pub fn project_path(&self) -> Option<PathBuf> {
-        self.project_path.lock().unwrap().clone()
+        self.project_path.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Create a fresh studio project with default V1/A1 tracks and Broadcast LUFS target.
@@ -248,11 +254,13 @@ impl AetherEngine {
         loudness_target_lufs: f32,
         save_path: Option<PathBuf>,
     ) -> anyhow::Result<serde_json::Value> {
-        let mut canvas = CanvasSpec::default();
-        canvas.width = width.clamp(320, 7680) & !1;
-        canvas.height = height.clamp(180, 4320) & !1;
-        canvas.fps = fps;
-        canvas.loudness_target_lufs = loudness_target_lufs.clamp(-30.0, -6.0);
+        let canvas = CanvasSpec {
+            width: width.clamp(320, 7680) & !1,
+            height: height.clamp(180, 4320) & !1,
+            fps,
+            loudness_target_lufs: loudness_target_lufs.clamp(-30.0, -6.0),
+            ..CanvasSpec::default()
+        };
         let mut doc = ProjectDocument::new(name, canvas);
         doc.tracks.push(aethercut_ir::Track {
             id: "v1_main".into(),
@@ -272,28 +280,26 @@ impl AetherEngine {
         });
         let summary = doc.compact_summary();
         if let Some(ref p) = save_path {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)?;
                 }
-            }
             save_atomic(&doc, p)?;
         }
-        *self.store.lock().unwrap() = IrStore::new(doc);
-        *self.project_path.lock().unwrap() = save_path;
+        *self.store.lock().unwrap_or_else(|e| e.into_inner()) = IrStore::new(doc);
+        *self.project_path.lock().unwrap_or_else(|e| e.into_inner()) = save_path;
         Ok(summary)
     }
 
     /// Atomically save the active project snapshot to a new path and make it active.
     pub fn project_save_as(&self, path: PathBuf) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
-        }
         save_atomic(&doc, &path)?;
-        *self.project_path.lock().unwrap() = Some(path.clone());
+        *self.project_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
         Ok(serde_json::json!({
             "saved_path": path.to_string_lossy(),
             "revision_id": doc.revision_id,
@@ -303,9 +309,9 @@ impl AetherEngine {
 
     /// Save active project to its current path (or auto-create under `projects/<safe>.aethercut.json`).
     pub fn project_save_current(&self) -> anyhow::Result<serde_json::Value> {
-        let existing = self.project_path.lock().unwrap().clone();
+        let existing = self.project_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let target = existing.unwrap_or_else(|| {
-            let name = self.store.lock().unwrap().snapshot_cow().name.clone();
+            let name = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow().name.clone();
             let safe: String = name
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
@@ -317,7 +323,7 @@ impl AetherEngine {
 
     /// Rename the active project atomically (Undo-able) and persist to disk if a project path is bound.
     pub fn project_rename(&self, new_name: &str) -> anyhow::Result<serde_json::Value> {
-        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        let rev = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow().revision_id;
         let summary = self.project_apply_patch(
             IrTransaction {
                 base_revision_id: rev,
@@ -328,8 +334,8 @@ impl AetherEngine {
             },
             false,
         )?;
-        if let Some(p) = self.project_path.lock().unwrap().clone() {
-            let doc = self.store.lock().unwrap().snapshot_cow();
+        if let Some(p) = self.project_path.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
             save_atomic(&doc, &p)?;
         }
         Ok(summary)
@@ -337,7 +343,7 @@ impl AetherEngine {
 
     /// Duplicate the active project snapshot into a sibling copy without switching away (or optionally switch).
     pub fn project_duplicate(&self, new_name: Option<&str>) -> anyhow::Result<serde_json::Value> {
-        let mut copy = (*self.store.lock().unwrap().snapshot_cow()).clone();
+        let mut copy = (*self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow()).clone();
         let base_name = new_name
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
@@ -369,7 +375,7 @@ impl AetherEngine {
 
     /// Export a self-contained backup archive (`project.json` + `aethercut.lock` + copied assets).
     pub fn project_create_backup_archive(&self) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let safe: String = doc
             .name
             .chars()
@@ -397,7 +403,7 @@ impl AetherEngine {
         transition_out: Option<Option<aethercut_ir::TransitionSpec>>,
         audio: Option<aethercut_ir::ClipAudioSpec>,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let mut ops = Vec::new();
         if let Some(bm) = blend_mode {
             ops.push(IrOp::SetClipBlendMode {
@@ -443,7 +449,7 @@ impl AetherEngine {
         gain_db: f32,
         muted: bool,
     ) -> anyhow::Result<serde_json::Value> {
-        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        let rev = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow().revision_id;
         self.project_apply_patch(
             IrTransaction {
                 base_revision_id: rev,
@@ -464,7 +470,7 @@ impl AetherEngine {
         bus: aethercut_ir::AudioBusId,
         duck: Option<SidechainDuckConfig>,
     ) -> anyhow::Result<serde_json::Value> {
-        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        let rev = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow().revision_id;
         self.project_apply_patch(
             IrTransaction {
                 base_revision_id: rev,
@@ -487,7 +493,7 @@ impl AetherEngine {
         mut keyframes: Vec<Keyframe<f32>>,
         static_value: Option<f32>,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let clip = doc
             .tracks
             .iter()
@@ -499,7 +505,7 @@ impl AetherEngine {
             let v = if v.is_finite() { v } else { 0.0 };
             match channel {
                 "opacity" => v.clamp(0.0, 1.0),
-                "scale_x" | "scale_y" => v.clamp(0.05, 8.0),
+                "scale_x" | "scale_y" | "scale_xy" => v.clamp(0.05, 8.0),
                 "rotation_deg" => v.clamp(-3600.0, 3600.0),
                 "gain_db" => v.clamp(-60.0, 24.0),
                 _ => v.clamp(-8000.0, 8000.0),
@@ -514,12 +520,11 @@ impl AetherEngine {
         keyframes.sort_by_key(|k| k.tick);
         let mut deduped: Vec<Keyframe<f32>> = Vec::with_capacity(keyframes.len());
         for kf in keyframes {
-            if let Some(last) = deduped.last_mut() {
-                if last.tick == kf.tick {
+            if let Some(last) = deduped.last_mut()
+                && last.tick == kf.tick {
                     *last = kf;
                     continue;
                 }
-            }
             deduped.push(kf);
         }
 
@@ -605,13 +610,17 @@ impl AetherEngine {
         };
 
         let op = match channel {
-            "pos_x" | "pos_y" | "scale_x" | "scale_y" | "rotation_deg" | "opacity" => {
+            "pos_x" | "pos_y" | "scale_x" | "scale_y" | "scale_xy" | "rotation_deg" | "opacity" => {
                 let mut tr = clip.transform.clone();
                 match channel {
                     "pos_x" => tr.position = merge_vec2(&tr.position, 0, &deduped, static_value),
                     "pos_y" => tr.position = merge_vec2(&tr.position, 1, &deduped, static_value),
                     "scale_x" => tr.scale = merge_vec2(&tr.scale, 0, &deduped, static_value),
                     "scale_y" => tr.scale = merge_vec2(&tr.scale, 1, &deduped, static_value),
+                    "scale_xy" => {
+                        let tmp = merge_vec2(&tr.scale, 0, &deduped, static_value);
+                        tr.scale = merge_vec2(&tmp, 1, &deduped, static_value);
+                    }
                     "rotation_deg" => {
                         tr.rotation_deg = if deduped.is_empty() {
                             Animatable::Static(clamp_val(static_value.unwrap_or_else(|| tr.rotation_deg.evaluate(0))))
@@ -675,7 +684,7 @@ impl AetherEngine {
         l_cut_ms: Option<i64>,
         dsp: Option<ClipAudioDsp>,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let clip = doc
             .tracks
             .iter()
@@ -809,7 +818,7 @@ impl AetherEngine {
         silence_threshold_db: f32,
         silence_min_ms: u32,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let (clip, seg) = self.decode_clip_audio_48k(&doc, clip_id, true)?;
         let n_frames = seg.len() / 2;
         let bins = bins.clamp(32, 600);
@@ -878,7 +887,7 @@ impl AetherEngine {
         mode: &str,
         target_db: f32,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let (clip, seg) = self.decode_clip_audio_48k(&doc, clip_id, true)?;
         if seg.is_empty() {
             return Ok(serde_json::json!({
@@ -946,7 +955,7 @@ impl AetherEngine {
         min_duration_ms: u32,
         pad_ms: u32,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let track_id = doc
             .tracks
             .iter()
@@ -974,18 +983,36 @@ impl AetherEngine {
         }
 
         // Apply ripple deletes from back to front so earlier timeline coordinates stay valid!
-        ranges.sort_by(|a, b| b.0.cmp(&a.0));
+        // Include any unlocked companion track containing a linked clip with the same asset
+        // overlapping this clip's window so split A/V clips stay in sync!
+        ranges.sort_by_key(|r| std::cmp::Reverse(r.0));
+        let mut ripple_tracks: Vec<String> = vec![track_id.clone()];
+        for tr in &doc.tracks {
+            if tr.id == track_id || tr.locked {
+                continue;
+            }
+            let has_linked = tr.clips.iter().any(|c| {
+                c.asset_id == clip.asset_id
+                    && c.timeline_start < clip.timeline_end()
+                    && c.timeline_end() > clip.timeline_start
+            });
+            if has_linked {
+                ripple_tracks.push(tr.id.clone());
+            }
+        }
         let total_removed_ticks: Tick = ranges.iter().map(|(a, b)| b - a).sum();
-        let ops: Vec<IrOp> = ranges
-            .iter()
-            .map(|&(range_start, range_end)| IrOp::RippleDelete {
-                track_id: track_id.clone(),
-                range_start,
-                range_end,
-            })
-            .collect();
+        let mut ops: Vec<IrOp> = Vec::with_capacity(ranges.len() * ripple_tracks.len());
+        for &(range_start, range_end) in &ranges {
+            for tid in &ripple_tracks {
+                ops.push(IrOp::RippleDelete {
+                    track_id: tid.clone(),
+                    range_start,
+                    range_end,
+                });
+            }
+        }
 
-        let removed_count = ops.len();
+        let removed_count = ranges.len();
         self.project_apply_patch(
             IrTransaction {
                 base_revision_id: doc.revision_id,
@@ -1005,7 +1032,7 @@ impl AetherEngine {
 
     /// Render the active timeline mix into stereo f32 and measure EBU R128 loudness & true peak.
     pub fn render_timeline_audio_f32(&self) -> anyhow::Result<(u64, AudioMixReport, Vec<f32>)> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let mut sources: HashMap<String, SourceAudio> = HashMap::new();
         let mut needed_ids: Vec<String> = Vec::new();
         for track in &doc.tracks {
@@ -1050,7 +1077,7 @@ impl AetherEngine {
                     stereo_f32: buf.samples,
                 };
                 {
-                    let mut cache = self.audio_source_cache.lock().unwrap();
+                    let mut cache = self.audio_source_cache.lock().unwrap_or_else(|e| e.into_inner());
                     if cache.len() > 32 {
                         cache.clear();
                     }
@@ -1065,7 +1092,7 @@ impl AetherEngine {
 
     /// Measure real EBU R128 Integrated Loudness (LUFS) & True Peak (dBTP) of the timeline mix.
     pub fn audio_measure_timeline_ebu_r128(&self) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let (_rev, report, mixed) = self.render_timeline_audio_f32()?;
         let integrated_lufs = measure_ebu_r128_lufs(&mixed) as f32;
         let true_peak_dbtp = measure_true_peak_dbtp(&mixed) as f32;
@@ -1086,7 +1113,7 @@ impl AetherEngine {
     /// while respecting `-1.0 dBTP` true-peak ceiling in 1 atomic Undo-able OCC patch.
     pub fn audio_master_timeline_to_lufs(&self, target_lufs: f32) -> anyhow::Result<serde_json::Value> {
         let target = target_lufs.clamp(-24.0, -10.0);
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let (_rev, report, mixed) = self.render_timeline_audio_f32()?;
         let before_lufs = measure_ebu_r128_lufs(&mixed) as f32;
         let before_tp = measure_true_peak_dbtp(&mixed) as f32;
@@ -1176,7 +1203,7 @@ impl AetherEngine {
         tx: IrTransaction,
         dry_run: bool,
     ) -> anyhow::Result<serde_json::Value> {
-        let mut store = self.store.lock().unwrap();
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         if dry_run {
             let draft = store.dry_run(&tx)?;
             return Ok(serde_json::json!({
@@ -1186,30 +1213,30 @@ impl AetherEngine {
             }));
         }
         let committed = store.apply_transaction(tx)?;
-        if let Some(ref p) = *self.project_path.lock().unwrap() {
+        if let Some(ref p) = *self.project_path.lock().unwrap_or_else(|e| e.into_inner()) {
             save_atomic(&committed, p)?;
         }
         Ok(committed.compact_summary())
     }
 
     pub fn project_undo(&self) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().undo()?;
-        if let Some(ref p) = *self.project_path.lock().unwrap() {
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).undo()?;
+        if let Some(ref p) = *self.project_path.lock().unwrap_or_else(|e| e.into_inner()) {
             save_atomic(&doc, p)?;
         }
         Ok(doc.compact_summary())
     }
 
     pub fn project_redo(&self) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().redo()?;
-        if let Some(ref p) = *self.project_path.lock().unwrap() {
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).redo()?;
+        if let Some(ref p) = *self.project_path.lock().unwrap_or_else(|e| e.into_inner()) {
             save_atomic(&doc, p)?;
         }
         Ok(doc.compact_summary())
     }
 
     pub fn project_create_branch(&self, name: &str) -> anyhow::Result<serde_json::Value> {
-        let mut store = self.store.lock().unwrap();
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         store.create_branch(name)?;
         Ok(serde_json::json!({
             "active_branch": store.active_branch(),
@@ -1218,7 +1245,7 @@ impl AetherEngine {
     }
 
     pub fn project_checkout_branch(&self, name: &str) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().checkout_branch(name)?;
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).checkout_branch(name)?;
         Ok(doc.compact_summary())
     }
 
@@ -1230,7 +1257,7 @@ impl AetherEngine {
         color_branch: ColorBranch,
     ) -> anyhow::Result<serde_json::Value> {
         let probed = {
-            let mut idx = self.index_store.lock().unwrap();
+            let mut idx = self.index_store.lock().unwrap_or_else(|e| e.into_inner());
             probe_and_index(path, asset_id, color_branch, &mut idx)?
         };
         if let Some(v_idx) = probed.video_stream_idx {
@@ -1239,7 +1266,7 @@ impl AetherEngine {
                 .unwrap()
                 .insert(probed.asset.sha256.clone(), v_idx);
         }
-        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        let rev = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow().revision_id;
         let summary = self.project_apply_patch(
             IrTransaction {
                 base_revision_id: rev,
@@ -1259,9 +1286,9 @@ impl AetherEngine {
     /// Evaluate all active tracks at `tick`, executing live 8-Pass GPU Chroma Keying
     /// for any clip with an enabled `EffectOp::GpuChromaKey` node before linear compositing.
     fn render_doc_frame_live(&self, doc: &ProjectDocument, tick: Tick) -> anyhow::Result<Vec<u8>> {
-        let mut pool = self.decoder_pool.lock().unwrap();
-        let idx = self.index_store.lock().unwrap();
-        let vs = self.video_streams.lock().unwrap();
+        let mut pool = self.decoder_pool.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = self.index_store.lock().unwrap_or_else(|e| e.into_inner());
+        let vs = self.video_streams.lock().unwrap_or_else(|e| e.into_inner());
         let keyer = &self.keyer;
         let gpu_ctx = &self.compositor.ctx;
         let mut dummy_bg: Vec<u8> = Vec::new();
@@ -1310,18 +1337,17 @@ impl AetherEngine {
         out_path: &Path,
     ) -> anyhow::Result<FrameInspectResult> {
         let t0 = Instant::now();
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let rgba = self.render_doc_frame_live(&doc, tick)?;
 
         let bytes = match format {
             "qoi" => encode_qoi(doc.canvas.width, doc.canvas.height, &rgba)?,
             _ => encode_png(doc.canvas.width, doc.canvas.height, &rgba)?,
         };
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
-        }
         std::fs::write(out_path, &bytes)?;
 
         Ok(FrameInspectResult {
@@ -1346,7 +1372,7 @@ impl AetherEngine {
         out_path: &Path,
     ) -> anyhow::Result<FrameInspectResult> {
         let t0 = Instant::now();
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let count = (cols.max(1) * rows.max(1)) as usize;
         let span = (end_tick - start_tick).max(0);
 
@@ -1364,11 +1390,10 @@ impl AetherEngine {
 
         let (cw, ch, sheet_rgba) = build_contact_sheet(&tiles, cols, rows, 320, 180);
         let png_bytes = encode_png(cw, ch, &sheet_rgba)?;
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
-        }
         std::fs::write(out_path, &png_bytes)?;
 
         Ok(FrameInspectResult {
@@ -1386,7 +1411,7 @@ impl AetherEngine {
     /// Synchronously export the active timeline CoW snapshot into a Rec.709 MP4 with mixed 48 kHz audio.
     pub fn export_video_sync(&self, out_path: &Path) -> anyhow::Result<ExportJobInfo> {
         let t0 = Instant::now();
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let job_id = Uuid::new_v4().to_string();
 
         let total_ticks = doc.total_duration_ticks();
@@ -1396,8 +1421,8 @@ impl AetherEngine {
         // Decode audio sources for all referenced assets that have audio
         let mut audio_sources: HashMap<String, SourceAudio> = HashMap::new();
         for (aid, asset) in &doc.assets {
-            if asset.audio_sample_rate.is_some() {
-                if let Ok(buf) = decode_audio_pcm_f32(&asset.path) {
+            if asset.audio_sample_rate.is_some()
+                && let Ok(buf) = decode_audio_pcm_f32(&asset.path) {
                     audio_sources.insert(
                         aid.clone(),
                         SourceAudio {
@@ -1406,7 +1431,6 @@ impl AetherEngine {
                         },
                     );
                 }
-            }
         }
         let (mixed_audio, audio_report) = render_timeline_audio(&doc, &audio_sources)?;
 
@@ -1442,7 +1466,7 @@ impl AetherEngine {
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             error: None,
         };
-        self.jobs.lock().unwrap().insert(job_id, info.clone());
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(job_id, info.clone());
         Ok(info)
     }
 
@@ -1454,12 +1478,11 @@ impl AetherEngine {
         video_bitrate: u64,
         audio_bitrate: u64,
     ) -> anyhow::Result<ExportJobInfo> {
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
-        }
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let total_ticks = doc.total_duration_ticks();
         let tpf = doc.canvas.fps.ticks_per_frame()?;
         let total_frames = ((total_ticks + tpf - 1) / tpf).max(1) as u64;
@@ -1477,14 +1500,25 @@ impl AetherEngine {
             error: None,
         };
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        self.jobs
-            .lock()
-            .unwrap()
-            .insert(job_id.clone(), initial.clone());
-        self.cancel_flags
-            .lock()
-            .unwrap()
-            .insert(job_id.clone(), cancel_flag.clone());
+        {
+            let mut jobs_guard = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut flags_guard = self.cancel_flags.lock().unwrap_or_else(|e| e.into_inner());
+            // Keep export job history bounded (evict completed/failed/cancelled entries beyond 32)
+            if jobs_guard.len() >= 32 {
+                let stale_ids: Vec<String> = jobs_guard
+                    .iter()
+                    .filter(|(_, info)| !matches!(info.state, JobState::Working))
+                    .map(|(k, _)| k.clone())
+                    .take(jobs_guard.len().saturating_sub(24))
+                    .collect();
+                for sid in stale_ids {
+                    jobs_guard.remove(&sid);
+                    flags_guard.remove(&sid);
+                }
+            }
+            jobs_guard.insert(job_id.clone(), initial.clone());
+            flags_guard.insert(job_id.clone(), cancel_flag.clone());
+        }
 
         let eng = Arc::clone(self);
         let jid = job_id.clone();
@@ -1493,21 +1527,20 @@ impl AetherEngine {
             let run = || -> anyhow::Result<(SelectedEncoders, AudioMixReport)> {
                 let mut audio_sources: HashMap<String, SourceAudio> = HashMap::new();
                 for (aid, asset) in &doc.assets {
-                    if asset.audio_sample_rate.is_some()
+                    if (asset.audio_sample_rate.is_some()
                         || matches!(
                             asset.kind,
                             aethercut_ir::AssetKind::Audio | aethercut_ir::AssetKind::Video
-                        )
+                        ))
+                        && let Ok(buf) = decode_audio_pcm_f32(&asset.path)
                     {
-                        if let Ok(buf) = decode_audio_pcm_f32(&asset.path) {
-                            audio_sources.insert(
-                                aid.clone(),
-                                SourceAudio {
-                                    sample_rate: buf.sample_rate,
-                                    stereo_f32: buf.samples,
-                                },
-                            );
-                        }
+                        audio_sources.insert(
+                            aid.clone(),
+                            SourceAudio {
+                                sample_rate: buf.sample_rate,
+                                stereo_f32: buf.samples,
+                            },
+                        );
                     }
                 }
                 let (mixed_audio, audio_report) = render_timeline_audio(&doc, &audio_sources)?;
@@ -1528,7 +1561,7 @@ impl AetherEngine {
                     let tick = doc.canvas.fps.frame_to_ticks(f as i64)?;
                     let rgba = eng.render_doc_frame_live(&doc, tick)?;
                     exporter.write_video_rgba8(&rgba)?;
-                    if let Some(info) = eng.jobs.lock().unwrap().get_mut(&jid) {
+                    if let Some(info) = eng.jobs.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&jid) {
                         info.progress_frames = f + 1;
                         info.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     }
@@ -1543,9 +1576,21 @@ impl AetherEngine {
                 Ok((encoders, audio_report))
             };
 
-            match run() {
+            let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+                Ok(res) => res,
+                Err(payload) => {
+                    let panic_msg = payload
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic".into());
+                    Err(anyhow::anyhow!("Export worker panicked: {panic_msg}"))
+                }
+            };
+
+            match outcome {
                 Ok((encoders, audio_report)) => {
-                    if let Some(info) = eng.jobs.lock().unwrap().get_mut(&jid) {
+                    if let Some(info) = eng.jobs.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&jid) {
                         info.state = JobState::Completed;
                         info.progress_frames = total_frames;
                         info.encoders = Some(encoders);
@@ -1556,7 +1601,7 @@ impl AetherEngine {
                 Err(e) => {
                     let msg = e.to_string();
                     let cancelled = msg == "__CANCELLED__" || cancel_flag.load(Ordering::SeqCst);
-                    if let Some(info) = eng.jobs.lock().unwrap().get_mut(&jid) {
+                    if let Some(info) = eng.jobs.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&jid) {
                         info.state = if cancelled {
                             JobState::Cancelled
                         } else {
@@ -1576,11 +1621,11 @@ impl AetherEngine {
     }
 
     pub fn job_status(&self, job_id: &str) -> Option<ExportJobInfo> {
-        self.jobs.lock().unwrap().get(job_id).cloned()
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).get(job_id).cloned()
     }
 
     pub fn job_cancel(&self, job_id: &str) -> bool {
-        if let Some(flag) = self.cancel_flags.lock().unwrap().get(job_id) {
+        if let Some(flag) = self.cancel_flags.lock().unwrap_or_else(|e| e.into_inner()).get(job_id) {
             flag.store(true, Ordering::SeqCst);
             return true;
         }
@@ -1588,7 +1633,7 @@ impl AetherEngine {
     }
 
     pub fn list_branches(&self) -> (String, Vec<(String, u64)>) {
-        let store = self.store.lock().unwrap();
+        let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         (store.active_branch().to_string(), store.list_branches())
     }
 
@@ -1604,12 +1649,12 @@ impl AetherEngine {
         tick: Tick,
         max_width: Option<u32>,
     ) -> anyhow::Result<(u32, u32, Vec<u8>)> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let rgba = self.render_doc_frame_live(&doc, tick)?;
         let src_w = doc.canvas.width;
         let src_h = doc.canvas.height;
-        if let Some(mw) = max_width {
-            if mw > 0 && mw < src_w {
+        if let Some(mw) = max_width
+            && mw > 0 && mw < src_w {
                 let dst_w = mw.max(2) & !1;
                 let dst_h = (((src_h as u64 * dst_w as u64) / src_w.max(1) as u64) as u32)
                     .max(2)
@@ -1618,7 +1663,6 @@ impl AetherEngine {
                 let qoi = encode_qoi(dst_w, dst_h, &scaled)?;
                 return Ok((dst_w, dst_h, qoi));
             }
-        }
         let qoi = encode_qoi(src_w, src_h, &rgba)?;
         Ok((src_w, src_h, qoi))
     }
@@ -1633,7 +1677,7 @@ impl AetherEngine {
         target_w: u32,
         target_h: u32,
     ) -> anyhow::Result<Vec<u8>> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let asset = doc
             .assets
             .get(asset_id)
@@ -1643,9 +1687,9 @@ impl AetherEngine {
         }
         let clamped_tick = source_tick.clamp(0, asset.duration_ticks.saturating_sub(1).max(0));
         let frame = {
-            let mut pool = self.decoder_pool.lock().unwrap();
-            let idx = self.index_store.lock().unwrap();
-            let vs = self.video_streams.lock().unwrap();
+            let mut pool = self.decoder_pool.lock().unwrap_or_else(|e| e.into_inner());
+            let idx = self.index_store.lock().unwrap_or_else(|e| e.into_inner());
+            let vs = self.video_streams.lock().unwrap_or_else(|e| e.into_inner());
             let v_idx = vs.get(&asset.sha256).copied().unwrap_or(0);
             pool.decode_video_at(&asset.path, &asset.sha256, v_idx, clamped_tick, &idx)?
         };
@@ -1661,7 +1705,7 @@ impl AetherEngine {
         asset_id: &str,
         bins: usize,
     ) -> anyhow::Result<Vec<f32>> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let asset = doc
             .assets
             .get(asset_id)
@@ -1675,7 +1719,7 @@ impl AetherEngine {
         }
         let mut peaks = vec![0.0f32; bins];
         let mut max_peak = 0.0001f32;
-        for b in 0..bins {
+        for (b, peak_slot) in peaks.iter_mut().enumerate() {
             let f0 = (b * total_frames) / bins;
             let f1 = (((b + 1) * total_frames) / bins).max(f0 + 1).min(total_frames);
             let step = ((f1 - f0) / 256).max(1);
@@ -1688,7 +1732,7 @@ impl AetherEngine {
                 }
                 f += step;
             }
-            peaks[b] = p;
+            *peak_slot = p;
             if p > max_peak {
                 max_peak = p;
             }
@@ -1706,7 +1750,7 @@ impl AetherEngine {
         new_timeline_start: Tick,
         target_track_id: Option<String>,
     ) -> anyhow::Result<serde_json::Value> {
-        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        let rev = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow().revision_id;
         self.project_apply_patch(
             IrTransaction {
                 base_revision_id: rev,
@@ -1729,7 +1773,7 @@ impl AetherEngine {
         new_duration: Option<Tick>,
         new_source_in: Option<Tick>,
     ) -> anyhow::Result<serde_json::Value> {
-        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        let rev = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow().revision_id;
         self.project_apply_patch(
             IrTransaction {
                 base_revision_id: rev,
@@ -1751,7 +1795,7 @@ impl AetherEngine {
         clip_id: &str,
         split_at_tick: Tick,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let mut suffix = 2u32;
         let mut right_id = format!("{clip_id}_p{suffix}");
         while doc
@@ -1779,7 +1823,7 @@ impl AetherEngine {
 
     /// Delete a clip from the timeline in 1 atomic OCC transaction.
     pub fn timeline_delete_clip(&self, clip_id: &str) -> anyhow::Result<serde_json::Value> {
-        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        let rev = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow().revision_id;
         self.project_apply_patch(
             IrTransaction {
                 base_revision_id: rev,
@@ -1800,13 +1844,13 @@ impl AetherEngine {
         timeline_start: Tick,
         duration: Option<Tick>,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let asset = doc
             .assets
             .get(asset_id)
             .ok_or_else(|| anyhow::anyhow!("unknown asset_id: {asset_id}"))?;
         let dur = duration
-            .unwrap_or_else(|| {
+            .unwrap_or({
                 if asset.duration_ticks > 0 {
                     asset.duration_ticks
                 } else {
@@ -1846,7 +1890,7 @@ impl AetherEngine {
                 reason: format!("timeline.place_asset {asset_id} on {track_id}"),
                 ops: vec![IrOp::PlaceClip {
                     track_id: track_id.to_string(),
-                    clip,
+                    clip: Box::new(clip),
                 }],
             },
             false,
@@ -1855,7 +1899,7 @@ impl AetherEngine {
 
     /// Mute or unmute a track in 1 atomic OCC transaction.
     pub fn track_set_muted(&self, track_id: &str, muted: bool) -> anyhow::Result<serde_json::Value> {
-        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        let rev = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow().revision_id;
         self.project_apply_patch(
             IrTransaction {
                 base_revision_id: rev,
@@ -1875,7 +1919,7 @@ impl AetherEngine {
         kind: aethercut_ir::TrackKind,
         name: Option<String>,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let is_audio = matches!(kind, aethercut_ir::TrackKind::Audio);
         let group_count = doc
             .tracks
@@ -1921,7 +1965,7 @@ impl AetherEngine {
 
     /// Remove a track (and its clips) from the active timeline in 1 atomic OCC transaction.
     pub fn track_remove(&self, track_id: &str) -> anyhow::Result<serde_json::Value> {
-        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        let rev = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow().revision_id;
         self.project_apply_patch(
             IrTransaction {
                 base_revision_id: rev,
@@ -1940,7 +1984,7 @@ impl AetherEngine {
         path: &Path,
         color_branch: Option<ColorBranch>,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let raw_stem = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1991,7 +2035,7 @@ impl AetherEngine {
     /// Mix all active (unmuted) audio clips on the timeline to 48 kHz stereo 16-bit PCM WAV
     /// for live WebAudio playback in the Studio Web-Inspector.
     pub fn render_timeline_audio_wav(&self) -> anyhow::Result<(u64, AudioMixReport, Vec<u8>)> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let mut sources: HashMap<String, SourceAudio> = HashMap::new();
 
         // Collect unique asset_ids referenced by active unmuted clips
@@ -2039,7 +2083,7 @@ impl AetherEngine {
                     stereo_f32: buf.samples,
                 };
                 {
-                    let mut cache = self.audio_source_cache.lock().unwrap();
+                    let mut cache = self.audio_source_cache.lock().unwrap_or_else(|e| e.into_inner());
                     if cache.len() > 32 {
                         cache.clear();
                     }
@@ -2054,7 +2098,57 @@ impl AetherEngine {
         Ok((doc.revision_id, report, wav))
     }
 
+    /// Atomically toggle solo on a track within its Video or Audio group (single Undo step).
+    pub fn track_toggle_solo(&self, track_id: &str) -> anyhow::Result<serde_json::Value> {
+        let doc = self
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_cow();
+        let target = doc
+            .tracks
+            .iter()
+            .find(|t| t.id == track_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown track_id: {track_id}"))?;
+        let is_audio = matches!(target.kind, aethercut_ir::TrackKind::Audio);
+        let group: Vec<&aethercut_ir::Track> = doc
+            .tracks
+            .iter()
+            .filter(|t| matches!(t.kind, aethercut_ir::TrackKind::Audio) == is_audio)
+            .collect();
+        let already_soloed = group.len() > 1
+            && !target.muted
+            && group.iter().all(|t| t.id == track_id || t.muted);
+
+        let mut ops = Vec::new();
+        for t in group {
+            let want_muted = if already_soloed { false } else { t.id != track_id };
+            if t.muted != want_muted {
+                ops.push(IrOp::SetTrackMuted {
+                    track_id: t.id.clone(),
+                    muted: want_muted,
+                });
+            }
+        }
+        if ops.is_empty() {
+            return Ok(doc.compact_summary());
+        }
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: if already_soloed {
+                    format!("track.unsolo {track_id}")
+                } else {
+                    format!("track.solo {track_id}")
+                },
+                ops,
+            },
+            false,
+        )
+    }
+
     /// Update a clip's static 2D transform parameters (Position, Scale, Rotation, Opacity).
+    #[allow(clippy::too_many_arguments)]
     pub fn clip_set_transform_simple(
         &self,
         clip_id: &str,
@@ -2065,7 +2159,7 @@ impl AetherEngine {
         rotation_deg: f32,
         opacity: f32,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let existing = doc
             .tracks
             .iter()
@@ -2096,7 +2190,7 @@ impl AetherEngine {
         ref_asset_id: &str,
         target_asset_id: &str,
     ) -> anyhow::Result<SyncResult> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let ref_asset = doc
             .assets
             .get(ref_asset_id)
@@ -2110,7 +2204,7 @@ impl AetherEngine {
 
     /// Phase 2: VRAM-sequenced STT / VAD-fallback transcription stored in SQLite IngestDb.
     pub fn media_transcribe(&self, asset_id: &str, language: &str) -> anyhow::Result<Transcript> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let asset = doc
             .assets
             .get(asset_id)
@@ -2128,7 +2222,7 @@ impl AetherEngine {
             language,
             &mono_16k,
         )?;
-        self.ingest_db.lock().unwrap().save_transcript(&tr)?;
+        self.ingest_db.lock().unwrap_or_else(|e| e.into_inner()).save_transcript(&tr)?;
         Ok(tr)
     }
 
@@ -2156,7 +2250,7 @@ impl AetherEngine {
         target_width: u32,
     ) -> anyhow::Result<ImportedSlideDeck> {
         let deck = import_pdf_slides(pdf_path, out_dir, deck_prefix, target_width)?;
-        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        let rev = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow().revision_id;
         let ops: Vec<IrOp> = deck
             .assets
             .iter()
@@ -2182,7 +2276,7 @@ impl AetherEngine {
         pad_ms: i64,
         micro_punch_in: bool,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let asset = doc
             .assets
             .get(asset_id)
@@ -2219,7 +2313,7 @@ impl AetherEngine {
             .ok_or_else(|| anyhow::anyhow!("no transcript stored for '{asset_id}'"))?;
         let drops: std::collections::HashSet<String> = drop_segment_ids.iter().cloned().collect();
         let ops = build_cut_by_transcript_ops(track_id, asset_id, &tr, &drops, pad_ms, micro_punch_in);
-        let rev = self.store.lock().unwrap().snapshot_cow().revision_id;
+        let rev = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow().revision_id;
         self.project_apply_patch(
             IrTransaction {
                 base_revision_id: rev,
@@ -2247,11 +2341,11 @@ impl AetherEngine {
     }
 
     pub fn review_get_comments(&self, only_open: bool) -> anyhow::Result<Vec<ReviewComment>> {
-        Ok(self.ingest_db.lock().unwrap().list_comments(only_open)?)
+        Ok(self.ingest_db.lock().unwrap_or_else(|e| e.into_inner()).list_comments(only_open)?)
     }
 
     pub fn review_resolve_comment(&self, comment_id: &str) -> anyhow::Result<bool> {
-        Ok(self.ingest_db.lock().unwrap().resolve_comment(comment_id)?)
+        Ok(self.ingest_db.lock().unwrap_or_else(|e| e.into_inner()).resolve_comment(comment_id)?)
     }
 
     /// Phase 3: Auto-scan greenscreen border strips for initial key color & IBK decision.
@@ -2260,15 +2354,15 @@ impl AetherEngine {
         asset_id: &str,
         tick: Tick,
     ) -> anyhow::Result<GreenscreenScanResult> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let asset = doc
             .assets
             .get(asset_id)
             .ok_or_else(|| anyhow::anyhow!("unknown asset_id: {asset_id}"))?;
         let frame = {
-            let mut pool = self.decoder_pool.lock().unwrap();
-            let idx = self.index_store.lock().unwrap();
-            let vs = self.video_streams.lock().unwrap();
+            let mut pool = self.decoder_pool.lock().unwrap_or_else(|e| e.into_inner());
+            let idx = self.index_store.lock().unwrap_or_else(|e| e.into_inner());
+            let vs = self.video_streams.lock().unwrap_or_else(|e| e.into_inner());
             let v_idx = vs.get(&asset.sha256).copied().unwrap_or(0);
             pool.decode_video_at(&asset.path, &asset.sha256, v_idx, tick, &idx)?
         };
@@ -2285,25 +2379,25 @@ impl AetherEngine {
         view_mode: DiagViewMode,
         out_path: Option<&Path>,
     ) -> anyhow::Result<(ChromaDiagMetrics, Vec<u8>)> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let fg_asset = doc
             .assets
             .get(fg_asset_id)
             .ok_or_else(|| anyhow::anyhow!("unknown fg_asset_id: {fg_asset_id}"))?;
 
         let fg_frame = {
-            let mut pool = self.decoder_pool.lock().unwrap();
-            let idx = self.index_store.lock().unwrap();
-            let vs = self.video_streams.lock().unwrap();
+            let mut pool = self.decoder_pool.lock().unwrap_or_else(|e| e.into_inner());
+            let idx = self.index_store.lock().unwrap_or_else(|e| e.into_inner());
+            let vs = self.video_streams.lock().unwrap_or_else(|e| e.into_inner());
             let v_idx = vs.get(&fg_asset.sha256).copied().unwrap_or(0);
             pool.decode_video_at(&fg_asset.path, &fg_asset.sha256, v_idx, tick, &idx)?
         };
 
         let bg_rgba = if let Some(bg_id) = bg_asset_id {
             if let Some(bg_asset) = doc.assets.get(bg_id) {
-                let mut pool = self.decoder_pool.lock().unwrap();
-                let idx = self.index_store.lock().unwrap();
-                let vs = self.video_streams.lock().unwrap();
+                let mut pool = self.decoder_pool.lock().unwrap_or_else(|e| e.into_inner());
+                let idx = self.index_store.lock().unwrap_or_else(|e| e.into_inner());
+                let vs = self.video_streams.lock().unwrap_or_else(|e| e.into_inner());
                 let v_idx = vs.get(&bg_asset.sha256).copied().unwrap_or(0);
                 match pool.decode_video_at(&bg_asset.path, &bg_asset.sha256, v_idx, tick, &idx) {
                     Ok(f) if f.width == fg_frame.width && f.height == fg_frame.height => f.rgba,
@@ -2328,11 +2422,10 @@ impl AetherEngine {
         )?;
         let qoi = encode_qoi(out.width, out.height, &out.rgba8)?;
         if let Some(p) = out_path {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)?;
                 }
-            }
             if p.extension().and_then(|e| e.to_str()) == Some("png") {
                 let png = encode_png(out.width, out.height, &out.rgba8)?;
                 std::fs::write(p, &png)?;
@@ -2349,7 +2442,7 @@ impl AetherEngine {
         clip_id: &str,
         params: &ChromaKeyParams,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let existing_dag = doc
             .tracks
             .iter()
@@ -2384,7 +2477,7 @@ impl AetherEngine {
         clip_id: &str,
         params: &ColorGradeParams,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let existing_dag = doc
             .tracks
             .iter()
@@ -2420,7 +2513,7 @@ impl AetherEngine {
         node_id: &str,
         enabled: bool,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let mut dag = doc
             .tracks
             .iter()
@@ -2454,7 +2547,7 @@ impl AetherEngine {
         clip_id: &str,
         node_id: &str,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let mut dag = doc
             .tracks
             .iter()
@@ -2491,7 +2584,7 @@ impl AetherEngine {
         params: &ColorGradeParams,
         max_width: Option<u32>,
     ) -> anyhow::Result<(u32, u32, ColorScopesReport, Vec<u8>)> {
-        let mut draft_doc = (*self.store.lock().unwrap().snapshot_cow()).clone();
+        let mut draft_doc = (*self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow()).clone();
         let mut found = false;
         for track in &mut draft_doc.tracks {
             if let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) {
@@ -2513,8 +2606,8 @@ impl AetherEngine {
         let scopes = compute_color_scopes(&rgba);
         let src_w = draft_doc.canvas.width;
         let src_h = draft_doc.canvas.height;
-        if let Some(mw) = max_width {
-            if mw > 0 && mw < src_w {
+        if let Some(mw) = max_width
+            && mw > 0 && mw < src_w {
                 let dst_w = mw.max(2) & !1;
                 let dst_h = (((src_h as u64 * dst_w as u64) / src_w.max(1) as u64) as u32)
                     .max(2)
@@ -2523,7 +2616,6 @@ impl AetherEngine {
                 let qoi = encode_qoi(dst_w, dst_h, &scaled)?;
                 return Ok((dst_w, dst_h, scopes, qoi));
             }
-        }
         let qoi = encode_qoi(src_w, src_h, &rgba)?;
         Ok((src_w, src_h, scopes, qoi))
     }
@@ -2535,7 +2627,7 @@ impl AetherEngine {
         preset: PresenterLayoutPreset,
         bbox: AlphaBoundingBox,
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let transform =
             compute_presenter_transform(bbox, doc.canvas.width, doc.canvas.height, preset);
         self.project_apply_patch(
@@ -2553,14 +2645,14 @@ impl AetherEngine {
 
     /// Phase 3: Compute agent-readable JSON color scopes at `tick`.
     pub fn inspect_get_scopes(&self, tick: Tick) -> anyhow::Result<ColorScopesReport> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let rgba = self.render_doc_frame_live(&doc, tick)?;
         Ok(compute_color_scopes(&rgba))
     }
 
     /// Phase 3 + Phase 4: Run deterministic Video Linter (including mandatory PII Human-Signoff Gate).
     pub fn inspect_lint_project(&self, extra_ctx: Option<LintContext>) -> LintReport {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let mut ctx = extra_ctx.unwrap_or_default();
         let unresolved_pii = self
             .pii_detections
@@ -2584,7 +2676,7 @@ impl AetherEngine {
     ) -> anyhow::Result<serde_json::Value> {
         let ov = self.gfx_native.render_to_png(tpl, width, height, out_path)?;
         if let Some(aid) = register_asset_id {
-            let doc = self.store.lock().unwrap().snapshot_cow();
+            let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
             let asset = aethercut_ir::AssetRecord {
                 id: aid.to_string(),
                 path: out_path.to_string_lossy().into_owned(),
@@ -2647,7 +2739,7 @@ impl AetherEngine {
         music_asset_id: Option<&str>,
         cfg: &BroadcastChainConfig,
     ) -> anyhow::Result<LoudnessReport> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let v_asset = doc
             .assets
             .get(voice_asset_id)
@@ -2656,8 +2748,8 @@ impl AetherEngine {
         let mut voice_48k = resample_stereo_f32(&v_raw.samples, v_raw.sample_rate, 48_000, 0.0)?;
         process_voice_chain(&mut voice_48k, cfg, None);
 
-        if let Some(m_id) = music_asset_id {
-            if let Some(m_asset) = doc.assets.get(m_id) {
+        if let Some(m_id) = music_asset_id
+            && let Some(m_asset) = doc.assets.get(m_id) {
                 let m_raw = decode_audio_pcm_f32(&m_asset.path)?;
                 let mut music_48k = resample_stereo_f32(&m_raw.samples, m_raw.sample_rate, 48_000, 0.0)?;
                 apply_sidechain_ducking(&voice_48k, &mut music_48k, -14.0, 120);
@@ -2666,7 +2758,6 @@ impl AetherEngine {
                     voice_48k[i] += music_48k[i] * 0.25;
                 }
             }
-        }
 
         Ok(master_broadcast_ebu_r128(
             &mut voice_48k,
@@ -2681,7 +2772,7 @@ impl AetherEngine {
         clip_id: &str,
         rois: &[SmartZoomRoi],
     ) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let transform = build_smart_zoom_transform(rois, doc.canvas.width, doc.canvas.height);
         self.project_apply_patch(
             IrTransaction {
@@ -2699,7 +2790,7 @@ impl AetherEngine {
     /// Phase 4 (M13): Scan OCR boxes for PII & arm the mandatory Human-Signoff Gate in the Linter.
     pub fn inspect_scan_pii(&self, tick: Tick, boxes: &[OcrTextBox]) -> PiiScanReport {
         let detections = scan_ocr_boxes_for_pii(tick, boxes);
-        let mut store = self.pii_detections.lock().unwrap();
+        let mut store = self.pii_detections.lock().unwrap_or_else(|e| e.into_inner());
         store.extend(detections.clone());
         let unresolved_count = store.iter().filter(|d| !d.human_approved).count();
         PiiScanReport {
@@ -2712,7 +2803,7 @@ impl AetherEngine {
 
     /// Phase 4 (M13): Human reviewer signs off redacted PII boxes so Linter unblocks final export.
     pub fn review_signoff_pii(&self, pii_ids: Option<&[String]>) -> usize {
-        let mut store = self.pii_detections.lock().unwrap();
+        let mut store = self.pii_detections.lock().unwrap_or_else(|e| e.into_inner());
         let mut approved = 0usize;
         for d in store.iter_mut() {
             let match_id = pii_ids
@@ -2733,12 +2824,12 @@ impl AetherEngine {
         translations: &std::collections::HashMap<String, String>,
     ) -> anyhow::Result<serde_json::Value> {
         {
-            let mut cat = self.i18n_catalog.lock().unwrap();
+            let mut cat = self.i18n_catalog.lock().unwrap_or_else(|e| e.into_inner());
             for (k, v) in translations {
                 cat.insert(locale, k, v);
             }
         }
-        *self.active_locale.lock().unwrap() = locale.to_string();
+        *self.active_locale.lock().unwrap_or_else(|e| e.into_inner()) = locale.to_string();
         let branch_name = format!("locale_{locale}");
         self.project_create_branch(&branch_name)?;
         self.project_checkout_branch(&branch_name)
@@ -2752,7 +2843,7 @@ impl AetherEngine {
         stem: &str,
     ) -> anyhow::Result<serde_json::Value> {
         std::fs::create_dir_all(out_dir)?;
-        let doc = self.store.lock().unwrap().snapshot_cow();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let srt = export_srt(cues);
         let vtt = export_webvtt(cues);
         let (chap_txt, chapters): (String, Vec<ChapterEntry>) = export_chapters(&doc);
@@ -2778,8 +2869,8 @@ impl AetherEngine {
 
     /// Phase 4 (M14): Collect portable self-contained archive (`project.json`, `media/*`, `aethercut.lock`, bundled fonts).
     pub fn project_collect_archive(&self, archive_dir: &Path) -> anyhow::Result<AetherLockManifest> {
-        let doc = self.store.lock().unwrap().snapshot_cow();
-        let locale = self.active_locale.lock().unwrap().clone();
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
+        let locale = self.active_locale.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let _font_locks = self.gfx_native.fonts.bundle_into_project(archive_dir)?;
         collect_project_archive(&doc, archive_dir, &locale)
     }

@@ -146,6 +146,7 @@ impl GpuChromaKeyer {
     }
 
     /// Execute the full 8-pass GPU chroma keyer on `fg_rgba8` over `bg_rgba8` (`width x height`).
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         &self,
         ctx: &GpuContext,
@@ -166,6 +167,7 @@ impl GpuChromaKeyer {
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_inner(
         &self,
         ctx: &GpuContext,

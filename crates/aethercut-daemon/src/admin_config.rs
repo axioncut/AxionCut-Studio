@@ -81,8 +81,9 @@ fn default_true() -> bool {
 
 impl AiModelProfile {
     pub fn is_commercial_safe(&self) -> bool {
-        !self.license.to_ascii_lowercase().contains("non-commercial")
-            && !self.license.to_ascii_lowercase().contains("gpl")
+        let lower = self.license.to_ascii_lowercase();
+        let without_lgpl = lower.replace("lgpl", "").replace("lesser gpl", "");
+        !without_lgpl.contains("non-commercial") && !without_lgpl.contains("gpl")
     }
 
     pub fn resolve_api_key(&self) -> Option<String> {
@@ -91,14 +92,13 @@ impl AiModelProfile {
             return Some(trimmed.to_string());
         }
         let env_name = self.api_key_env.trim();
-        if !env_name.is_empty() {
-            if let Ok(val) = std::env::var(env_name) {
+        if !env_name.is_empty()
+            && let Ok(val) = std::env::var(env_name) {
                 let vt = val.trim();
                 if !vt.is_empty() {
                     return Some(vt.to_string());
                 }
             }
-        }
         None
     }
 
@@ -547,24 +547,34 @@ pub struct ProviderTestResult {
 }
 
 pub fn load_or_default(path: &Path) -> AdminConfig {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        if let Ok(cfg) = serde_json::from_str::<AdminConfig>(&text) {
+    if let Ok(text) = std::fs::read_to_string(path)
+        && let Ok(cfg) = serde_json::from_str::<AdminConfig>(&text) {
             return cfg;
         }
-    }
     AdminConfig::default()
 }
 
 pub fn save_atomic(cfg: &AdminConfig, path: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("json.tmp");
+    let bak = path.with_extension("json.bak");
     let json = serde_json::to_string_pretty(cfg)?;
     std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)?;
+    if path.exists() {
+        let _ = std::fs::remove_file(&bak);
+        std::fs::rename(path, &bak)?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        if bak.exists() {
+            let _ = std::fs::rename(&bak, path);
+        }
+        return Err(e.into());
+    }
+    let _ = std::fs::remove_file(&bak);
     Ok(())
 }
 
@@ -718,6 +728,15 @@ pub fn test_provider_connection(cfg: &AdminConfig, profile: &AiModelProfile) -> 
             latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
             status_code: None,
             message: "Keine Base-URL konfiguriert.".into(),
+            discovered_models: Vec::new(),
+        };
+    }
+    if let Err(msg) = validate_http_url(base) {
+        return ProviderTestResult {
+            ok: false,
+            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            status_code: None,
+            message: msg,
             discovered_models: Vec::new(),
         };
     }
@@ -894,8 +913,20 @@ pub fn test_provider_connection(cfg: &AdminConfig, profile: &AiModelProfile) -> 
     }
 }
 
-fn escape_curl_val(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+pub fn validate_http_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("Ungültige URL: Nur http:// oder https:// sind erlaubt.".into());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Ungültige URL: Steuerzeichen oder Zeilenumbrüche sind nicht erlaubt.".into());
+    }
+    Ok(())
+}
+
+pub fn escape_curl_val(s: &str) -> String {
+    let sanitized: String = s.chars().filter(|c| !c.is_control()).collect();
+    sanitized.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn extract_model_names(body: &str) -> Vec<String> {
@@ -975,5 +1006,16 @@ mod tests {
         let res_cloud = test_provider_connection(&cfg, &cloud);
         assert!(!res_cloud.ok);
         assert!(res_cloud.message.contains("Offline-Modus"));
+
+        // LGPL must be commercial-safe (regression test for substring GPL bug #7)
+        let mut lgpl_model = nc.clone();
+        lgpl_model.license = "LGPL-2.1".into();
+        assert!(lgpl_model.is_commercial_safe());
+
+        // Curl config directive injection & URL scheme validation (#2)
+        assert!(validate_http_url("https://api.example.com/v1").is_ok());
+        assert!(validate_http_url("file:///etc/passwd").is_err());
+        assert!(validate_http_url("http://127.0.0.1:11434\noutput = /tmp/x").is_err());
+        assert!(!escape_curl_val("abc\r\noutput = x").contains('\n'));
     }
 }

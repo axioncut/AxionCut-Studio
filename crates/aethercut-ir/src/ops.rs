@@ -70,7 +70,7 @@ pub enum IrOp {
     },
     PlaceClip {
         track_id: String,
-        clip: Clip,
+        clip: Box<Clip>,
     },
     RemoveClip {
         clip_id: String,
@@ -236,7 +236,7 @@ pub fn apply_op(doc: &mut ProjectDocument, op: IrOp) -> Result<(), IrError> {
             if track.locked {
                 return Err(IrError::TrackLocked(track_id));
             }
-            track.clips.push(clip);
+            track.clips.push(*clip);
             track.clips.sort_by_key(|c| c.timeline_start);
             Ok(())
         }
@@ -432,6 +432,11 @@ pub fn apply_op(doc: &mut ProjectDocument, op: IrOp) -> Result<(), IrError> {
                 ));
             }
             let delta = range_end - range_start;
+            let mut existing_ids: std::collections::HashSet<String> = doc
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
+                .collect();
             let track = doc
                 .tracks
                 .iter_mut()
@@ -455,11 +460,17 @@ pub fn apply_op(doc: &mut ProjectDocument, op: IrOp) -> Result<(), IrError> {
                 } else if c_start >= range_start && c_end <= range_end {
                     // Fully inside deleted interval -> drop
                 } else if c_start < range_start && c_end > range_end {
-                    // Split around deleted middle
+                    // Split around deleted middle with globally unique right-side clip ID
                     let left_dur = range_start - c_start;
                     let right_dur = c_end - range_end;
                     let mut right = clip.clone();
-                    right.id = format!("{}_r", clip.id);
+                    let mut candidate = format!("{}_r", clip.id);
+                    let mut suffix = 2u32;
+                    while !existing_ids.insert(candidate.clone()) {
+                        candidate = format!("{}_r{}", clip.id, suffix);
+                        suffix += 1;
+                    }
+                    right.id = candidate;
                     right.timeline_start = range_start;
                     right.duration = right_dur;
                     right.source_in = clip.source_in + (range_end - c_start);
@@ -539,13 +550,12 @@ pub fn apply_op(doc: &mut ProjectDocument, op: IrOp) -> Result<(), IrError> {
             clip_id,
             transition,
         } => {
-            if let Some(ref tr) = transition {
-                if tr.duration_ticks <= 0 {
+            if let Some(ref tr) = transition
+                && tr.duration_ticks <= 0 {
                     return Err(IrError::InvalidRange(
                         "transition duration must be > 0".into(),
                     ));
                 }
-            }
             let (locked, track_id, clip) = find_clip_mut(doc, &clip_id)?;
             if locked {
                 return Err(IrError::TrackLocked(track_id));
@@ -557,13 +567,12 @@ pub fn apply_op(doc: &mut ProjectDocument, op: IrOp) -> Result<(), IrError> {
             clip_id,
             transition,
         } => {
-            if let Some(ref tr) = transition {
-                if tr.duration_ticks <= 0 {
+            if let Some(ref tr) = transition
+                && tr.duration_ticks <= 0 {
                     return Err(IrError::InvalidRange(
                         "transition duration must be > 0".into(),
                     ));
                 }
-            }
             let (locked, track_id, clip) = find_clip_mut(doc, &clip_id)?;
             if locked {
                 return Err(IrError::TrackLocked(track_id));
@@ -619,13 +628,12 @@ pub fn apply_op(doc: &mut ProjectDocument, op: IrOp) -> Result<(), IrError> {
             bus,
             sidechain_duck,
         } => {
-            if let Some(ref cfg) = sidechain_duck {
-                if !cfg.depth_db.is_finite() || !(-36.0..=0.0).contains(&cfg.depth_db) {
+            if let Some(ref cfg) = sidechain_duck
+                && (!cfg.depth_db.is_finite() || !(-36.0..=0.0).contains(&cfg.depth_db)) {
                     return Err(IrError::InvalidRange(
                         "sidechain depth_db must be finite within [-36.0, 0.0]".into(),
                     ));
                 }
-            }
             let entry = doc.audio_buses.entry(bus).or_default();
             entry.sidechain_duck = sidechain_duck;
             Ok(())

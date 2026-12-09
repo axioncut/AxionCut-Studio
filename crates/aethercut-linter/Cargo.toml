@@ -10,3 +10,6 @@ aethercut-keyer = { path = "../aethercut-keyer" }
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
+
+[lints]
+workspace = true

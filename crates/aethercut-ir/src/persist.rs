@@ -8,11 +8,10 @@ use std::path::Path;
 
 pub fn save_atomic(doc: &ProjectDocument, path: impl AsRef<Path>) -> Result<(), IrError> {
     let path = path.as_ref();
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
-    }
     let tmp_path = path.with_extension("aethercut.tmp");
     let json = serde_json::to_vec_pretty(doc)?;
     {

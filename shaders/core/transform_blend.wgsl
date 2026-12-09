@@ -35,6 +35,18 @@ fn blend_rgb(bg: vec3<f32>, fg: vec3<f32>, mode: u32) -> vec3<f32> {
             );
         }
         case 4u: { return bg + fg; } // Add
+        case 5u: { // W3C SoftLight
+            let d = select(
+                sqrt(max(bg, vec3<f32>(0.0))),
+                ((16.0 * bg - 12.0) * bg + 4.0) * bg,
+                bg <= vec3<f32>(0.25),
+            );
+            return select(
+                bg + (2.0 * fg - 1.0) * (d - bg),
+                bg - (1.0 - 2.0 * fg) * bg * (1.0 - bg),
+                fg <= vec3<f32>(0.5),
+            );
+        }
         default: { return fg; } // Normal
     }
 }

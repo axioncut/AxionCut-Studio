@@ -36,6 +36,7 @@ export interface StudioV4Callbacks {
   fetchJson: <T>(url: string, init?: RequestInit) => Promise<T>;
   refreshState: () => Promise<void>;
   refreshAudioMix: () => Promise<void>;
+  onProjectChanged?: () => void;
   getPlayheadTick: () => number;
   getSelectedClipId: () => string | null;
   openAdminRouting: () => void;
@@ -46,6 +47,7 @@ export interface StudioV4Callbacks {
 export interface StudioV4Controller {
   openProjectModal: () => Promise<void>;
   closeProjectModal: () => void;
+  isModalOpen: () => boolean;
   quickSaveProject: () => Promise<void>;
   syncSelectedClip: (clip: V4ClipLike | null) => void;
   refreshFairlight: () => Promise<void>;
@@ -308,11 +310,15 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
 
     row.querySelector<HTMLButtonElement>(".pm-star-btn")!.addEventListener("click", async (e) => {
       e.stopPropagation();
-      await cb.fetchJson("/api/project/pin", {
-        method: "POST",
-        body: JSON.stringify({ path: p.path, pinned: !p.pinned }),
-      });
-      await loadProjectList();
+      try {
+        await cb.fetchJson("/api/project/pin", {
+          method: "POST",
+          body: JSON.stringify({ path: p.path, pinned: !p.pinned }),
+        });
+        await loadProjectList();
+      } catch (err) {
+        setPmStatus(`Pin fehlgeschlagen: ${String(err)}`, true);
+      }
     });
 
     row.querySelector<HTMLButtonElement>(".pm-act-open")!.addEventListener("click", () => {
@@ -324,12 +330,16 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
     });
 
     row.querySelector<HTMLButtonElement>(".pm-act-rm")?.addEventListener("click", async () => {
-      await cb.fetchJson("/api/project/remove_recent", {
-        method: "POST",
-        body: JSON.stringify({ path: p.path }),
-      });
-      setPmStatus(`„${p.name}“ aus dem Verlauf entfernt.`);
-      await loadProjectList();
+      try {
+        await cb.fetchJson("/api/project/remove_recent", {
+          method: "POST",
+          body: JSON.stringify({ path: p.path }),
+        });
+        setPmStatus(`„${p.name}“ aus dem Verlauf entfernt.`);
+        await loadProjectList();
+      } catch (err) {
+        setPmStatus(`Entfernen fehlgeschlagen: ${String(err)}`, true);
+      }
     });
 
     row.querySelector<HTMLButtonElement>(".pm-act-del")?.addEventListener("click", async () => {
@@ -430,6 +440,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
       });
       setPmStatus(`Projekt „${res.name}“ geladen.`);
       closeProjectModal();
+      cb.onProjectChanged?.();
       await cb.refreshState();
       await refreshFairlight();
       cb.setStatusHint(`Projekt geöffnet: ${res.name}`);
@@ -627,7 +638,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
     setFsStatus("Lade Ordner…");
     try {
       const params = new URLSearchParams();
-      if (targetPath && targetPath.trim()) params.set("path", targetPath.trim());
+      if (targetPath?.trim()) params.set("path", targetPath.trim());
       params.set("filter", chkFsShowAll.checked ? "all" : "projects");
       const data = await cb.fetchJson<FsListResp>(`/api/fs/list?${params.toString()}`);
       fsData = data;
@@ -1025,6 +1036,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
         }),
       });
       closeProjectModal();
+      cb.onProjectChanged?.();
       await cb.refreshState();
       await refreshFairlight();
       cb.setStatusHint(`Neues Projekt „${name}“ erstellt (${w}×${h} @ ${fps} fps)`);
@@ -1086,7 +1098,9 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
   function syncSelectedClip(clip: V4ClipLike | null) {
     syncingClip = true;
     activeClipId = clip ? clip.id : null;
-    clipInputs.forEach((el) => (el.disabled = !clip));
+    clipInputs.forEach((el) => {
+      el.disabled = !clip;
+    });
     if (!clip) {
       syncingClip = false;
       return;
@@ -1214,12 +1228,16 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
         let isMuted = st.muted;
         const commitBus = async () => {
           const g = Number(fader.value);
-          await cb.fetchJson("/api/audio/bus", {
-            method: "POST",
-            body: JSON.stringify({ bus: def.id, gain_db: g, muted: isMuted }),
-          });
-          await cb.refreshAudioMix();
-          await refreshFairlight();
+          try {
+            await cb.fetchJson("/api/audio/bus", {
+              method: "POST",
+              body: JSON.stringify({ bus: def.id, gain_db: g, muted: isMuted }),
+            });
+            await cb.refreshAudioMix();
+            await refreshFairlight();
+          } catch (err) {
+            flStatusEl.textContent = `Bus-Update fehlgeschlagen: ${String(err)}`;
+          }
         };
 
         fader.addEventListener("input", () => {
@@ -1333,8 +1351,12 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
       const undoBtn = lastBubble?.querySelector<HTMLButtonElement>(".ai-inline-undo");
       if (undoBtn) {
         undoBtn.addEventListener("click", async () => {
-          await cb.doUndo();
-          await refreshFairlight();
+          try {
+            await cb.doUndo();
+            await refreshFairlight();
+          } catch (err) {
+            cb.setStatusHint(`Undo fehlgeschlagen: ${String(err)}`);
+          }
         });
       }
 
@@ -1372,9 +1394,13 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
     `<div class="ai-msg-txt">Bereit für Regie-Befehle! Ich spreche direkt dein im Admin-Center konfiguriertes KI-Routing (Ollama / Cloud) und führe alle Schnitte, Übergänge, Gradings, Bauchbinden &amp; EBU-R128-Mastering atomar &amp; Undo-fähig aus.</div>`,
   );
 
+  const isModalOpen = () =>
+    !modal.classList.contains("hidden") || !fsModal.classList.contains("hidden");
+
   return {
     openProjectModal,
     closeProjectModal,
+    isModalOpen,
     quickSaveProject,
     syncSelectedClip,
     refreshFairlight,

@@ -12,30 +12,24 @@ pub const IR_SCHEMA_VERSION: &str = "1.0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum WorkingColorSpace {
+    #[default]
     LinearRec709,
     AcesCgLinear,
 }
 
-impl Default for WorkingColorSpace {
-    fn default() -> Self {
-        Self::LinearRec709
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum OutputColorSpace {
+    #[default]
     Rec709,
     Srgb,
     Rec2020Pq,
 }
 
-impl Default for OutputColorSpace {
-    fn default() -> Self {
-        Self::Rec709
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CanvasSpec {
@@ -145,7 +139,9 @@ pub enum TrackKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum BlendMode {
+    #[default]
     Normal,
     Multiply,
     Screen,
@@ -154,11 +150,6 @@ pub enum BlendMode {
     SoftLight,
 }
 
-impl Default for BlendMode {
-    fn default() -> Self {
-        Self::Normal
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Transform2D {
@@ -205,7 +196,9 @@ impl Default for Transform2D {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum AudioBusId {
+    #[default]
     Voice,
     Screencast,
     Music,
@@ -213,11 +206,6 @@ pub enum AudioBusId {
     Ambience,
 }
 
-impl Default for AudioBusId {
-    fn default() -> Self {
-        Self::Voice
-    }
-}
 
 fn default_eq_mid_hz() -> f32 {
     1200.0

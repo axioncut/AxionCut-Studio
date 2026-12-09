@@ -204,7 +204,7 @@ mod tests {
                 reason: "place clip on variant_b".into(),
                 ops: vec![IrOp::PlaceClip {
                     track_id: "v1".into(),
-                    clip: Clip {
+                    clip: Box::new(Clip {
                         id: "c1".into(),
                         asset_id: "a1".into(),
                         timeline_start: TICKS_PER_SEC,
@@ -218,7 +218,7 @@ mod tests {
                         transition_in: None,
                         transition_out: None,
                         trigger_anchor: None,
-                    },
+                    }),
                 }],
             })
             .unwrap();
@@ -278,7 +278,7 @@ mod tests {
                     },
                     IrOp::PlaceClip {
                         track_id: "v1".into(),
-                        clip: Clip {
+                        clip: Box::new(Clip {
                             id: "c1".into(),
                             asset_id: "a1".into(),
                             timeline_start: 0,
@@ -292,7 +292,7 @@ mod tests {
                             transition_in: None,
                             transition_out: None,
                             trigger_anchor: None,
-                        },
+                        }),
                     },
                 ],
             })
@@ -377,7 +377,7 @@ mod tests {
                     },
                     IrOp::PlaceClip {
                         track_id: "v1".into(),
-                        clip: Clip {
+                        clip: Box::new(Clip {
                             id: "c1".into(),
                             asset_id: "a1".into(),
                             timeline_start: 0,
@@ -391,16 +391,18 @@ mod tests {
                             transition_in: None,
                             transition_out: None,
                             trigger_anchor: None,
-                        },
+                        }),
                     },
                 ],
             })
             .unwrap();
 
-        let mut custom_audio = ClipAudioSpec::default();
-        custom_audio.bus = AudioBusId::Music;
-        custom_audio.gain_db = Animatable::Static(-4.5);
-        custom_audio.fade_in_ticks = 500 * TICKS_PER_MS;
+        let custom_audio = ClipAudioSpec {
+            bus: AudioBusId::Music,
+            gain_db: Animatable::Static(-4.5),
+            fade_in_ticks: 500 * TICKS_PER_MS,
+            ..Default::default()
+        };
 
         let rev2 = store
             .apply_transaction(IrTransaction {
@@ -450,5 +452,94 @@ mod tests {
         assert_eq!(undone.tracks[0].clips[0].blend_mode, BlendMode::Normal);
         assert!(undone.tracks[0].clips[0].transition_in.is_none());
         assert!(!undone.audio_buses.get(&AudioBusId::Music).unwrap().muted);
+    }
+
+    #[test]
+    fn ripple_delete_generates_unique_ids_and_empty_keyframes_do_not_panic() {
+        use crate::anim::Animatable;
+        use crate::time::{FrameRate, TICKS_PER_MS};
+
+        // Empty keyframes must never panic (#4)
+        let empty: Animatable<f32> = Animatable::Keyframed { keyframes: vec![] };
+        assert_eq!(empty.evaluate(0), 0.0);
+
+        // Zero FPS must return InvalidRate instead of dividing by zero (#4)
+        let bad_fps = FrameRate { num: 0, den: 1 };
+        assert!(bad_fps.frame_to_ticks(1).is_err());
+        assert!(bad_fps.ticks_to_frame_floor(100).is_err());
+
+        // Multiple RippleDeletes splitting the same clip must produce strictly unique IDs (#3)
+        let doc = ProjectDocument::new("RippleIdTest", CanvasSpec::default());
+        let mut store = IrStore::new(doc);
+        store
+            .apply_transaction(IrTransaction {
+                base_revision_id: 0,
+                reason: "setup".into(),
+                ops: vec![
+                    IrOp::AddTrack {
+                        id: "a1".into(),
+                        name: "A1".into(),
+                        kind: TrackKind::Audio,
+                    },
+                    IrOp::UpsertAsset {
+                        asset: AssetRecord {
+                            id: "aud1".into(),
+                            path: "a.wav".into(),
+                            sha256: "h1".into(),
+                            kind: AssetKind::Audio,
+                            color_branch: ColorBranch::Camera,
+                            duration_ticks: 10 * TICKS_PER_SEC,
+                            width: None,
+                            height: None,
+                            fps: None,
+                            is_vfr: false,
+                            audio_sample_rate: Some(48_000),
+                            audio_channels: Some(2),
+                        },
+                    },
+                    IrOp::PlaceClip {
+                        track_id: "a1".into(),
+                        clip: Box::new(Clip {
+                            id: "c1".into(),
+                            asset_id: "aud1".into(),
+                            timeline_start: 0,
+                            duration: 10 * TICKS_PER_SEC,
+                            source_in: 0,
+                            speed: Default::default(),
+                            transform: Default::default(),
+                            blend_mode: Default::default(),
+                            fx_graph: Default::default(),
+                            audio: Default::default(),
+                            transition_in: None,
+                            transition_out: None,
+                            trigger_anchor: None,
+                        }),
+                    },
+                ],
+            })
+            .unwrap();
+
+        let rev = store
+            .apply_transaction(IrTransaction {
+                base_revision_id: 1,
+                reason: "two ripple deletes".into(),
+                ops: vec![
+                    IrOp::RippleDelete {
+                        track_id: "a1".into(),
+                        range_start: 6000 * TICKS_PER_MS,
+                        range_end: 7000 * TICKS_PER_MS,
+                    },
+                    IrOp::RippleDelete {
+                        track_id: "a1".into(),
+                        range_start: 2000 * TICKS_PER_MS,
+                        range_end: 3000 * TICKS_PER_MS,
+                    },
+                ],
+            })
+            .unwrap();
+        let ids: std::collections::HashSet<&str> =
+            rev.tracks[0].clips.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(rev.tracks[0].clips.len(), 3);
+        assert_eq!(ids.len(), 3, "RippleDelete produced duplicate clip IDs!");
     }
 }

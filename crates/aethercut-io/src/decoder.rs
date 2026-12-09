@@ -66,11 +66,10 @@ impl OpenVideoDecoder {
 
     fn decode_at(&mut self, target_pts_tick: Tick, seek_keyframe_tick: Tick) -> Result<DecodedVideoFrame, IoError> {
         // Fast path: already holding exact requested frame (common for VFR holds!)
-        if let Some(ref last) = self.last_frame {
-            if last.pts_tick == target_pts_tick {
+        if let Some(ref last) = self.last_frame
+            && last.pts_tick == target_pts_tick {
                 return Ok(last.clone());
             }
-        }
 
         // Decide whether we can decode forward sequentially or must seek back to keyframe.
         // Always seek + flush if the decoder previously drained at EOF!
@@ -93,7 +92,8 @@ impl OpenVideoDecoder {
         }
 
         let mut decoded = ffmpeg_next::util::frame::video::Video::empty();
-        let mut best_frame: Option<DecodedVideoFrame> = self.last_frame.clone();
+        let mut best_raw = ffmpeg_next::util::frame::video::Video::empty();
+        let mut best_raw_pts: Option<Tick> = None;
         let mut reached_target = false;
 
         for (stream, packet) in self.ictx.packets() {
@@ -107,10 +107,11 @@ impl OpenVideoDecoder {
                 let raw_pts = decoded.pts().or_else(|| decoded.timestamp()).unwrap_or(0);
                 let pts_tick =
                     rational_pts_to_ticks(raw_pts, self.time_base.0, self.time_base.1).unwrap_or(0);
-                let frame = convert_frame_to_rgba(&mut self.scaler, &decoded, pts_tick)?;
                 let reached = pts_tick >= target_pts_tick;
-                if pts_tick <= target_pts_tick || best_frame.is_none() {
-                    best_frame = Some(frame);
+                if pts_tick <= target_pts_tick || (best_raw_pts.is_none() && self.last_frame.is_none()) {
+                    // Zero-copy swap: skip RGBA scaling for intermediate seek frames!
+                    std::mem::swap(&mut best_raw, &mut decoded);
+                    best_raw_pts = Some(pts_tick);
                 }
                 if reached {
                     reached_target = true;
@@ -122,8 +123,14 @@ impl OpenVideoDecoder {
             }
         }
         if reached_target {
-            self.last_frame = best_frame.clone();
-            return Ok(best_frame.unwrap());
+            if let Some(pts) = best_raw_pts {
+                let frame = convert_frame_to_rgba(&mut self.scaler, &best_raw, pts)?;
+                self.last_frame = Some(frame.clone());
+                return Ok(frame);
+            }
+            if let Some(f) = self.last_frame.clone() {
+                return Ok(f);
+            }
         }
 
         // Flush remaining delayed frames at EOF
@@ -133,14 +140,17 @@ impl OpenVideoDecoder {
             let raw_pts = decoded.pts().or_else(|| decoded.timestamp()).unwrap_or(0);
             let pts_tick =
                 rational_pts_to_ticks(raw_pts, self.time_base.0, self.time_base.1).unwrap_or(0);
-            let frame = convert_frame_to_rgba(&mut self.scaler, &decoded, pts_tick)?;
-            if pts_tick <= target_pts_tick || best_frame.is_none() {
-                best_frame = Some(frame);
+            if pts_tick <= target_pts_tick || (best_raw_pts.is_none() && self.last_frame.is_none()) {
+                std::mem::swap(&mut best_raw, &mut decoded);
+                best_raw_pts = Some(pts_tick);
             }
         }
 
-        if let Some(f) = best_frame {
-            self.last_frame = Some(f.clone());
+        if let Some(pts) = best_raw_pts {
+            let frame = convert_frame_to_rgba(&mut self.scaler, &best_raw, pts)?;
+            self.last_frame = Some(frame.clone());
+            Ok(frame)
+        } else if let Some(f) = self.last_frame.clone() {
             Ok(f)
         } else {
             Err(IoError::NoVideoStream(self.path.display().to_string()))
@@ -215,7 +225,7 @@ impl DecoderPool {
             .map(|e| {
                 matches!(
                     e.to_ascii_lowercase().as_str(),
-                    "png" | "jpg" | "jpeg" | "webp" | "bmp"
+                    "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff"
                 )
             })
             .unwrap_or(false)
@@ -239,7 +249,7 @@ impl DecoderPool {
             png::ColorType::Rgba => bytes.to_vec(),
             png::ColorType::Rgb => {
                 let mut out = Vec::with_capacity((w * h * 4) as usize);
-                for px in bytes.chunks_exact(3) {
+                for px in bytes.as_chunks::<3>().0 {
                     out.extend_from_slice(&[px[0], px[1], px[2], 255]);
                 }
                 out
@@ -253,7 +263,7 @@ impl DecoderPool {
             }
             png::ColorType::GrayscaleAlpha => {
                 let mut out = Vec::with_capacity((w * h * 4) as usize);
-                for px in bytes.chunks_exact(2) {
+                for px in bytes.as_chunks::<2>().0 {
                     out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
                 }
                 out
@@ -358,7 +368,7 @@ pub fn decode_audio_pcm_f32(path: impl AsRef<Path>) -> Result<DecodedAudioBuffer
         let n_floats = n_frames * 2; // packed stereo f32
         let raw = conv.data(0);
         let byte_len = (n_floats * 4).min(raw.len());
-        for chunk in raw[..byte_len].chunks_exact(4) {
+        for chunk in raw[..byte_len].as_chunks::<4>().0 {
             out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
     };

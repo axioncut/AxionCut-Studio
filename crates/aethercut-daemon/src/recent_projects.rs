@@ -181,10 +181,26 @@ pub fn load_recent(path: &Path) -> RecentProjectsData {
 }
 
 pub fn save_recent(path: &Path, data: &RecentProjectsData) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
     let tmp = path.with_extension("recent.tmp");
+    let bak = path.with_extension("recent.bak");
     let json = serde_json::to_string_pretty(data)?;
     std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)?;
+    if path.exists() {
+        let _ = std::fs::remove_file(&bak);
+        std::fs::rename(path, &bak)?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        if bak.exists() {
+            let _ = std::fs::rename(&bak, path);
+        }
+        return Err(e.into());
+    }
+    let _ = std::fs::remove_file(&bak);
     Ok(())
 }
 
@@ -291,6 +307,13 @@ pub fn inspect_project_file(
     pinned: bool,
     last_opened_unix: u64,
 ) -> Option<InspectedProjectInfo> {
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        return None;
+    }
     let meta = std::fs::metadata(path).ok()?;
     let file_size_bytes = meta.len();
     let modified_unix = meta
@@ -302,7 +325,11 @@ pub fn inspect_project_file(
 
     let txt = std::fs::read_to_string(path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&txt).ok()?;
-    if val.get("schema_version").is_none() || val.get("tracks").is_none() {
+    if !val.get("schema_version").is_some_and(|v| v.is_string())
+        || !val.get("tracks").is_some_and(|v| v.is_array())
+        || !val.get("canvas").is_some_and(|v| v.is_object())
+        || !val.get("assets").is_some_and(|v| v.is_object())
+    {
         return None;
     }
 
@@ -748,7 +775,7 @@ pub fn list_filesystem_dir(
     let current_path_buf = PathBuf::from(&current_dir);
     let parent_dir = current_path_buf
         .parent()
-        .map(|p| normalize_path_string(p))
+        .map(normalize_path_string)
         .filter(|p| !p.eq_ignore_ascii_case(&current_dir));
 
     let show_all = filter_mode.eq_ignore_ascii_case("all");
@@ -793,8 +820,8 @@ pub fn list_filesystem_dir(
         let size_bytes = meta.len();
         let mut is_project = false;
         let mut project_meta = None;
-        if is_json && size_bytes <= 2 * 1024 * 1024 {
-            if let Some(info) = inspect_project_file(&path, false, 0) {
+        if is_json && size_bytes <= 2 * 1024 * 1024
+            && let Some(info) = inspect_project_file(&path, false, 0) {
                 is_project = true;
                 project_meta = Some(FsProjectMeta {
                     name: info.name,
@@ -807,7 +834,6 @@ pub fn list_filesystem_dir(
                     clip_count: info.clip_count,
                 });
             }
-        }
 
         entries.push(FsDirEntry {
             name,

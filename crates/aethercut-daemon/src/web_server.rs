@@ -32,8 +32,11 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tower_http::services::ServeDir;
+use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
+
+type AudioMixCacheEntry = (u64, f32, Vec<u8>);
+type WsRenderTask = tokio::task::JoinHandle<(Tick, anyhow::Result<(u32, u32, Vec<u8>)>)>;
 
 #[derive(Clone)]
 pub struct WebState {
@@ -42,11 +45,12 @@ pub struct WebState {
     pub port: u16,
     pub thumb_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     pub waveform_cache: Arc<Mutex<HashMap<String, Vec<f32>>>>,
-    pub audio_mix_cache: Arc<Mutex<Option<(u64, f32, Vec<u8>)>>>,
+    pub audio_mix_cache: Arc<Mutex<Option<AudioMixCacheEntry>>>,
     pub admin_config: Arc<Mutex<AdminConfig>>,
     pub admin_config_path: PathBuf,
     pub recent_projects: Arc<Mutex<RecentProjectsData>>,
     pub recent_projects_path: PathBuf,
+    pub cached_capabilities: Arc<Mutex<Option<aethercut_mcp::SystemCapabilities>>>,
 }
 
 impl WebState {
@@ -71,19 +75,35 @@ impl WebState {
             admin_config_path,
             recent_projects: Arc::new(Mutex::new(recent_data)),
             recent_projects_path,
+            cached_capabilities: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn record_active_project_recent(&self) {
         if let Some(p) = self.engine.project_path() {
             let doc = self.engine.project_snapshot();
-            let mut guard = self.recent_projects.lock().unwrap();
+            let mut guard = self.recent_projects.lock().unwrap_or_else(|e| e.into_inner());
             recent_projects::record_project(&self.recent_projects_path, &mut guard, &doc, &p);
         }
     }
 
-    /// Enforce strict loopback Same-Origin policy to block CSWSH from malicious websites.
+    /// Enforce strict loopback Same-Origin policy to block CSWSH / CSRF from malicious websites.
     pub fn is_allowed_origin(&self, headers: &HeaderMap) -> bool {
+        let allowed_ip = format!("http://127.0.0.1:{}", self.port);
+        let allowed_lh = format!("http://localhost:{}", self.port);
+
+        // Block cross-site browser fetches even when Origin is omitted (GET /api/bootstrap, etc.)
+        if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+            && !matches!(sfs, "same-origin" | "none")
+        {
+            return false;
+        }
+        if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok())
+            && !referer.starts_with(&allowed_ip)
+            && !referer.starts_with(&allowed_lh)
+        {
+            return false;
+        }
         let Some(origin_val) = headers.get(header::ORIGIN) else {
             // Same-origin non-CORS browser navigations / local curl omit Origin header
             return true;
@@ -91,8 +111,6 @@ impl WebState {
         let Ok(origin) = origin_val.to_str() else {
             return false;
         };
-        let allowed_ip = format!("http://127.0.0.1:{}", self.port);
-        let allowed_lh = format!("http://localhost:{}", self.port);
         origin == allowed_ip || origin == allowed_lh
     }
 
@@ -122,6 +140,7 @@ pub fn build_router(state: WebState, static_dist_dir: PathBuf) -> Router {
         .route("/api/track/add", post(api_track_add))
         .route("/api/track/delete", post(api_track_delete))
         .route("/api/track/mute", post(api_track_mute))
+        .route("/api/track/solo", post(api_track_solo))
         .route(
             "/api/media/upload",
             post(api_media_upload).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
@@ -312,7 +331,7 @@ async fn api_thumbnail(
     // Quantize tick to 50ms buckets for high cache hit ratio during scrubbing/zooming
     let tick_bucket = (q.tick.max(0) / (50 * aethercut_ir::TICKS_PER_MS)) * (50 * aethercut_ir::TICKS_PER_MS);
     let cache_key = format!("{}:{}:{}x{}", q.asset_id, tick_bucket, q.w, q.h);
-    if let Some(cached) = st.thumb_cache.lock().unwrap().get(&cache_key).cloned() {
+    if let Some(cached) = st.thumb_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key).cloned() {
         return (
             [
                 (header::CONTENT_TYPE, "image/png"),
@@ -331,7 +350,7 @@ async fn api_thumbnail(
         .await
     {
         Ok(Ok(png)) => {
-            let mut cache = st.thumb_cache.lock().unwrap();
+            let mut cache = st.thumb_cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() > 256 {
                 cache.clear();
             }
@@ -371,7 +390,7 @@ async fn api_waveform(
     }
     let bins = q.bins.clamp(16, 512);
     let cache_key = format!("{}:{}", q.asset_id, bins);
-    if let Some(peaks) = st.waveform_cache.lock().unwrap().get(&cache_key).cloned() {
+    if let Some(peaks) = st.waveform_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key).cloned() {
         return Json(json!({ "asset_id": q.asset_id, "peaks": peaks })).into_response();
     }
 
@@ -379,10 +398,11 @@ async fn api_waveform(
     let aid = q.asset_id.clone();
     match tokio::task::spawn_blocking(move || eng.render_asset_waveform_peaks(&aid, bins)).await {
         Ok(Ok(peaks)) => {
-            st.waveform_cache
-                .lock()
-                .unwrap()
-                .insert(cache_key, peaks.clone());
+            let mut cache = st.waveform_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= 128 {
+                cache.clear();
+            }
+            cache.insert(cache_key, peaks.clone());
             Json(json!({ "asset_id": q.asset_id, "peaks": peaks })).into_response()
         }
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -535,13 +555,35 @@ async fn api_track_mute(
     }
 }
 
+#[derive(Deserialize)]
+struct TrackSoloReq {
+    track_id: String,
+}
+
+async fn api_track_solo(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<TrackSoloReq>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    match st.engine.track_toggle_solo(&body.track_id) {
+        Ok(summary) => {
+            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            Json(summary).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
 async fn api_audio_mix(State(st): State<WebState>, headers: HeaderMap) -> Response {
     if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
         return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
     }
     let current_rev = st.engine.project_snapshot().revision_id;
-    if let Some((cached_rev, peak_db, wav)) = st.audio_mix_cache.lock().unwrap().as_ref() {
-        if *cached_rev == current_rev {
+    if let Some((cached_rev, peak_db, wav)) = st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && *cached_rev == current_rev {
             return (
                 [
                     (header::CONTENT_TYPE, "audio/wav".to_string()),
@@ -559,12 +601,11 @@ async fn api_audio_mix(State(st): State<WebState>, headers: HeaderMap) -> Respon
             )
                 .into_response();
         }
-    }
 
     let eng = st.engine.clone();
     match tokio::task::spawn_blocking(move || eng.render_timeline_audio_wav()).await {
         Ok(Ok((rev, report, wav))) => {
-            *st.audio_mix_cache.lock().unwrap() = Some((rev, report.peak_dbfs, wav.clone()));
+            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((rev, report.peak_dbfs, wav.clone()));
             (
                 [
                     (header::CONTENT_TYPE, "audio/wav".to_string()),
@@ -639,15 +680,13 @@ fn percent_decode_lossy(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(val) = u8::from_str_radix(hex_str, 16) {
                     out.push(val);
                     i += 3;
                     continue;
                 }
-            }
-        }
         out.push(bytes[i]);
         i += 1;
     }
@@ -657,7 +696,7 @@ fn percent_decode_lossy(input: &str) -> String {
 fn sanitize_upload_filename(raw: &str) -> String {
     let decoded = percent_decode_lossy(raw);
     let base = decoded
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or("upload.bin");
     let cleaned: String = base
@@ -748,7 +787,13 @@ async fn api_media_upload(
             dest = base_dir.join(format!("{stem}_{short_id}{ext}"));
         }
         std::fs::write(&dest, &body)?;
-        let mut imported = eng.media_import_auto(&dest, color_branch)?;
+        let mut imported = match eng.media_import_auto(&dest, color_branch) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_file(&dest);
+                return Err(e);
+            }
+        };
         let asset_id = imported["asset_id"].as_str().unwrap_or("").to_string();
         let kind_str = imported["probed"]["asset"]["kind"]
             .as_str()
@@ -1019,9 +1064,13 @@ async fn api_chroma_prescan(
     if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
         return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
     }
-    match st.engine.media_scan_greenscreen(&body.asset_id, body.tick) {
-        Ok(scan) => Json(scan).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    let eng = st.engine.clone();
+    let aid = body.asset_id;
+    let tick = body.tick;
+    match tokio::task::spawn_blocking(move || eng.media_scan_greenscreen(&aid, tick)).await {
+        Ok(Ok(scan)) => Json(scan).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
@@ -1315,23 +1364,35 @@ async fn api_export_download(
         return (StatusCode::NOT_FOUND, "Unbekannter Export-Job").into_response();
     };
     let path = PathBuf::from(&info.output_path);
-    let fname = path
+    let raw_fname = path
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("aethercut_export.mp4")
-        .to_string();
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, "video/mp4".to_string()),
-                (
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{fname}\""),
-                ),
-            ],
-            bytes,
-        )
-            .into_response(),
+        .unwrap_or("aethercut_export.mp4");
+    let fname: String = raw_fname
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '))
+        .collect();
+    let safe_fname = if fname.trim().is_empty() {
+        "aethercut_export.mp4".to_string()
+    } else {
+        fname
+    };
+    let mut serve_req = axum::http::Request::new(axum::body::Body::empty());
+    if let Some(range) = headers.get(header::RANGE) {
+        serve_req.headers_mut().insert(header::RANGE, range.clone());
+    }
+    match ServeFile::new(&path).try_call(serve_req).await {
+        Ok(mut resp) => {
+            if let Ok(ct) = axum::http::HeaderValue::from_str("video/mp4") {
+                resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+            }
+            if let Ok(cd) = axum::http::HeaderValue::from_str(&format!(
+                "attachment; filename=\"{safe_fname}\""
+            )) {
+                resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+            }
+            resp.into_response()
+        }
         Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
     }
 }
@@ -1339,7 +1400,16 @@ async fn api_export_download(
 fn build_admin_payload(st: &WebState, cfg: &AdminConfig) -> serde_json::Value {
     let view = admin_config::build_masked_view(cfg, &st.admin_config_path);
     let doc = st.engine.project_snapshot();
-    let caps = st.engine.system_capabilities().ok();
+    let caps = {
+        let mut guard = st
+            .cached_capabilities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = st.engine.system_capabilities().ok();
+        }
+        guard.clone()
+    };
     let gpu_name = caps
         .as_ref()
         .map(|c| c.gpu.name.clone())
@@ -1380,7 +1450,7 @@ async fn api_admin_get_config(State(st): State<WebState>, headers: HeaderMap) ->
     }
     let st_clone = st.clone();
     match tokio::task::spawn_blocking(move || {
-        let cfg = st_clone.admin_config.lock().unwrap().clone();
+        let cfg = st_clone.admin_config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         build_admin_payload(&st_clone, &cfg)
     })
     .await
@@ -1401,7 +1471,7 @@ async fn api_admin_save_config(
     let st_clone = st.clone();
     match tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
         let merged = {
-            let mut guard = st_clone.admin_config.lock().unwrap();
+            let mut guard = st_clone.admin_config.lock().unwrap_or_else(|e| e.into_inner());
             let next = admin_config::merge_preserving_secrets(&guard, incoming);
             admin_config::save_atomic(&next, &st_clone.admin_config_path)?;
             *guard = next.clone();
@@ -1425,7 +1495,7 @@ async fn api_admin_reset_config(State(st): State<WebState>, headers: HeaderMap) 
     match tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
         let fresh = AdminConfig::default();
         admin_config::save_atomic(&fresh, &st_clone.admin_config_path)?;
-        *st_clone.admin_config.lock().unwrap() = fresh.clone();
+        *st_clone.admin_config.lock().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
         Ok(build_admin_payload(&st_clone, &fresh))
     })
     .await
@@ -1452,7 +1522,7 @@ async fn api_admin_test_provider(
     let st_clone = st.clone();
     let mut profile = body.profile;
     match tokio::task::spawn_blocking(move || {
-        let cfg = st_clone.admin_config.lock().unwrap().clone();
+        let cfg = st_clone.admin_config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if profile.api_key == KEEP_SECRET_SENTINEL {
             if let Some(prev) = cfg.models.iter().find(|p| p.id == profile.id) {
                 profile.api_key = prev.api_key.clone();
@@ -1481,9 +1551,10 @@ async fn ws_handler(
 }
 
 async fn handle_ws_connection(mut socket: WebSocket, st: WebState) {
-    // First message MUST authenticate with session_token (never in URL!)
-    let authed = match socket.recv().await {
-        Some(Ok(Message::Text(txt))) => serde_json::from_str::<serde_json::Value>(&txt)
+    // First message MUST authenticate with session_token within 5s (never in URL!)
+    let auth_frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.recv()).await;
+    let authed = match auth_frame {
+        Ok(Some(Ok(Message::Text(txt)))) => serde_json::from_str::<serde_json::Value>(&txt)
             .ok()
             .is_some_and(|v| {
                 v["type"].as_str() == Some("auth")
@@ -1502,32 +1573,28 @@ async fn handle_ws_connection(mut socket: WebSocket, st: WebState) {
     // Latest-seek coalescing loop: incoming seeks during GPU render overwrite `pending_seek`
     // so scrubbing NEVER builds up a multi-second backlog or sends stale frames after release!
     let mut pending_seek: Option<(Tick, Option<u32>)> = None;
-    let mut render_task: Option<
-        tokio::task::JoinHandle<(Tick, anyhow::Result<(u32, u32, Vec<u8>)>)>,
-    > = None;
+    let mut render_task: Option<WsRenderTask> = None;
 
     loop {
-        if render_task.is_none() {
-            if let Some((tick, max_w)) = pending_seek.take() {
+        if render_task.is_none()
+            && let Some((tick, max_w)) = pending_seek.take() {
                 let eng = st.engine.clone();
                 render_task = Some(tokio::task::spawn_blocking(move || {
                     (tick, eng.render_preview_qoi_bytes(tick, max_w))
                 }));
             }
-        }
 
         tokio::select! {
             biased;
             maybe_msg = socket.recv() => {
                 match maybe_msg {
                     Some(Ok(Message::Text(txt))) => {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
-                            if v["type"].as_str() == Some("seek") {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
+                            && v["type"].as_str() == Some("seek") {
                                 let tick = v["tick"].as_i64().unwrap_or(0).max(0) as Tick;
                                 let max_w = v["max_w"].as_u64().map(|w| w as u32);
                                 pending_seek = Some((tick, max_w));
                             }
-                        }
                     }
                     Some(Ok(Message::Ping(p))) => {
                         let _ = socket.send(Message::Pong(p)).await;
@@ -1564,6 +1631,14 @@ async fn api_project_list(State(st): State<WebState>, headers: HeaderMap) -> Res
     if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
         return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
     }
+    let st_bg = st.clone();
+    match tokio::task::spawn_blocking(move || build_project_list_json(&st_bg)).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+fn build_project_list_json(st: &WebState) -> serde_json::Value {
     st.record_active_project_recent();
 
     let doc = st.engine.project_snapshot();
@@ -1572,7 +1647,12 @@ async fn api_project_list(State(st): State<WebState>, headers: HeaderMap) -> Res
         .project_path()
         .map(|p| recent_projects::normalize_path_string(&p));
     let current_lower = current_path_norm.as_deref().map(|s| s.to_lowercase());
-    let broadcast = st.admin_config.lock().unwrap().broadcast.clone();
+    let broadcast = st
+        .admin_config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .broadcast
+        .clone();
 
     let clip_count: usize = doc.tracks.iter().map(|t| t.clips.len()).sum();
     let duration_sec = (doc.total_duration_ticks() as f64) / (aethercut_ir::TICKS_PER_SEC as f64);
@@ -1592,7 +1672,11 @@ async fn api_project_list(State(st): State<WebState>, headers: HeaderMap) -> Res
     });
 
     // 1. Persisted recent projects (excluding currently active one; pinned first, then newest)
-    let recent_snapshot = st.recent_projects.lock().unwrap().clone();
+    let recent_snapshot = st
+        .recent_projects
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let mut seen_paths = std::collections::HashSet::new();
     if let Some(ref cl) = current_lower {
         seen_paths.insert(cl.clone());
@@ -1614,10 +1698,10 @@ async fn api_project_list(State(st): State<WebState>, headers: HeaderMap) -> Res
 
     // 2. Auto-discover additional project JSON files on disk (projects/, demo_output/, current dir)
     let mut scan_dirs: Vec<PathBuf> = vec![PathBuf::from("projects"), PathBuf::from("demo_output")];
-    if let Some(dir) = st.engine.project_dir() {
-        if !scan_dirs.contains(&dir) {
-            scan_dirs.insert(0, dir);
-        }
+    if let Some(dir) = st.engine.project_dir()
+        && !scan_dirs.contains(&dir)
+    {
+        scan_dirs.insert(0, dir);
     }
     let mut discovered: Vec<recent_projects::InspectedProjectInfo> = Vec::new();
     for dir in scan_dirs {
@@ -1649,7 +1733,7 @@ async fn api_project_list(State(st): State<WebState>, headers: HeaderMap) -> Res
             }
         }
     }
-    discovered.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix));
+    discovered.sort_by_key(|a| std::cmp::Reverse(a.modified_unix));
 
     // Legacy combined list for backwards compatibility
     let mut projects_compat: Vec<serde_json::Value> = Vec::new();
@@ -1663,7 +1747,7 @@ async fn api_project_list(State(st): State<WebState>, headers: HeaderMap) -> Res
         projects_compat.push(json!({ "name": d.name, "path": d.path, "current": false }));
     }
 
-    Json(json!({
+    json!({
         "current_path": current_path_norm,
         "current": current_info,
         "recent_previous": recent_previous,
@@ -1674,8 +1758,7 @@ async fn api_project_list(State(st): State<WebState>, headers: HeaderMap) -> Res
             "target_lufs": broadcast.target_lufs,
             "output_colorspace": broadcast.output_colorspace,
         }
-    }))
-    .into_response()
+    })
 }
 
 #[derive(Deserialize)]
@@ -1723,7 +1806,7 @@ async fn api_project_new(
         num: body.fps_num.clamp(1, 240),
         den: body.fps_den.max(1),
     };
-    let lufs = st.admin_config.lock().unwrap().broadcast.target_lufs;
+    let lufs = st.admin_config.lock().unwrap_or_else(|e| e.into_inner()).broadcast.target_lufs;
     let save_path = body
         .save_path
         .map(|s| s.trim().to_string())
@@ -1744,9 +1827,9 @@ async fn api_project_new(
     .await
     {
         Ok(Ok(summary)) => {
-            st.thumb_cache.lock().unwrap().clear();
-            st.waveform_cache.lock().unwrap().clear();
-            *st.audio_mix_cache.lock().unwrap() = None;
+            st.thumb_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            st.waveform_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             st.record_active_project_recent();
             Json(summary).into_response()
         }
@@ -1779,9 +1862,9 @@ async fn api_project_open(
     let eng = st.engine.clone();
     match tokio::task::spawn_blocking(move || eng.project_open(p)).await {
         Ok(Ok(summary)) => {
-            st.thumb_cache.lock().unwrap().clear();
-            st.waveform_cache.lock().unwrap().clear();
-            *st.audio_mix_cache.lock().unwrap() = None;
+            st.thumb_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            st.waveform_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             st.record_active_project_recent();
             Json(summary).into_response()
         }
@@ -1805,6 +1888,33 @@ async fn api_project_save(State(st): State<WebState>, headers: HeaderMap) -> Res
     }
 }
 
+fn sanitize_project_save_path(raw: &str) -> Result<PathBuf, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Pfad darf nicht leer sein");
+    }
+    let mut p = PathBuf::from(trimmed);
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Sicherheitsabbruch: '..'-Pfadsegmente sind beim Speichern nicht erlaubt.");
+    }
+    let lower = trimmed.to_ascii_lowercase().replace('/', "\\");
+    if lower.starts_with("c:\\windows") || lower.starts_with("c:\\program files") {
+        return Err("Sicherheitsabbruch: Systemverzeichnisse sind für Projektdateien gesperrt.");
+    }
+    match p.extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("json") => {}
+        None => {
+            p.set_extension("aethercut.json");
+        }
+        Some(_) => {
+            return Err("Sicherheitsabbruch: Projektdateien müssen auf .json enden.");
+        }
+    }
+    Ok(p)
+}
+
 async fn api_project_save_as(
     State(st): State<WebState>,
     headers: HeaderMap,
@@ -1813,11 +1923,10 @@ async fn api_project_save_as(
     if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
         return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
     }
-    let raw = body.path.trim();
-    if raw.is_empty() {
-        return (StatusCode::BAD_REQUEST, "Pfad darf nicht leer sein").into_response();
-    }
-    let p = PathBuf::from(raw);
+    let p = match sanitize_project_save_path(&body.path) {
+        Ok(p) => p,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
     let eng = st.engine.clone();
     match tokio::task::spawn_blocking(move || eng.project_save_as(p)).await {
         Ok(Ok(val)) => {
@@ -1871,9 +1980,9 @@ async fn api_project_browse_open(
     let eng = st.engine.clone();
     match tokio::task::spawn_blocking(move || eng.project_open(chosen)).await {
         Ok(Ok(summary)) => {
-            st.thumb_cache.lock().unwrap().clear();
-            st.waveform_cache.lock().unwrap().clear();
-            *st.audio_mix_cache.lock().unwrap() = None;
+            st.thumb_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            st.waveform_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             st.record_active_project_recent();
             Json(json!({
                 "cancelled": false,
@@ -1957,7 +2066,7 @@ async fn api_project_duplicate(
             if let Some(p_str) = val["path"].as_str() {
                 let p = PathBuf::from(p_str);
                 if let Ok(doc) = aethercut_ir::load_project(&p) {
-                    let mut guard = st.recent_projects.lock().unwrap();
+                    let mut guard = st.recent_projects.lock().unwrap_or_else(|e| e.into_inner());
                     recent_projects::record_project(&st.recent_projects_path, &mut guard, &doc, &p);
                 }
             }
@@ -2006,9 +2115,21 @@ async fn api_project_pin(
     if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
         return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
     }
-    let mut guard = st.recent_projects.lock().unwrap();
-    let ok = recent_projects::set_pinned(&st.recent_projects_path, &mut guard, &body.path, body.pinned);
-    Json(json!({ "ok": ok, "pinned": body.pinned })).into_response()
+    let st_bg = st.clone();
+    let pinned = body.pinned;
+    let path = body.path;
+    match tokio::task::spawn_blocking(move || {
+        let mut guard = st_bg
+            .recent_projects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        recent_projects::set_pinned(&st_bg.recent_projects_path, &mut guard, &path, pinned)
+    })
+    .await
+    {
+        Ok(ok) => Json(json!({ "ok": ok, "pinned": pinned })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 async fn api_project_remove_recent(
@@ -2019,9 +2140,20 @@ async fn api_project_remove_recent(
     if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
         return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
     }
-    let mut guard = st.recent_projects.lock().unwrap();
-    let removed = recent_projects::remove_recent(&st.recent_projects_path, &mut guard, &body.path);
-    Json(json!({ "removed": removed })).into_response()
+    let st_bg = st.clone();
+    let path = body.path;
+    match tokio::task::spawn_blocking(move || {
+        let mut guard = st_bg
+            .recent_projects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        recent_projects::remove_recent(&st_bg.recent_projects_path, &mut guard, &path)
+    })
+    .await
+    {
+        Ok(removed) => Json(json!({ "removed": removed })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 async fn api_project_delete_file(
@@ -2032,33 +2164,44 @@ async fn api_project_delete_file(
     if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
         return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
     }
-    let target = PathBuf::from(body.path.trim());
-    let target_norm = recent_projects::normalize_path_string(&target);
-    if let Some(cur) = st.engine.project_path() {
-        if recent_projects::normalize_path_string(&cur).eq_ignore_ascii_case(&target_norm) {
-            return (
+    let st_bg = st.clone();
+    let raw = body.path;
+    match tokio::task::spawn_blocking(move || -> Result<String, (StatusCode, String)> {
+        let target = PathBuf::from(raw.trim());
+        let target_norm = recent_projects::normalize_path_string(&target);
+        if let Some(cur) = st_bg.engine.project_path()
+            && recent_projects::normalize_path_string(&cur).eq_ignore_ascii_case(&target_norm)
+        {
+            return Err((
                 StatusCode::BAD_REQUEST,
-                "Das aktuell geöffnete Projekt kann nicht gelöscht werden.",
-            )
-                .into_response();
+                "Das aktuell geöffnete Projekt kann nicht gelöscht werden.".into(),
+            ));
         }
+        if target.exists() {
+            // Safety: only delete verified AetherCut project .json files (schema_version + tracks + canvas + assets)
+            if recent_projects::inspect_project_file(&target, false, 0).is_none() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Sicherheitsabbruch: Datei ist keine gültige AetherCut-Projektdatei.".into(),
+                ));
+            }
+            if let Err(e) = std::fs::remove_file(&target) {
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+            }
+        }
+        let mut guard = st_bg
+            .recent_projects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        recent_projects::remove_recent(&st_bg.recent_projects_path, &mut guard, &target_norm);
+        Ok(target_norm)
+    })
+    .await
+    {
+        Ok(Ok(target_norm)) => Json(json!({ "deleted": true, "path": target_norm })).into_response(),
+        Ok(Err((code, msg))) => (code, msg).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
-    if target.exists() {
-        // Safety: only delete verified AetherCut project JSON files
-        if recent_projects::inspect_project_file(&target, false, 0).is_none() {
-            return (
-                StatusCode::BAD_REQUEST,
-                "Sicherheitsabbruch: Datei ist keine gültige AetherCut-Projektdatei.",
-            )
-                .into_response();
-        }
-        if let Err(e) = std::fs::remove_file(&target) {
-            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-        }
-    }
-    let mut guard = st.recent_projects.lock().unwrap();
-    recent_projects::remove_recent(&st.recent_projects_path, &mut guard, &target_norm);
-    Json(json!({ "deleted": true, "path": target_norm })).into_response()
 }
 
 async fn api_project_reveal(
@@ -2070,9 +2213,10 @@ async fn api_project_reveal(
         return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
     }
     let p = PathBuf::from(body.path.trim());
-    match recent_projects::reveal_in_explorer(&p) {
-        Ok(res) => Json(res).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    match tokio::task::spawn_blocking(move || recent_projects::reveal_in_explorer(&p)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
@@ -2249,7 +2393,7 @@ async fn api_clip_properties(
     {
         Ok(Ok(summary)) => {
             if audio_changed {
-                *st.audio_mix_cache.lock().unwrap() = None;
+                *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             Json(summary).into_response()
         }
@@ -2291,7 +2435,7 @@ async fn api_audio_bus(
         .await
     {
         Ok(Ok(summary)) => {
-            *st.audio_mix_cache.lock().unwrap() = None;
+            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             Json(summary).into_response()
         }
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -2315,11 +2459,11 @@ async fn api_audio_master(
     }
     let target = body
         .target_lufs
-        .unwrap_or_else(|| st.admin_config.lock().unwrap().broadcast.target_lufs);
+        .unwrap_or_else(|| st.admin_config.lock().unwrap_or_else(|e| e.into_inner()).broadcast.target_lufs);
     let eng = st.engine.clone();
     match tokio::task::spawn_blocking(move || eng.audio_master_timeline_to_lufs(target)).await {
         Ok(Ok(val)) => {
-            *st.audio_mix_cache.lock().unwrap() = None;
+            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             Json(val).into_response()
         }
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -2354,7 +2498,7 @@ async fn api_clip_keyframes(
     {
         Ok(Ok(summary)) => {
             if is_audio_ch {
-                *st.audio_mix_cache.lock().unwrap() = None;
+                *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             Json(summary).into_response()
         }
@@ -2413,7 +2557,7 @@ async fn api_clip_audio_editor(
     .await
     {
         Ok(Ok(summary)) => {
-            *st.audio_mix_cache.lock().unwrap() = None;
+            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             Json(summary).into_response()
         }
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -2462,7 +2606,7 @@ async fn api_audio_bus_ducking(
     let eng = st.engine.clone();
     match tokio::task::spawn_blocking(move || eng.audio_set_bus_ducking(bus_id, Some(cfg))).await {
         Ok(Ok(summary)) => {
-            *st.audio_mix_cache.lock().unwrap() = None;
+            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             Json(summary).into_response()
         }
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -2540,7 +2684,7 @@ async fn api_audio_clip_normalize(
     .await
     {
         Ok(Ok(val)) => {
-            *st.audio_mix_cache.lock().unwrap() = None;
+            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             Json(val).into_response()
         }
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -2577,7 +2721,7 @@ async fn api_audio_clip_remove_silences(
     .await
     {
         Ok(Ok(val)) => {
-            *st.audio_mix_cache.lock().unwrap() = None;
+            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             Json(val).into_response()
         }
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -2589,7 +2733,7 @@ async fn api_ai_status(State(st): State<WebState>, headers: HeaderMap) -> Respon
     if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
         return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
     }
-    let cfg = st.admin_config.lock().unwrap().clone();
+    let cfg = st.admin_config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Json(ai_director::director_status(&cfg)).into_response()
 }
 
@@ -2610,7 +2754,7 @@ async fn api_ai_chat(
     if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
         return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
     }
-    let cfg = st.admin_config.lock().unwrap().clone();
+    let cfg = st.admin_config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let eng = st.engine.clone();
     let prompt = body.prompt;
     let tick = body.playhead_tick;
@@ -2622,7 +2766,7 @@ async fn api_ai_chat(
     {
         Ok(resp) => {
             if resp.project_changed {
-                *st.audio_mix_cache.lock().unwrap() = None;
+                *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             Json(resp).into_response()
         }
@@ -2714,8 +2858,10 @@ mod tests {
         engine
             .fx_set_chroma_key(&clip_id, &ChromaKeyParams::default())
             .unwrap();
-        let mut grade = ColorGradeParams::default();
-        grade.exposure_ev = 0.5;
+        let grade = ColorGradeParams {
+            exposure_ev: 0.5,
+            ..Default::default()
+        };
         engine.fx_set_color_grade(&clip_id, &grade).unwrap();
 
         let snap = engine.project_snapshot();

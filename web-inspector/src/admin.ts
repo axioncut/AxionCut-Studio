@@ -457,7 +457,9 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
 
   function isBlockedNow(m: EditableModelProfile): boolean {
     if (!security) return false;
-    const nc = m.license.toLowerCase().includes("non-commercial") || m.license.toLowerCase().includes("gpl");
+    const lower = m.license.toLowerCase();
+    const withoutLgpl = lower.replace(/lgpl/g, "").replace(/lesser gpl/g, "");
+    const nc = withoutLgpl.includes("non-commercial") || withoutLgpl.includes("gpl");
     return (security.strict_commercial_licenses && nc) || (security.offline_local_only && m.location === "cloud");
   }
 
@@ -561,7 +563,7 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
       } else if (m.location === "cloud") {
         const hasKey = (m.draft_api_key && m.draft_api_key !== "") || m.env_key_present;
         statusBadge = hasKey
-          ? `<span class="mc-badge status-ok">${m.env_key_present && !m.draft_api_key ? `ENV: ${m.api_key_env}` : "API-KEY BEREIT"}</span>`
+          ? `<span class="mc-badge status-ok">${m.env_key_present && !m.draft_api_key ? `ENV: ${escapeHtml(m.api_key_env)}` : "API-KEY BEREIT"}</span>`
           : `<span class="mc-badge status-warn">KEIN API-KEY</span>`;
       } else {
         statusBadge = `<span class="mc-badge status-ok">LOKAL-SERVER</span>`;
@@ -579,7 +581,7 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
         <div class="mc-title-wrap">
           <div class="mc-badges">
             <span class="mc-badge ${m.location}">${m.location === "local" ? "LOKAL" : "CLOUD"}</span>
-            <span class="mc-badge ${licCls}">${m.license}</span>
+            <span class="mc-badge ${licCls}">${escapeHtml(m.license)}</span>
             ${statusBadge}
           </div>
           <div class="mc-name">${escapeHtml(m.label)}</div>

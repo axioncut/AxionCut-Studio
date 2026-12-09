@@ -64,8 +64,15 @@ impl Lut3d {
             }
         }
         let n = size.ok_or_else(|| "missing LUT_3D_SIZE".to_string())?;
-        if data.len() != n * n * n {
-            return Err(format!("expected {} LUT entries, got {}", n * n * n, data.len()));
+        if !(2..=129).contains(&n) {
+            return Err(format!("invalid LUT_3D_SIZE {n}: must be between 2 and 129"));
+        }
+        let expected = n
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(n))
+            .ok_or_else(|| "LUT_3D_SIZE overflow".to_string())?;
+        if data.len() != expected {
+            return Err(format!("expected {expected} LUT entries, got {}", data.len()));
         }
         Ok(Self { size: n, data })
     }
@@ -142,7 +149,7 @@ pub fn compute_color_scopes(rgba: &[u8]) -> ColorScopesReport {
     let mut crushed = 0u64;
     let mut count = 0u64;
 
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let r = px[0] as f64 / 255.0;
         let g = px[1] as f64 / 255.0;
         let b = px[2] as f64 / 255.0;
@@ -198,6 +205,10 @@ pub fn track_point_klt(
 ) -> Option<[f32; 2]> {
     let w = width as i32;
     let h = height as i32;
+    let min_len = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    if w < 2 || h < 2 || prev_rgba.len() < min_len || curr_rgba.len() < min_len {
+        return None;
+    }
     let luma_at = |buf: &[u8], fx: f32, fy: f32| -> f32 {
         let x0 = (fx.floor() as i32).clamp(0, w - 2);
         let y0 = (fy.floor() as i32).clamp(0, h - 2);

@@ -64,11 +64,10 @@ impl NativeGfxEngine {
         out_path: &Path,
     ) -> anyhow::Result<Arc<RenderedOverlay>> {
         let ov = self.render_cached(tpl, width, height)?;
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
-        }
         write_rgba_png(out_path, ov.width, ov.height, &ov.rgba8)?;
         Ok(ov)
     }
@@ -88,7 +87,7 @@ pub fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> anyh
 /// (exact input contract for AetherCut's `Rgba16Float` GPU compositor!).
 pub fn srgb_rgba8_to_linear_premult_f32(rgba8: &[u8]) -> Vec<f32> {
     let mut out = Vec::with_capacity(rgba8.len());
-    for px in rgba8.chunks_exact(4) {
+    for px in rgba8.as_chunks::<4>().0 {
         let a = px[3] as f32 / 255.0;
         let r = srgb_to_linear(px[0] as f32 / 255.0) * a;
         let g = srgb_to_linear(px[1] as f32 / 255.0) * a;
@@ -124,7 +123,7 @@ mod tests {
         assert!(ov.content_bbox_px[0] >= 96.0 - 1.0);
         assert!(ov.content_bbox_px[2] <= 1920.0 - 96.0 + 1.0);
         // Verify non-transparent rendered pixels exist (text + card rendered!)
-        let opaque_pixels = ov.rgba8.chunks_exact(4).filter(|p| p[3] > 200).count();
+        let opaque_pixels = ov.rgba8.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).count();
         assert!(opaque_pixels > 50_000, "expected rendered chapter card pixels, got {opaque_pixels}");
 
         // Verify state-hash cache hits on repeated call
@@ -148,7 +147,7 @@ mod tests {
                 720,
             )
             .unwrap();
-        assert!(lt.rgba8.chunks_exact(4).any(|p| p[3] > 220));
+        assert!(lt.rgba8.as_chunks::<4>().0.iter().any(|p| p[3] > 220));
 
         // Linear premult conversion check: transparent pixel stays 0, opaque white becomes 1.0
         let lin = srgb_rgba8_to_linear_premult_f32(&[0, 0, 0, 0, 255, 255, 255, 255]);

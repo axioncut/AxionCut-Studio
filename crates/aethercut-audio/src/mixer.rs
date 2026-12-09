@@ -103,9 +103,23 @@ pub fn render_timeline_audio(
                 .unwrap_or(0)
                 .max(0) as usize;
 
+            let raw_speed = clip.speed.evaluate(0);
+            let speed = if raw_speed.is_finite() && raw_speed > 0.0 {
+                raw_speed.clamp(0.1, 16.0)
+            } else {
+                1.0
+            };
+            let is_unity_speed = (speed - 1.0).abs() < 1e-4;
+            let max_src_out_frames = if is_unity_speed {
+                src_total_frames.saturating_sub(src_start_frame)
+            } else {
+                let avail = src_total_frames.saturating_sub(src_start_frame) as f64;
+                (avail / speed).floor().max(0.0) as usize
+            };
+
             let actual_frames = dst_len_frames
                 .min(total_frames.saturating_sub(dst_start_frame))
-                .min(src_total_frames.saturating_sub(src_start_frame));
+                .min(max_src_out_frames);
             if actual_frames == 0 {
                 continue;
             }
@@ -121,11 +135,28 @@ pub fn render_timeline_audio(
             let pan_l = angle.cos() * SQRT_2;
             let pan_r = angle.sin() * SQRT_2;
 
-            // Apply per-clip DSP chain only when active (zero overhead when bypassed)
-            let dsp_buf: Option<Vec<f32>> = if !clip.audio.dsp.is_bypassed() {
-                let mut seg = src_48k[src_start_frame * 2..(src_start_frame + actual_frames) * 2]
-                    .to_vec();
-                process_clip_dsp(&mut seg, &clip.audio.dsp);
+            // Build time-mapped stereo segment when speed != 1.0 or per-clip DSP is active
+            let mapped_buf: Option<Vec<f32>> = if !is_unity_speed || !clip.audio.dsp.is_bypassed() {
+                let mut seg = if is_unity_speed {
+                    src_48k[src_start_frame * 2..(src_start_frame + actual_frames) * 2].to_vec()
+                } else {
+                    let mut v = Vec::with_capacity(actual_frames * 2);
+                    let max_idx = src_total_frames.saturating_sub(1);
+                    for i in 0..actual_frames {
+                        let pos = src_start_frame as f64 + (i as f64) * speed;
+                        let i0 = (pos.floor() as usize).min(max_idx);
+                        let i1 = (i0 + 1).min(max_idx);
+                        let frac = (pos - i0 as f64) as f32;
+                        let l = src_48k[i0 * 2] * (1.0 - frac) + src_48k[i1 * 2] * frac;
+                        let r = src_48k[i0 * 2 + 1] * (1.0 - frac) + src_48k[i1 * 2 + 1] * frac;
+                        v.push(l);
+                        v.push(r);
+                    }
+                    v
+                };
+                if !clip.audio.dsp.is_bypassed() {
+                    process_clip_dsp(&mut seg, &clip.audio.dsp);
+                }
                 Some(seg)
             } else {
                 None
@@ -138,25 +169,26 @@ pub fn render_timeline_audio(
             for i in 0..actual_frames {
                 let dst_f = dst_start_frame + i;
 
-                // Equal-power fade-in / fade-out envelope (prevents hard cut clicks!)
+                // Equal-power fade-in / fade-out envelope (uses actual_frames to avoid click on truncated tail!)
                 let mut env = 1.0f32;
                 if fade_in_frames > 0 && i < fade_in_frames {
                     let t = (i as f32) / (fade_in_frames as f32);
                     env *= (t * FRAC_PI_2).sin();
                 }
-                let dist_end = dst_len_frames.saturating_sub(1 + i);
+                let dist_end = actual_frames.saturating_sub(1 + i);
                 if fade_out_frames > 0 && dist_end < fade_out_frames {
                     let t = (dist_end as f32) / (fade_out_frames as f32);
                     env *= (t * FRAC_PI_2).sin();
                 }
 
-                // Evaluate keyframed clip gain every sample (fast for Static)
-                let local_tick = ((i as i128 * TICKS_PER_SEC as i128)
-                    / INTERNAL_SAMPLE_RATE as i128) as Tick;
+                // Evaluate keyframed clip gain relative to clip.timeline_start (keeps J-cut keyframes aligned!)
+                let abs_tick = audio_tl_start
+                    + ((i as i128 * TICKS_PER_SEC as i128) / INTERNAL_SAMPLE_RATE as i128) as Tick;
+                let local_tick = abs_tick - clip.timeline_start;
                 let clip_gain = db_to_linear(clip.audio.gain_db.evaluate(local_tick));
                 let g = env * clip_gain;
 
-                let (sl, sr) = if let Some(ref seg) = dsp_buf {
+                let (sl, sr) = if let Some(ref seg) = mapped_buf {
                     (seg[i * 2], seg[i * 2 + 1])
                 } else {
                     let src_f = src_start_frame + i;
@@ -193,11 +225,10 @@ pub fn render_timeline_audio(
         .collect();
 
     for (target_bus, source_bus, depth_db, lookahead_ms) in duck_jobs {
-        if let Some(src_copy) = bus_buffers.get(&source_bus).cloned() {
-            if let Some(target_buf) = bus_buffers.get_mut(&target_bus) {
+        if let Some(src_copy) = bus_buffers.get(&source_bus).cloned()
+            && let Some(target_buf) = bus_buffers.get_mut(&target_bus) {
                 apply_sidechain_ducking(&src_copy, target_buf, depth_db, lookahead_ms);
             }
-        }
     }
 
     // Sum active buses with per-bus gain into master stereo mix
@@ -284,7 +315,7 @@ mod tests {
                     },
                     IrOp::PlaceClip {
                         track_id: "v1".into(),
-                        clip: Clip {
+                        clip: Box::new(Clip {
                             id: "c1".into(),
                             asset_id: "a1".into(),
                             timeline_start: TICKS_PER_SEC, // video starts at 1.0s
@@ -298,7 +329,7 @@ mod tests {
                             transition_in: None,
                             transition_out: None,
                             trigger_anchor: None,
-                        },
+                        }),
                     },
                     // J-cut: audio pre-rolls 300ms earlier -> starts at 0.7s!
                     IrOp::ApplyJCut {
@@ -348,15 +379,17 @@ mod tests {
         let doc = ProjectDocument::new("AudioEditorTest", CanvasSpec::default());
         let mut store = IrStore::new(doc);
 
-        let mut audio_spec = ClipAudioSpec::default();
-        audio_spec.pan = -1.0; // hard left!
-        audio_spec.dsp = ClipAudioDsp {
-            hpf_hz: 200.0,
-            eq_low_db: -6.0,
-            eq_high_db: 4.0,
-            comp_enabled: true,
-            comp_threshold_db: -18.0,
-            comp_ratio: 4.0,
+        let audio_spec = ClipAudioSpec {
+            pan: -1.0, // hard left!
+            dsp: ClipAudioDsp {
+                hpf_hz: 200.0,
+                eq_low_db: -6.0,
+                eq_high_db: 4.0,
+                comp_enabled: true,
+                comp_threshold_db: -18.0,
+                comp_ratio: 4.0,
+                ..Default::default()
+            },
             ..Default::default()
         };
 
@@ -388,7 +421,7 @@ mod tests {
                     },
                     IrOp::PlaceClip {
                         track_id: "a1".into(),
-                        clip: Clip {
+                        clip: Box::new(Clip {
                             id: "c_dsp".into(),
                             asset_id: "sig".into(),
                             timeline_start: 0,
@@ -402,7 +435,7 @@ mod tests {
                             transition_in: None,
                             transition_out: None,
                             trigger_anchor: None,
-                        },
+                        }),
                     },
                 ],
             })
