@@ -31,3 +31,7 @@ aethercut.admin.json
 aethercut.recent.json
 projects/
 archives/
+exports/
+imported_media/
+/dist/
+vfr_index.sqlite*

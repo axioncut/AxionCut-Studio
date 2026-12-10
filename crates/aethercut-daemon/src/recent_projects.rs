@@ -616,7 +616,26 @@ pub fn reveal_in_explorer(path: &Path) -> anyhow::Result<RevealResult> {
             parent_dir,
         })
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        if target_exists {
+            std::process::Command::new("open")
+                .args(["-R", &norm])
+                .spawn()?;
+        } else {
+            std::process::Command::new("open")
+                .arg(&parent_dir)
+                .spawn()?;
+        }
+        Ok(RevealResult {
+            ok: true,
+            native_opened: true,
+            desktop_isolated: false,
+            path: norm,
+            parent_dir,
+        })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         Ok(RevealResult {
             ok: true,
@@ -725,11 +744,10 @@ fn build_quick_links(active_project_dir: Option<&Path>) -> Vec<FsQuickLink> {
     if let Some(dir) = active_project_dir {
         push_if_dir("Aktiver Ordner", "📌", dir.to_path_buf());
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        push_if_dir("AetherCut Workspace", "🎬", cwd.clone());
-        push_if_dir("Projekte (projects)", "📁", cwd.join("projects"));
-        push_if_dir("Demo Output", "🎞", cwd.join("demo_output"));
-    }
+    let data_dir = crate::app_paths::resolve_data_dir();
+    push_if_dir("AetherCut Datenordner", "🎬", data_dir.clone());
+    push_if_dir("Projekte (projects)", "📁", data_dir.join("projects"));
+    push_if_dir("Demo Output", "🎞", data_dir.join("demo_output"));
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         let hp = PathBuf::from(home);
         push_if_dir("Desktop", "🖥", hp.join("Desktop"));
@@ -765,10 +783,14 @@ pub fn list_filesystem_dir(
         }
     } else if let Some(dir) = active_project_dir.filter(|d| d.is_dir()) {
         dir.to_path_buf()
-    } else if Path::new("projects").is_dir() {
-        PathBuf::from("projects")
     } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        let data_dir = crate::app_paths::resolve_data_dir();
+        let proj = data_dir.join("projects");
+        if proj.is_dir() {
+            proj
+        } else {
+            data_dir
+        }
     };
 
     let current_dir = normalize_path_string(&target_dir);

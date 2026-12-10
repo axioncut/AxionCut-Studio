@@ -278,6 +278,40 @@ impl Default for AdminConfig {
     }
 }
 
+fn chrome_headless_platform_tag() -> &'static str {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "win64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "mac-arm64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "mac-x64"
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64")
+    )))]
+    {
+        "linux64"
+    }
+}
+
+fn chrome_headless_zip_name() -> String {
+    format!("chrome-headless-shell-{}.zip", chrome_headless_platform_tag())
+}
+
+fn chrome_headless_zip_url() -> String {
+    let tag = chrome_headless_platform_tag();
+    format!(
+        "https://storage.googleapis.com/chrome-for-testing-public/134.0.6998.165/{tag}/chrome-headless-shell-{tag}.zip"
+    )
+}
+
 pub fn default_ai_profiles() -> Vec<AiModelProfile> {
     vec![
         // --- BUILTIN LOCAL MODELS ---
@@ -363,9 +397,9 @@ pub fn default_ai_profiles() -> Vec<AiModelProfile> {
             location: ModelLocation::Local,
             provider: AiProviderKind::LocalFile,
             roles: vec!["gfx_web".into()],
-            model_name: "chrome-headless-shell-win64.zip".into(),
-            base_url: "https://storage.googleapis.com/chrome-for-testing-public/134.0.6998.165/win64/chrome-headless-shell-win64.zip".into(),
-            local_path: "chrome-headless-shell-win64.zip".into(),
+            model_name: chrome_headless_zip_name(),
+            base_url: chrome_headless_zip_url(),
+            local_path: chrome_headless_zip_name(),
             api_key_env: String::new(),
             api_key: String::new(),
             license: "BSD-3-Clause".into(),
@@ -719,12 +753,12 @@ pub fn resolve_local_model_path(models_root: &Path, raw: &str) -> PathBuf {
 }
 
 /// Base directory for a local model profile (`third_party/chromium` for chrome-headless-shell,
-/// otherwise `cfg.security.models_dir`).
+/// otherwise `cfg.security.models_dir`), anchored under the writable user data directory when relative.
 pub fn model_base_dir(cfg: &AdminConfig, profile: &AiModelProfile) -> PathBuf {
     if profile.id == "chrome-headless-shell" || profile.roles.iter().any(|r| r == "gfx_web") {
-        PathBuf::from("third_party/chromium")
+        crate::app_paths::resolve_under_data_dir("third_party/chromium")
     } else {
-        PathBuf::from(&cfg.security.models_dir)
+        crate::app_paths::resolve_under_data_dir(&cfg.security.models_dir)
     }
 }
 
@@ -928,7 +962,7 @@ pub fn test_provider_connection(cfg: &AdminConfig, profile: &AiModelProfile) -> 
         cfg_stdin.push_str(&format!("header = \"{}\"\n", escape_curl_val(h)));
     }
 
-    let child = Command::new("curl.exe")
+    let child = Command::new(crate::app_paths::curl_binary())
         .args(["--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -942,7 +976,7 @@ pub fn test_provider_connection(cfg: &AdminConfig, profile: &AiModelProfile) -> 
                 ok: false,
                 latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 status_code: None,
-                message: format!("curl.exe konnte nicht gestartet werden: {e}"),
+                message: format!("curl konnte nicht gestartet werden: {e}"),
                 discovered_models: Vec::new(),
             };
         }

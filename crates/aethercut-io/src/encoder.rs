@@ -45,7 +45,10 @@ pub struct SelectedEncoders {
 pub fn probe_available_encoders(width: u32, height: u32, fps: FrameRate) -> Result<SelectedEncoders, IoError> {
     ensure_ffmpeg_init();
 
-    let v_candidates = ["h264_nvenc", "h264_mf", "libopenh264", "mpeg4"];
+    #[cfg(target_os = "macos")]
+    let v_candidates = ["h264_videotoolbox", "libopenh264", "mpeg4"];
+    #[cfg(not(target_os = "macos"))]
+    let v_candidates = ["h264_nvenc", "h264_mf", "h264_videotoolbox", "libopenh264", "mpeg4"];
     let mut chosen_v = None;
     for name in v_candidates {
         if let Some(codec) = ffmpeg_next::encoder::find_by_name(name) {
@@ -67,7 +70,10 @@ pub fn probe_available_encoders(width: u32, height: u32, fps: FrameRate) -> Resu
     let video_encoder = chosen_v
         .ok_or_else(|| IoError::EncoderInit("no working video encoder found".into()))?;
 
-    let a_candidates = ["aac_mf", "aac"];
+    #[cfg(target_os = "macos")]
+    let a_candidates = ["aac_at", "aac"];
+    #[cfg(not(target_os = "macos"))]
+    let a_candidates = ["aac_mf", "aac_at", "aac"];
     let mut chosen_a = None;
     for name in a_candidates {
         if let Some(codec) = ffmpeg_next::encoder::find_by_name(name) {

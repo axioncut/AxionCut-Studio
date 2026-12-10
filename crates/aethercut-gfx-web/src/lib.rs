@@ -48,8 +48,12 @@ pub struct OfflineSandboxConfig {
 
 impl Default for OfflineSandboxConfig {
     fn default() -> Self {
+        #[cfg(target_os = "windows")]
+        let bin = "third_party/chromium/chrome-headless-shell.exe";
+        #[cfg(not(target_os = "windows"))]
+        let bin = "third_party/chromium/chrome-headless-shell";
         Self {
-            chromium_binary: PathBuf::from("third_party/chromium/chrome-headless-shell.exe"),
+            chromium_binary: PathBuf::from(bin),
             max_worker_tabs: 2,
             frame_timeout_ms: 5_000,
             max_worker_ram_mb: 768,

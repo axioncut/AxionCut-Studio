@@ -95,6 +95,7 @@ pub struct FrameInspectResult {
 pub struct AetherEngine {
     store: Mutex<IrStore>,
     project_path: Mutex<Option<PathBuf>>,
+    data_dir: PathBuf,
     index_store: Mutex<FrameIndexStore>,
     ingest_db: Mutex<IngestDb>,
     model_manager: ModelManager,
@@ -116,11 +117,27 @@ pub struct AetherEngine {
 impl AetherEngine {
     /// Create a new engine backed by a high-performance GPU (`wgpu`) and SQLite VFR/Ingest DB.
     pub fn new(index_db_path: Option<&Path>) -> anyhow::Result<Self> {
+        Self::new_with_data_dir(index_db_path, None)
+    }
+
+    /// Create a new engine with an explicit writable user data directory (used by installed Windows/macOS builds
+    /// so `projects/`, `archives/`, `third_party/models/` & `third_party/chromium/` never write into `Program Files` or `.app`).
+    pub fn new_with_data_dir(
+        index_db_path: Option<&Path>,
+        data_dir: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        let base_data_dir = data_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
         let gpu_ctx = GpuContext::new_high_performance(VramArbiter::DEFAULT_BUDGET_BYTES)?;
         let keyer = Arc::new(GpuChromaKeyer::new(&gpu_ctx));
         let compositor = Arc::new(GpuCompositor::new(gpu_ctx));
         let gfx_native = Arc::new(NativeGfxEngine::new()?);
-        let gfx_web = Arc::new(WebGfxBridge::new(OfflineSandboxConfig::default())?);
+        let mut web_cfg = OfflineSandboxConfig::default();
+        if web_cfg.chromium_binary.is_relative() {
+            web_cfg.chromium_binary = base_data_dir.join(&web_cfg.chromium_binary);
+        }
+        let gfx_web = Arc::new(WebGfxBridge::new(web_cfg)?);
         let (index_store, ingest_db) = match index_db_path {
             Some(p) => (
                 FrameIndexStore::open(p)?,
@@ -132,9 +149,10 @@ impl AetherEngine {
         Ok(Self {
             store: Mutex::new(IrStore::new(initial_doc)),
             project_path: Mutex::new(None),
+            model_manager: ModelManager::new(base_data_dir.join("third_party").join("models"), true),
+            data_dir: base_data_dir,
             index_store: Mutex::new(index_store),
             ingest_db: Mutex::new(ingest_db),
-            model_manager: ModelManager::new("third_party/models", true),
             decoder_pool: Mutex::new(DecoderPool::new(4)),
             video_streams: Mutex::new(HashMap::new()),
             audio_source_cache: Mutex::new(HashMap::new()),
@@ -316,7 +334,9 @@ impl AetherEngine {
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
                 .collect();
-            PathBuf::from("projects").join(format!("{safe}.aethercut.json"))
+            self.data_dir
+                .join("projects")
+                .join(format!("{safe}.aethercut.json"))
         });
         self.project_save_as(target)
     }
@@ -354,7 +374,7 @@ impl AetherEngine {
 
         let dir = self
             .project_dir()
-            .unwrap_or_else(|| PathBuf::from("projects"));
+            .unwrap_or_else(|| self.data_dir.join("projects"));
         std::fs::create_dir_all(&dir)?;
         let safe: String = base_name
             .chars()
@@ -385,7 +405,7 @@ impl AetherEngine {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let out_dir = PathBuf::from("archives").join(format!("{safe}_{ts}"));
+        let out_dir = self.data_dir.join("archives").join(format!("{safe}_{ts}"));
         let manifest = collect_project_archive(&doc, &out_dir, "de")?;
         Ok(serde_json::json!({
             "archive_dir": out_dir.to_string_lossy(),
@@ -2476,7 +2496,12 @@ impl AetherEngine {
                             p.to_path_buf()
                         }
                     })
-                    .unwrap_or_else(|| PathBuf::from("third_party/models/ggml-large-v3-turbo-q5_0.bin"));
+                    .unwrap_or_else(|| {
+                        self.data_dir
+                            .join("third_party")
+                            .join("models")
+                            .join("ggml-large-v3-turbo-q5_0.bin")
+                    });
                 if whisper_path.is_file() {
                     let wp = aethercut_inference::stt::WhisperRsProvider {
                         model_path: whisper_path,

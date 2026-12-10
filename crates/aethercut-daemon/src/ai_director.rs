@@ -17,7 +17,6 @@ use aethercut_mcp::{AetherEngine, dispatch_tool};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -486,7 +485,7 @@ fn call_llm_for_plan(
         ));
     }
 
-    let mut child = Command::new("curl.exe")
+    let mut child = Command::new(crate::app_paths::curl_binary())
         .args(["--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1142,7 +1141,7 @@ fn execute_planned_action(
             let doc = engine.project_snapshot();
             let base_dir = engine
                 .project_dir()
-                .unwrap_or_else(|| PathBuf::from("demo_output"))
+                .unwrap_or_else(crate::app_paths::resolve_data_dir)
                 .join("ai_gfx");
             let _ = std::fs::create_dir_all(&base_dir);
             let uid = &uuid::Uuid::new_v4().simple().to_string()[..8];

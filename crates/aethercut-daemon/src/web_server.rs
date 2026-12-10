@@ -11,6 +11,7 @@ use crate::admin_config::{
     self, AdminConfig, AiModelProfile, KEEP_SECRET_SENTINEL,
 };
 use crate::ai_director;
+use crate::app_paths;
 use crate::model_downloader::{self, ModelDownloadManager};
 use crate::recent_projects::{self, RecentProjectsData};
 use aethercut_gpu::ColorGradeParams;
@@ -60,9 +61,10 @@ pub struct WebState {
 impl WebState {
     pub fn new(engine: Arc<AetherEngine>, port: u16) -> Self {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let admin_config_path = PathBuf::from("aethercut.admin.json");
+        let data_dir = app_paths::resolve_data_dir();
+        let admin_config_path = data_dir.join("aethercut.admin.json");
         let admin_config = admin_config::load_or_default(&admin_config_path);
-        let recent_projects_path = PathBuf::from("aethercut.recent.json");
+        let recent_projects_path = data_dir.join("aethercut.recent.json");
         let mut recent_data = recent_projects::load_recent(&recent_projects_path);
         if let Some(p) = engine.project_path() {
             let doc = engine.project_snapshot();
@@ -236,11 +238,25 @@ pub async fn run_web_inspector(
     port: u16,
     static_dist_dir: PathBuf,
 ) -> anyhow::Result<()> {
-    let state = WebState::new(engine, port);
+    let std_listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))?;
+    run_web_inspector_with_listener(engine, std_listener, static_dist_dir, None).await
+}
+
+pub async fn run_web_inspector_with_listener(
+    engine: Arc<AetherEngine>,
+    std_listener: std::net::TcpListener,
+    static_dist_dir: PathBuf,
+    on_bound: Option<Box<dyn FnOnce(u16) + Send>>,
+) -> anyhow::Result<()> {
+    std_listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(std_listener)?;
+    let bound_port = listener.local_addr()?.port();
+    let state = WebState::new(engine, bound_port);
     let router = build_router(state, static_dist_dir);
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    eprintln!("[AetherCut] Web-Preview & Review-Inspector listening at http://{addr}/");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    eprintln!("[AetherCut] Studio Web-UI bereit unter http://127.0.0.1:{bound_port}/");
+    if let Some(cb) = on_bound {
+        cb(bound_port);
+    }
     axum::serve(listener, router).await?;
     Ok(())
 }
@@ -792,7 +808,7 @@ async fn api_media_upload(
     let base_dir = st
         .engine
         .project_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
+        .unwrap_or_else(app_paths::resolve_data_dir)
         .join("imported_media");
 
     let eng = st.engine.clone();
@@ -1384,7 +1400,7 @@ async fn api_export_start(
     let out_dir = st
         .engine
         .project_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
+        .unwrap_or_else(app_paths::resolve_data_dir)
         .join("exports");
     let out_path = out_dir.join(safe);
     let v_bps = ((body.video_bitrate_mbps.clamp(1.0, 50.0)) * 1_000_000.0) as u64;
@@ -1770,8 +1786,9 @@ fn build_project_list_json(st: &WebState) -> serde_json::Value {
             .then_with(|| b.last_opened_unix.cmp(&a.last_opened_unix))
     });
 
-    // 2. Auto-discover additional project JSON files on disk (projects/, demo_output/, current dir)
-    let mut scan_dirs: Vec<PathBuf> = vec![PathBuf::from("projects"), PathBuf::from("demo_output")];
+    // 2. Auto-discover additional project JSON files on disk (data_dir/projects, demo_output/, current dir)
+    let data_dir = app_paths::resolve_data_dir();
+    let mut scan_dirs: Vec<PathBuf> = vec![data_dir.join("projects"), data_dir.join("demo_output")];
     if let Some(dir) = st.engine.project_dir()
         && !scan_dirs.contains(&dir)
     {
@@ -1891,7 +1908,11 @@ async fn api_project_new(
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
                 .collect();
-            Some(PathBuf::from("projects").join(format!("{safe}.aethercut.json")))
+            Some(
+                app_paths::resolve_data_dir()
+                    .join("projects")
+                    .join(format!("{safe}.aethercut.json")),
+            )
         });
 
     let eng = st.engine.clone();
@@ -1967,15 +1988,34 @@ fn sanitize_project_save_path(raw: &str) -> Result<PathBuf, &'static str> {
     if trimmed.is_empty() {
         return Err("Pfad darf nicht leer sein");
     }
-    let mut p = PathBuf::from(trimmed);
-    if p.components()
+    let raw_p = PathBuf::from(trimmed);
+    if raw_p
+        .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err("Sicherheitsabbruch: '..'-Pfadsegmente sind beim Speichern nicht erlaubt.");
     }
-    let lower = trimmed.to_ascii_lowercase().replace('/', "\\");
-    if lower.starts_with("c:\\windows") || lower.starts_with("c:\\program files") {
+    // Anchor relative paths inside the writable user data directory (`projects/`) so Program Files / macOS `/` never fail
+    let mut p = if raw_p.is_relative() {
+        app_paths::resolve_data_dir().join("projects").join(raw_p)
+    } else {
+        raw_p
+    };
+    let lower_win = p.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    if lower_win.starts_with("c:\\windows") || lower_win.starts_with("c:\\program files") {
         return Err("Sicherheitsabbruch: Systemverzeichnisse sind für Projektdateien gesperrt.");
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles")
+        && !pf.is_empty()
+        && lower_win.starts_with(&pf.to_ascii_lowercase())
+    {
+        return Err("Sicherheitsabbruch: Systemverzeichnisse sind für Projektdateien gesperrt.");
+    }
+    let lower_unix = p.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+    for forbidden in ["/system", "/library", "/usr", "/applications", "/etc", "/bin", "/sbin"] {
+        if lower_unix == forbidden || lower_unix.starts_with(&format!("{forbidden}/")) {
+            return Err("Sicherheitsabbruch: Systemverzeichnisse sind für Projektdateien gesperrt.");
+        }
     }
     match p.extension().and_then(|e| e.to_str()) {
         Some(ext) if ext.eq_ignore_ascii_case("json") => {}
@@ -2028,8 +2068,8 @@ async fn api_project_browse_open(
     }
     let auto_open = body.map(|b| b.auto_open).unwrap_or(false);
     let init_dir = st.engine.project_dir().or_else(|| {
-        let p = PathBuf::from("projects");
-        if p.is_dir() { Some(p) } else { std::env::current_dir().ok() }
+        let p = app_paths::resolve_data_dir().join("projects");
+        if p.is_dir() { Some(p) } else { Some(app_paths::resolve_data_dir()) }
     });
 
     let picked = tokio::task::spawn_blocking(move || {
@@ -2099,7 +2139,7 @@ async fn api_project_browse_save(
             Some(format!("{safe}.aethercut.json"))
         });
     let init_dir = st.engine.project_dir().or_else(|| {
-        let p = PathBuf::from("projects");
+        let p = app_paths::resolve_data_dir().join("projects");
         let _ = std::fs::create_dir_all(&p);
         Some(p)
     });
@@ -3558,7 +3598,7 @@ async fn api_export_sidecars(
         );
         let out_dir = eng
             .project_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
+            .unwrap_or_else(app_paths::resolve_data_dir)
             .join("exports");
 
         let mut cues = Vec::new();

@@ -1,0 +1,113 @@
+name: Build & Package Installers (Windows + macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.0)"
+        required: false
+        default: "0.1.0"
+
+permissions:
+  contents: read
+
+jobs:
+  package-windows:
+    name: Windows x64 Setup (.exe + Portable .zip)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup BtbN LGPL FFmpeg
+        shell: pwsh
+        run: ./scripts/setup-ffmpeg-lgpl.ps1
+
+      - name: Install Frontend Dependencies
+        shell: pwsh
+        run: npm --prefix web-inspector ci
+
+      - name: Build Windows Installer & Portable ZIP
+        shell: pwsh
+        run: |
+          $ver = "${{ github.event.inputs.version }}"
+          if (-not $ver) { $ver = "${{ github.ref_name }}" -replace '^v','' }
+          if (-not $ver -or $ver -eq 'master') { $ver = "0.1.0" }
+          ./scripts/package-windows.ps1 -Version $ver -RequireInstaller
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aethercut-windows-x64
+          if-no-files-found: error
+          path: |
+            dist/AetherCut-Setup-*-win64.exe
+            dist/AetherCut-*-win64-portable.zip
+            dist/SHA256SUMS.txt
+
+  package-macos:
+    name: macOS ${{ matrix.arch }} (.dmg)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-14
+          - arch: x64
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build LGPL-Only FFmpeg Shared Prefix
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          brew install pkg-config nasm yasm cmake
+          curl -fsSL https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz -o /tmp/ffmpeg.tar.xz
+          tar -xf /tmp/ffmpeg.tar.xz -C /tmp
+          cd /tmp/ffmpeg-7.1.1
+          ./configure \
+            --prefix="$GITHUB_WORKSPACE/third_party/ffmpeg-lgpl/macos" \
+            --enable-shared --disable-static --disable-doc \
+            --disable-gpl --disable-nonfree \
+            --disable-autodetect \
+            --enable-zlib --enable-bzlib --enable-securetransport \
+            --enable-videotoolbox --enable-audiotoolbox
+          make -j"$(sysctl -n hw.ncpu)"
+          make install
+
+      - name: Package macOS .app & .dmg
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+          FFMPEG_DIR: ${{ github.workspace }}/third_party/ffmpeg-lgpl/macos
+          PKG_CONFIG_PATH: ${{ github.workspace }}/third_party/ffmpeg-lgpl/macos/lib/pkgconfig
+          DYLD_LIBRARY_PATH: ${{ github.workspace }}/third_party/ffmpeg-lgpl/macos/lib
+          STRICT_LGPL: "1"
+        run: |
+          chmod +x ./scripts/package-macos.sh
+          VER="${{ github.event.inputs.version }}"
+          if [ -z "$VER" ]; then VER="${GITHUB_REF_NAME#v}"; fi
+          if [ -z "$VER" ] || [ "$VER" = "master" ]; then VER="0.1.0"; fi
+          ./scripts/package-macos.sh "$VER"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aethercut-macos-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            dist/AetherCut-*-macos-*.dmg
+            dist/SHA256SUMS-macos-*.txt

@@ -1,0 +1,43 @@
+AetherCut Studio — Third-Party Licenses & LGPL Compliance Notice
+================================================================
+
+1. FFmpeg Shared Libraries (GNU LGPL v2.1 or later)
+   - Bundled dynamically linked shared libraries (avcodec, avformat, avutil,
+     avfilter, avdevice, swscale, swresample) built exclusively from LGPL
+     sources:
+     * Windows: BtbN FFmpeg LGPL-Shared build (https://github.com/BtbN/FFmpeg-Builds)
+     * macOS:   FFmpeg 7.1.1 LGPL-only source build (--disable-gpl --disable-nonfree
+                --disable-autodetect --enable-videotoolbox --enable-audiotoolbox)
+   - No GPL-only or nonfree components (such as libx264, libx265, libxvid,
+     libfdk-aac, libpostproc) are linked.
+   - LGPL v2.1 Compliance (Section 4 & 6):
+     * End users are expressly permitted to replace the bundled shared FFmpeg
+       libraries (.dll on Windows / .dylib inside AetherCut.app/Contents/Frameworks/
+       on macOS) with API/ABI-compatible modified versions, and to reverse
+       engineer for debugging such modifications.
+     * Corresponding FFmpeg source code: https://ffmpeg.org/download.html
+     * Full text of GNU LGPL v2.1: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
+
+2. Microsoft Visual C++ Redistributable Runtime (Windows, App-Local CRT)
+   - Bundled vcruntime140.dll / vcruntime140_1.dll from Microsoft Visual Studio
+     Build Tools Redistributable files under Microsoft Software License Terms.
+
+3. Rust & Web Core Dependencies (Permissive: MIT / Apache-2.0 / BSD / Zlib / WTFPL)
+   - wgpu, naga, vello_cpu, skrifa, hayro, rubato, rustfft, axum, tokio,
+     rusqlite (bundled SQLite: Public Domain), serde, qoi, png, clap,
+     ffmpeg-next (WTFPL).
+
+4. Installer Packaging Notice
+   - Portable ZIP + install-portable.ps1: 100% commercial-free (MIT/Apache-2.0).
+   - Windows Setup Wizard (.exe) built with Inno Setup 6.7: free for
+     non-commercial use; commercial distribution of Inno Setup 6.7 installers
+     requires a commercial Inno Setup license (https://jrsoftware.org/isinfo.php).
+
+5. Optional Local AI Models (On-Demand Download via Admin Center)
+   - Default policy (`--strict-commercial-licenses`) only permits commercially
+     usable open models (MIT / Apache-2.0 / BSD-3-Clause), such as:
+     * Whisper Large v3 Turbo (MIT)
+     * Silero VAD v5 (MIT)
+     * DeepFilterNet 3 (MIT)
+     * wav2vec2 ONNX (Apache-2.0)
+     * chrome-headless-shell (BSD-3-Clause)

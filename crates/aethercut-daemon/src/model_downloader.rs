@@ -389,7 +389,7 @@ fn run_download_worker(
     cfg_stdin.push_str("fail\nsilent\nshow-error\n");
     cfg_stdin.push_str("connect-timeout = 15\n");
 
-    let mut child = match Command::new("curl.exe")
+    let mut child = match Command::new(crate::app_paths::curl_binary())
         .args(["--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -400,7 +400,7 @@ fn run_download_worker(
         Err(e) => {
             update(&|v| {
                 v.status = DownloadStatus::Failed;
-                v.error = Some(format!("curl.exe konnte nicht gestartet werden: {e}"));
+                v.error = Some(format!("curl konnte nicht gestartet werden: {e}"));
                 v.message = "Download fehlgeschlagen".into();
             });
             return;
@@ -597,35 +597,7 @@ fn run_download_worker(
             v.status = DownloadStatus::Extracting;
             v.message = "Entpacke chrome-headless-shell sicher (Zip-Slip-geprüft)…".into();
         });
-        let ps_script = r#"
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$src = $env:AC_ZIP_SRC
-$dst = [System.IO.Path]::GetFullPath($env:AC_ZIP_DST)
-if (-not $dst.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $dst += [System.IO.Path]::DirectorySeparatorChar }
-$zip = [System.IO.Compression.ZipFile]::OpenRead($src)
-try {
-  foreach ($entry in $zip.Entries) {
-    $full = [System.IO.Path]::GetFullPath((Join-Path $dst $entry.FullName))
-    if (-not $full.StartsWith($dst, [System.StringComparison]::OrdinalIgnoreCase)) {
-      throw "Zip Slip blocked: $($entry.FullName)"
-    }
-    if ([string]::IsNullOrEmpty($entry.Name)) {
-      [System.IO.Directory]::CreateDirectory($full) | Out-Null
-    } else {
-      $dir = [System.IO.Path]::GetDirectoryName($full)
-      if ($dir) { [System.IO.Directory]::CreateDirectory($dir) | Out-Null }
-      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $full, $true)
-    }
-  }
-} finally {
-  $zip.Dispose()
-}
-"#;
-        let out = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-            .env("AC_ZIP_SRC", &target_path)
-            .env("AC_ZIP_DST", parent)
-            .output();
+        let out = extract_zip_safely(&target_path, parent);
         match out {
             Ok(o) if o.status.success() => {
                 extra_note = " · sicher entpackt nach third_party/chromium/".into();
@@ -667,6 +639,72 @@ try {
     });
 }
 
+fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> std::io::Result<std::process::Output> {
+    #[cfg(target_os = "windows")]
+    {
+        let ps_script = r#"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$src = $env:AC_ZIP_SRC
+$dst = [System.IO.Path]::GetFullPath($env:AC_ZIP_DST)
+if (-not $dst.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $dst += [System.IO.Path]::DirectorySeparatorChar }
+$maxBytes = 1073741824
+$totalBytes = [int64]0
+$zip = [System.IO.Compression.ZipFile]::OpenRead($src)
+try {
+  foreach ($entry in $zip.Entries) {
+    $totalBytes += $entry.Length
+    if ($totalBytes -gt $maxBytes) {
+      throw "Zip Slip / Bomb blocked: archive exceeds 1 GiB limit"
+    }
+    $full = [System.IO.Path]::GetFullPath((Join-Path $dst $entry.FullName))
+    if (-not $full.StartsWith($dst, [System.StringComparison]::OrdinalIgnoreCase)) {
+      throw "Zip Slip blocked: $($entry.FullName)"
+    }
+    if ([string]::IsNullOrEmpty($entry.Name)) {
+      [System.IO.Directory]::CreateDirectory($full) | Out-Null
+    } else {
+      $dir = [System.IO.Path]::GetDirectoryName($full)
+      if ($dir) { [System.IO.Directory]::CreateDirectory($dir) | Out-Null }
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $full, $true)
+    }
+  }
+} finally {
+  $zip.Dispose()
+}
+"#;
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("AC_ZIP_SRC", zip_path)
+            .env("AC_ZIP_DST", dest_dir)
+            .output()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // Native macOS/Linux `unzip`: pre-validate all entries for Zip-Slip (`..` / absolute paths)
+        // before extracting (preserves Unix executable bits `0o755` without requiring Python!).
+        let sh_script = r#"
+set -e
+list="$(unzip -Z -1 "$AC_ZIP_SRC")"
+while IFS= read -r entry; do
+  case "$entry" in
+    /*|*../*|*/..|..)
+      echo "Zip Slip blocked: $entry" >&2
+      exit 2
+      ;;
+  esac
+done <<EOF
+$list
+EOF
+unzip -o -q "$AC_ZIP_SRC" -d "$AC_ZIP_DST"
+"#;
+        Command::new("/bin/sh")
+            .args(["-c", sh_script])
+            .env("AC_ZIP_SRC", zip_path)
+            .env("AC_ZIP_DST", dest_dir)
+            .output()
+    }
+}
+
 fn replace_file_atomic(src_part: &Path, dst: &Path, tag: &str) -> std::io::Result<()> {
     let bak = PathBuf::from(format!("{}.{tag}.bak", dst.to_string_lossy()));
     let had_dst = dst.exists();
@@ -695,7 +733,7 @@ fn probe_content_length(url: &str, offline_mode: bool) -> Option<u64> {
         cfg_stdin.push_str("location\n");
     }
 
-    let mut child = Command::new("curl.exe")
+    let mut child = Command::new(crate::app_paths::curl_binary())
         .args(["--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
