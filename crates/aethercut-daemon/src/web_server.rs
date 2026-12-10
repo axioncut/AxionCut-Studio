@@ -11,8 +11,11 @@ use crate::admin_config::{
     self, AdminConfig, AiModelProfile, KEEP_SECRET_SENTINEL,
 };
 use crate::ai_director;
+use crate::model_downloader::{self, ModelDownloadManager};
 use crate::recent_projects::{self, RecentProjectsData};
 use aethercut_gpu::ColorGradeParams;
+use aethercut_inference::Transcript;
+use aethercut_ingest::detect_retakes;
 use aethercut_ir::{
     Animatable, AudioBusId, BlendMode, ClipAudioDsp, ClipAudioSpec, ColorBranch, FrameRate,
     Keyframe, SidechainDuckConfig, TICKS_PER_MS, Tick, TrackKind, TransitionKind, TransitionSpec,
@@ -51,6 +54,7 @@ pub struct WebState {
     pub recent_projects: Arc<Mutex<RecentProjectsData>>,
     pub recent_projects_path: PathBuf,
     pub cached_capabilities: Arc<Mutex<Option<aethercut_mcp::SystemCapabilities>>>,
+    pub model_downloads: ModelDownloadManager,
 }
 
 impl WebState {
@@ -76,6 +80,7 @@ impl WebState {
             recent_projects: Arc::new(Mutex::new(recent_data)),
             recent_projects_path,
             cached_capabilities: Arc::new(Mutex::new(None)),
+            model_downloads: ModelDownloadManager::new(),
         }
     }
 
@@ -198,6 +203,24 @@ pub fn build_router(state: WebState, static_dist_dir: PathBuf) -> Router {
         )
         .route("/api/admin/reset", post(api_admin_reset_config))
         .route("/api/admin/test_provider", post(api_admin_test_provider))
+        .route("/api/admin/models/download", post(api_admin_model_download))
+        .route("/api/admin/models/downloads", get(api_admin_model_downloads))
+        .route(
+            "/api/admin/models/download/{job_id}/cancel",
+            post(api_admin_model_download_cancel),
+        )
+        .route("/api/admin/models/verify", post(api_admin_model_verify))
+        .route("/api/admin/models/delete", post(api_admin_model_delete))
+        .route("/api/transcript", get(api_transcript_get))
+        .route("/api/transcript/run", post(api_transcript_run))
+        .route("/api/transcript/update", post(api_transcript_update))
+        .route("/api/transcript/download", get(api_transcript_download))
+        .route("/api/transcript/karaoke", post(api_transcript_karaoke))
+        .route("/api/transcript/cut_retakes", post(api_transcript_cut_retakes))
+        .route(
+            "/api/transcript/remove_silences",
+            post(api_transcript_remove_silences),
+        )
         .route("/ws", get(ws_handler))
         .with_state(state);
 
@@ -2774,6 +2797,509 @@ async fn api_ai_chat(
     }
 }
 
+// ============================================================================
+// 1-CLICK LOCAL MODEL DOWNLOADER & SHA-256 VERIFICATION ENDPOINTS
+// ============================================================================
+
+#[derive(Deserialize)]
+struct AdminModelActionBody {
+    model_id: String,
+    #[serde(default)]
+    expected_sha256: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    local_path: Option<String>,
+}
+
+fn find_model_profile_safe(
+    cfg: &AdminConfig,
+    body: &AdminModelActionBody,
+    allow_unsaved_overrides: bool,
+) -> Result<AiModelProfile, String> {
+    let mut prof = cfg
+        .models
+        .iter()
+        .find(|m| m.id == body.model_id)
+        .cloned()
+        .ok_or_else(|| "Unbekannte Modell-ID".to_string())?;
+
+    if allow_unsaved_overrides && !prof.builtin {
+        if let Some(ref u) = body.base_url
+            && !u.trim().is_empty()
+        {
+            prof.base_url = u.trim().to_string();
+        }
+        if let Some(ref lp) = body.local_path
+            && !lp.trim().is_empty()
+        {
+            prof.local_path = lp.trim().to_string();
+        }
+    }
+    if allow_unsaved_overrides
+        && let Some(ref sha) = body.expected_sha256
+        && !sha.trim().is_empty()
+    {
+        if !prof.expected_sha256.trim().is_empty()
+            && !prof
+                .expected_sha256
+                .trim()
+                .eq_ignore_ascii_case(sha.trim())
+        {
+            return Err(
+                "Gepinnter SHA-256-Hash darf nicht über diese Aktion überschrieben werden."
+                    .into(),
+            );
+        }
+        if prof.expected_sha256.trim().is_empty() {
+            prof.expected_sha256 = sha.trim().to_string();
+        }
+    }
+    Ok(prof)
+}
+
+async fn api_admin_model_download(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<AdminModelActionBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let cfg = st.admin_config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let profile = match find_model_profile_safe(&cfg, &body, true) {
+        Ok(p) => p,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    match st
+        .model_downloads
+        .start_download(&cfg, &profile, body.expected_sha256)
+    {
+        Ok(job) => Json(json!({ "job": job })).into_response(),
+        Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+    }
+}
+
+async fn api_admin_model_downloads(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    Json(json!({ "jobs": st.model_downloads.list_jobs() })).into_response()
+}
+
+async fn api_admin_model_download_cancel(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    AxumPath(job_id): AxumPath<String>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let cancelled = st.model_downloads.cancel_job(&job_id);
+    Json(json!({ "cancelled": cancelled, "job_id": job_id })).into_response()
+}
+
+async fn api_admin_model_verify(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<AdminModelActionBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let cfg = st.admin_config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let profile = match find_model_profile_safe(&cfg, &body, true) {
+        Ok(p) => p,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    match tokio::task::spawn_blocking(move || model_downloader::verify_installed_model(&cfg, &profile))
+        .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(msg)) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_admin_model_delete(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<AdminModelActionBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let cfg = st.admin_config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // Never accept unsaved local_path overrides on delete: only delete the persisted profile file!
+    let profile = match find_model_profile_safe(&cfg, &body, false) {
+        Ok(p) => p,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    match model_downloader::delete_installed_model(&cfg, &profile, &st.model_downloads) {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+    }
+}
+
+// ============================================================================
+// LIVE TRANSCRIPTION, AUTO-SUBTITLES (SRT/VTT + KARAOKE) & RETAKE/SILENCE CUT
+// ============================================================================
+
+#[derive(Deserialize)]
+struct TranscriptAssetQuery {
+    asset_id: String,
+}
+
+#[derive(Deserialize)]
+struct TranscriptRunBody {
+    asset_id: String,
+    #[serde(default)]
+    language: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TranscriptUpdateBody {
+    transcript: Transcript,
+}
+
+#[derive(Deserialize)]
+struct TranscriptDownloadQuery {
+    asset_id: String,
+    #[serde(default = "default_sub_fmt")]
+    format: String,
+    #[serde(default = "default_sub_max_words")]
+    max_words: usize,
+}
+fn default_sub_fmt() -> String {
+    "srt".into()
+}
+fn default_sub_max_words() -> usize {
+    7
+}
+
+#[derive(Deserialize)]
+struct TranscriptKaraokeBody {
+    asset_id: String,
+    #[serde(default)]
+    track_id: Option<String>,
+    #[serde(default = "default_karaoke_hex")]
+    highlight_hex: String,
+    #[serde(default = "default_sub_max_words")]
+    max_words: usize,
+}
+fn default_karaoke_hex() -> String {
+    "#F59E0B".into()
+}
+
+#[derive(Deserialize)]
+struct TranscriptCutRetakesBody {
+    asset_id: String,
+    #[serde(default)]
+    track_id: Option<String>,
+    #[serde(default)]
+    drop_segment_ids: Option<Vec<String>>,
+    #[serde(default = "default_retake_sim")]
+    similarity_threshold: f32,
+    #[serde(default = "default_cut_pad_ms")]
+    pad_ms: i64,
+    #[serde(default = "default_true_bool")]
+    micro_punch_in: bool,
+}
+fn default_retake_sim() -> f32 {
+    0.58
+}
+fn default_cut_pad_ms() -> i64 {
+    60
+}
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct TranscriptSilenceBody {
+    asset_id: String,
+    #[serde(default)]
+    track_id: Option<String>,
+    #[serde(default = "default_cut_pad_ms")]
+    pad_ms: i64,
+    #[serde(default = "default_true_bool")]
+    micro_punch_in: bool,
+}
+
+fn resolve_configured_whisper_path(cfg: &AdminConfig) -> PathBuf {
+    if let Some(prof) = cfg
+        .models
+        .iter()
+        .find(|m| m.id == "whisper-large-v3-turbo-q5_0")
+    {
+        admin_config::resolve_model_target_path_unchecked(cfg, prof)
+    } else {
+        PathBuf::from(&cfg.security.models_dir).join("ggml-large-v3-turbo-q5_0.bin")
+    }
+}
+
+fn whisper_runtime_status(cfg: &AdminConfig) -> serde_json::Value {
+    let whisper_bin = resolve_configured_whisper_path(cfg);
+    let silero_onnx = cfg
+        .models
+        .iter()
+        .find(|m| m.id == "silero-vad-v5")
+        .map(|p| admin_config::resolve_model_target_path_unchecked(cfg, p))
+        .unwrap_or_else(|| PathBuf::from(&cfg.security.models_dir).join("silero_vad.onnx"));
+    let whisper_compiled = cfg!(feature = "whisper");
+    let whisper_file_ready = whisper_bin.is_file();
+    json!({
+        "whisper_compiled": whisper_compiled,
+        "whisper_model_installed": whisper_file_ready,
+        "silero_vad_installed": silero_onnx.is_file(),
+        "active_engine": if whisper_compiled && whisper_file_ready {
+            "whisper_rs_large_v3_turbo"
+        } else {
+            "vad_fallback"
+        },
+        "models_dir": cfg.security.models_dir,
+        "default_language": cfg.broadcast.default_language,
+        "max_subtitle_cps": cfg.broadcast.max_subtitle_cps,
+    })
+}
+
+async fn api_transcript_get(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<TranscriptAssetQuery>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let cfg = st.admin_config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let rt = whisper_runtime_status(&cfg);
+    match st.engine.media_get_transcript(&q.asset_id) {
+        Ok(Some(tr)) => {
+            let retakes = detect_retakes(&tr, 0.58);
+            let cues = AetherEngine::build_subtitle_cues_from_transcript(&tr, 7);
+            Json(json!({
+                "transcript": tr,
+                "retakes": retakes,
+                "cue_count": cues.len(),
+                "runtime": rt,
+            }))
+            .into_response()
+        }
+        Ok(None) => Json(json!({
+            "transcript": null,
+            "retakes": [],
+            "cue_count": 0,
+            "runtime": rt,
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn api_transcript_run(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<TranscriptRunBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let cfg = st.admin_config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let lang = body
+        .language
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| cfg.broadcast.default_language.clone());
+    let whisper_path = resolve_configured_whisper_path(&cfg);
+    let rt = whisper_runtime_status(&cfg);
+    let eng = st.engine.clone();
+    let asset_id = body.asset_id;
+    match tokio::task::spawn_blocking(move || {
+        eng.media_transcribe_with_models_dir(&asset_id, &lang, Some(&whisper_path))
+    })
+    .await
+    {
+        Ok(Ok(tr)) => {
+            let retakes = detect_retakes(&tr, 0.58);
+            let cues = AetherEngine::build_subtitle_cues_from_transcript(&tr, 7);
+            Json(json!({
+                "transcript": tr,
+                "retakes": retakes,
+                "cue_count": cues.len(),
+                "runtime": rt,
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_transcript_update(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<TranscriptUpdateBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    if let Err(e) = st.engine.media_save_transcript(&body.transcript) {
+        return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    }
+    let tr = st
+        .engine
+        .media_get_transcript(&body.transcript.asset_id)
+        .ok()
+        .flatten()
+        .unwrap_or(body.transcript);
+    let retakes = detect_retakes(&tr, 0.58);
+    let cues = AetherEngine::build_subtitle_cues_from_transcript(&tr, 7);
+    Json(json!({
+        "ok": true,
+        "transcript": tr,
+        "retakes": retakes,
+        "cue_count": cues.len(),
+    }))
+    .into_response()
+}
+
+async fn api_transcript_download(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<TranscriptDownloadQuery>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let fmt = q.format.to_ascii_lowercase();
+    match st
+        .engine
+        .export_transcript_subtitles_text(&q.asset_id, &fmt, q.max_words)
+    {
+        Ok((text, _count)) => {
+            let (ext, mime) = if fmt == "vtt" || fmt == "webvtt" {
+                ("vtt", "text/vtt; charset=utf-8")
+            } else {
+                ("srt", "application/x-subrip; charset=utf-8")
+            };
+            let safe_stem: String = q
+                .asset_id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .collect();
+            let final_stem = if safe_stem.is_empty() {
+                "subtitles"
+            } else {
+                safe_stem.as_str()
+            };
+            let disp = format!("attachment; filename=\"{final_stem}.{ext}\"");
+            (
+                [
+                    (header::CONTENT_TYPE, mime.to_string()),
+                    (header::CONTENT_DISPOSITION, disp),
+                ],
+                text,
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn api_transcript_karaoke(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<TranscriptKaraokeBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || {
+        eng.timeline_apply_karaoke_subtitles(
+            &body.asset_id,
+            body.track_id.as_deref(),
+            &body.highlight_hex,
+            body.max_words,
+        )
+    })
+    .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_transcript_cut_retakes(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<TranscriptCutRetakesBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || {
+        eng.timeline_auto_cut_retakes(
+            body.track_id.as_deref(),
+            &body.asset_id,
+            body.drop_segment_ids.as_deref(),
+            body.similarity_threshold.clamp(0.2, 0.99),
+            body.pad_ms.clamp(0, 500),
+            body.micro_punch_in,
+        )
+    })
+    .await
+    {
+        Ok(Ok(res)) => {
+            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            Json(res).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_transcript_remove_silences(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<TranscriptSilenceBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let doc = st.engine.project_snapshot();
+    let track_id = body
+        .track_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            doc.tracks
+                .iter()
+                .find(|t| t.clips.iter().any(|c| c.asset_id == body.asset_id))
+                .map(|t| t.id.clone())
+        })
+        .or_else(|| doc.tracks.first().map(|t| t.id.clone()))
+        .unwrap_or_else(|| "v1".to_string());
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || {
+        eng.timeline_remove_silences(
+            &track_id,
+            &body.asset_id,
+            body.pad_ms.clamp(0, 500),
+            body.micro_punch_in,
+        )
+    })
+    .await
+    {
+        Ok(Ok(res)) => {
+            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            Json(res).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3086,5 +3612,178 @@ mod tests {
                 .depth_db,
             -15.0
         );
+    }
+
+    #[test]
+    fn transcript_srt_vtt_karaoke_and_auto_retake_cut_work_end_to_end() {
+        use aethercut_inference::{TranscriptSegment, TranscriptWord};
+        use aethercut_ir::{AssetKind, AssetRecord, IrOp, IrTransaction, TICKS_PER_SEC};
+
+        let engine = Arc::new(AetherEngine::new(None).unwrap());
+        let added_v = engine.track_add(TrackKind::Video, Some("Cam".into())).unwrap();
+        let vid = added_v["track_id"].as_str().unwrap().to_string();
+        let rev = engine.project_snapshot().revision_id;
+        engine
+            .project_apply_patch(
+                IrTransaction {
+                    base_revision_id: rev,
+                    reason: "add speech asset".into(),
+                    ops: vec![IrOp::UpsertAsset {
+                        asset: AssetRecord {
+                            id: "a_talk".into(),
+                            path: "talk.mp4".into(),
+                            sha256: "talkhash".into(),
+                            kind: AssetKind::Video,
+                            color_branch: ColorBranch::Camera,
+                            duration_ticks: 8 * TICKS_PER_SEC,
+                            width: Some(640),
+                            height: Some(360),
+                            fps: None,
+                            is_vfr: false,
+                            audio_sample_rate: Some(48_000),
+                            audio_channels: Some(2),
+                        },
+                    }],
+                },
+                false,
+            )
+            .unwrap();
+
+        let tr = Transcript {
+            asset_id: "a_talk".into(),
+            language: "de".into(),
+            provider: "test_whisper".into(),
+            segments: vec![
+                TranscriptSegment {
+                    id: "s0".into(),
+                    start_tick: 0,
+                    end_tick: 1500 * TICKS_PER_MS,
+                    text: "Ähm willkommen bei AetherCut Studio".into(),
+                    words: vec![
+                        TranscriptWord {
+                            id: "w0".into(),
+                            text: "Ähm".into(),
+                            start_tick: 0,
+                            end_tick: 300 * TICKS_PER_MS,
+                            confidence: 0.9,
+                            is_filler: false,
+                        },
+                        TranscriptWord {
+                            id: "w1".into(),
+                            text: "willkommen".into(),
+                            start_tick: 300 * TICKS_PER_MS,
+                            end_tick: 700 * TICKS_PER_MS,
+                            confidence: 0.95,
+                            is_filler: false,
+                        },
+                        TranscriptWord {
+                            id: "w2".into(),
+                            text: "bei".into(),
+                            start_tick: 700 * TICKS_PER_MS,
+                            end_tick: 950 * TICKS_PER_MS,
+                            confidence: 0.96,
+                            is_filler: false,
+                        },
+                        TranscriptWord {
+                            id: "w3".into(),
+                            text: "AetherCut".into(),
+                            start_tick: 950 * TICKS_PER_MS,
+                            end_tick: 1250 * TICKS_PER_MS,
+                            confidence: 0.97,
+                            is_filler: false,
+                        },
+                        TranscriptWord {
+                            id: "w4".into(),
+                            text: "Studio".into(),
+                            start_tick: 1250 * TICKS_PER_MS,
+                            end_tick: 1500 * TICKS_PER_MS,
+                            confidence: 0.98,
+                            is_filler: false,
+                        },
+                    ],
+                    speaker_id: None,
+                },
+                TranscriptSegment {
+                    id: "s1".into(),
+                    start_tick: 2000 * TICKS_PER_MS,
+                    end_tick: 3400 * TICKS_PER_MS,
+                    text: "Willkommen bei AetherCut Studio".into(),
+                    words: vec![
+                        TranscriptWord {
+                            id: "w5".into(),
+                            text: "Willkommen".into(),
+                            start_tick: 2000 * TICKS_PER_MS,
+                            end_tick: 2400 * TICKS_PER_MS,
+                            confidence: 0.99,
+                            is_filler: false,
+                        },
+                        TranscriptWord {
+                            id: "w6".into(),
+                            text: "bei".into(),
+                            start_tick: 2400 * TICKS_PER_MS,
+                            end_tick: 2650 * TICKS_PER_MS,
+                            confidence: 0.99,
+                            is_filler: false,
+                        },
+                        TranscriptWord {
+                            id: "w7".into(),
+                            text: "AetherCut".into(),
+                            start_tick: 2650 * TICKS_PER_MS,
+                            end_tick: 3050 * TICKS_PER_MS,
+                            confidence: 0.99,
+                            is_filler: false,
+                        },
+                        TranscriptWord {
+                            id: "w8".into(),
+                            text: "Studio".into(),
+                            start_tick: 3050 * TICKS_PER_MS,
+                            end_tick: 3400 * TICKS_PER_MS,
+                            confidence: 0.99,
+                            is_filler: false,
+                        },
+                    ],
+                    speaker_id: None,
+                },
+            ],
+        };
+        engine.media_save_transcript(&tr).unwrap();
+
+        // Filler word "Ähm" must be tagged automatically on save
+        let loaded = engine.media_get_transcript("a_talk").unwrap().unwrap();
+        assert!(loaded.segments[0].words[0].is_filler);
+        assert!(!loaded.segments[0].words[1].is_filler);
+
+        // SRT & WebVTT export directly from stored transcript
+        let (srt, cue_cnt) = engine
+            .export_transcript_subtitles_text("a_talk", "srt", 4)
+            .unwrap();
+        assert!(cue_cnt >= 2);
+        assert!(srt.contains("-->"));
+        assert!(srt.contains("AetherCut"));
+
+        let (vtt, _) = engine
+            .export_transcript_subtitles_text("a_talk", "vtt", 4)
+            .unwrap();
+        assert!(vtt.starts_with("WEBVTT"));
+
+        // Karaoke word-level overlays placed onto dedicated subtitle track in 1 Undo step
+        let kar = engine
+            .timeline_apply_karaoke_subtitles("a_talk", None, "#F59E0B", 4)
+            .unwrap();
+        assert_eq!(kar["word_clip_count"].as_u64().unwrap(), 9);
+        let snap_kar = engine.project_snapshot();
+        let sub_track = snap_kar
+            .tracks
+            .iter()
+            .find(|t| t.id == "g_subtitles")
+            .expect("subtitle track created");
+        assert_eq!(sub_track.clips.len(), 9);
+
+        // Auto-Retake cut drops the worse take (s0 with filler) and keeps s1!
+        let cut = engine
+            .timeline_auto_cut_retakes(Some(&vid), "a_talk", None, 0.55, 50, true)
+            .unwrap();
+        assert_eq!(cut["dropped_count"].as_u64().unwrap(), 1);
+        assert_eq!(cut["kept_segments"].as_u64().unwrap(), 1);
     }
 }

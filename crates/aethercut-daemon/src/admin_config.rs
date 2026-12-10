@@ -64,6 +64,10 @@ pub struct AiModelProfile {
     pub license: String,
     #[serde(default)]
     pub estimated_vram_mb: u64,
+    #[serde(default)]
+    pub estimated_size_mb: u64,
+    #[serde(default)]
+    pub expected_sha256: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -83,7 +87,10 @@ impl AiModelProfile {
     pub fn is_commercial_safe(&self) -> bool {
         let lower = self.license.to_ascii_lowercase();
         let without_lgpl = lower.replace("lgpl", "").replace("lesser gpl", "");
-        !without_lgpl.contains("non-commercial") && !without_lgpl.contains("gpl")
+        !without_lgpl.contains("non-commercial")
+            && !without_lgpl.contains("noncommercial")
+            && !without_lgpl.contains("cc-by-nc")
+            && !without_lgpl.contains("gpl")
     }
 
     pub fn resolve_api_key(&self) -> Option<String> {
@@ -287,6 +294,8 @@ pub fn default_ai_profiles() -> Vec<AiModelProfile> {
             api_key: String::new(),
             license: "MIT".into(),
             estimated_vram_mb: 1650,
+            estimated_size_mb: 574,
+            expected_sha256: String::new(),
             enabled: true,
             builtin: true,
             notes: "Lokale Offline-Transkription (DE/EN) über whisper-rs auf GTX 1660 Ti (~1,65 GB VRAM).".into(),
@@ -304,26 +313,30 @@ pub fn default_ai_profiles() -> Vec<AiModelProfile> {
             api_key: String::new(),
             license: "MIT".into(),
             estimated_vram_mb: 16,
+            estimated_size_mb: 3,
+            expected_sha256: String::new(),
             enabled: true,
             builtin: true,
             notes: "Erkennt Sprechpausen und aktive Sprachsegmente für Auto-Sync & Stille-Schnitt.".into(),
         },
         AiModelProfile {
             id: "wav2vec2-ctc-align-de".into(),
-            label: "wav2vec2 CTC Alignment DE (Lokal)".into(),
+            label: "wav2vec2 CTC Alignment (Lokal ONNX)".into(),
             location: ModelLocation::Local,
             provider: AiProviderKind::LocalFile,
             roles: vec!["stt".into()],
-            model_name: "wav2vec2_ctc_de.onnx".into(),
-            base_url: "https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-german".into(),
-            local_path: "wav2vec2_ctc_de.onnx".into(),
+            model_name: "wav2vec2_ctc_quantized.onnx".into(),
+            base_url: "https://huggingface.co/onnx-community/wav2vec2-base-960h/resolve/main/onnx/model_quantized.onnx".into(),
+            local_path: "wav2vec2_ctc_quantized.onnx".into(),
             api_key_env: String::new(),
             api_key: String::new(),
             license: "Apache-2.0".into(),
-            estimated_vram_mb: 420,
+            estimated_vram_mb: 240,
+            estimated_size_mb: 95,
+            expected_sha256: String::new(),
             enabled: true,
             builtin: true,
-            notes: "Millisekunden-genaue Wort-Zeitstempel für Karaoke-Untertitel und Wort-Anker.".into(),
+            notes: "Quantisiertes ONNX-Modell für millisekunden-genaue Wort-Zeitstempel und Wort-Anker.".into(),
         },
         AiModelProfile {
             id: "deepfilternet3".into(),
@@ -331,16 +344,37 @@ pub fn default_ai_profiles() -> Vec<AiModelProfile> {
             location: ModelLocation::Local,
             provider: AiProviderKind::LocalFile,
             roles: vec!["voice_enhance".into()],
-            model_name: "deepfilternet3.tar.gz".into(),
-            base_url: "https://github.com/Rikorose/DeepFilterNet/releases".into(),
-            local_path: "deepfilternet3.tar.gz".into(),
+            model_name: "DeepFilterNet3_onnx.tar.gz".into(),
+            base_url: "https://github.com/Rikorose/DeepFilterNet/raw/main/models/DeepFilterNet3_onnx.tar.gz".into(),
+            local_path: "DeepFilterNet3_onnx.tar.gz".into(),
             api_key_env: String::new(),
             api_key: String::new(),
             license: "MIT".into(),
             estimated_vram_mb: 0,
+            estimated_size_mb: 10,
+            expected_sha256: String::new(),
             enabled: true,
             builtin: true,
             notes: "Läuft auf 1 CPU-Kern schneller als Echtzeit (0 MB VRAM) für klare Studio-Sprache.".into(),
+        },
+        AiModelProfile {
+            id: "chrome-headless-shell".into(),
+            label: "Chrome Headless Shell (Offline Web-Grafik Bridge)".into(),
+            location: ModelLocation::Local,
+            provider: AiProviderKind::LocalFile,
+            roles: vec!["gfx_web".into()],
+            model_name: "chrome-headless-shell-win64.zip".into(),
+            base_url: "https://storage.googleapis.com/chrome-for-testing-public/134.0.6998.165/win64/chrome-headless-shell-win64.zip".into(),
+            local_path: "chrome-headless-shell-win64.zip".into(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            license: "BSD-3-Clause".into(),
+            estimated_vram_mb: 0,
+            estimated_size_mb: 105,
+            expected_sha256: String::new(),
+            enabled: true,
+            builtin: true,
+            notes: "Isolierte Offline-Rendering-Runtime für KaTeX-Formeln, Shiki-Code-Diffs & Mermaid-Diagramme (third_party/chromium/).".into(),
         },
         AiModelProfile {
             id: "crisper-whisper-nc".into(),
@@ -355,6 +389,8 @@ pub fn default_ai_profiles() -> Vec<AiModelProfile> {
             api_key: String::new(),
             license: "Non-Commercial".into(),
             estimated_vram_mb: 2800,
+            estimated_size_mb: 1500,
+            expected_sha256: String::new(),
             enabled: false,
             builtin: true,
             notes: "Wird durch --strict-commercial-licenses automatisch gesperrt (nur private Forschung).".into(),
@@ -373,6 +409,8 @@ pub fn default_ai_profiles() -> Vec<AiModelProfile> {
             api_key: String::new(),
             license: "Apache-2.0".into(),
             estimated_vram_mb: 4500,
+            estimated_size_mb: 0,
+            expected_sha256: String::new(),
             enabled: true,
             builtin: false,
             notes: "100% lokal & DSGVO-sicher. Verbindungstest liest automatisch alle installierten Ollama-Modelle aus.".into(),
@@ -390,6 +428,8 @@ pub fn default_ai_profiles() -> Vec<AiModelProfile> {
             api_key: String::new(),
             license: "MIT".into(),
             estimated_vram_mb: 4000,
+            estimated_size_mb: 0,
+            expected_sha256: String::new(),
             enabled: false,
             builtin: false,
             notes: "Lokaler Server über LM Studio (Standardport 1234).".into(),
@@ -408,6 +448,8 @@ pub fn default_ai_profiles() -> Vec<AiModelProfile> {
             api_key: String::new(),
             license: "Commercial-API".into(),
             estimated_vram_mb: 0,
+            estimated_size_mb: 0,
+            expected_sha256: String::new(),
             enabled: true,
             builtin: false,
             notes: "Schnelle multimodale Cloud-KI für Regie, Video-/Bildanalyse, PII-Erkennung & Übersetzungen.".into(),
@@ -425,6 +467,8 @@ pub fn default_ai_profiles() -> Vec<AiModelProfile> {
             api_key: String::new(),
             license: "Commercial-API".into(),
             estimated_vram_mb: 0,
+            estimated_size_mb: 0,
+            expected_sha256: String::new(),
             enabled: false,
             builtin: false,
             notes: "OpenAI API für LLM, Whisper-Cloud-STT, Vision und TTS.".into(),
@@ -442,6 +486,8 @@ pub fn default_ai_profiles() -> Vec<AiModelProfile> {
             api_key: String::new(),
             license: "Commercial-API".into(),
             estimated_vram_mb: 0,
+            estimated_size_mb: 0,
+            expected_sha256: String::new(),
             enabled: false,
             builtin: false,
             notes: "Anthropic Claude für präzise Skript-Bearbeitung, Strukturierung und Übersetzungen.".into(),
@@ -459,6 +505,8 @@ pub fn default_ai_profiles() -> Vec<AiModelProfile> {
             api_key: String::new(),
             license: "Commercial-API".into(),
             estimated_vram_mb: 0,
+            estimated_size_mb: 0,
+            expected_sha256: String::new(),
             enabled: false,
             builtin: false,
             notes: "Ein API-Key für hunderte Cloud-Modelle (Gemini, Claude, GPT, Llama, DeepSeek).".into(),
@@ -476,6 +524,8 @@ pub fn default_ai_profiles() -> Vec<AiModelProfile> {
             api_key: String::new(),
             license: "Commercial-API".into(),
             estimated_vram_mb: 0,
+            estimated_size_mb: 0,
+            expected_sha256: String::new(),
             enabled: false,
             builtin: false,
             notes: "Sehr schnelle Cloud-Transkription inkl. Sprechererkennung (Diarization).".into(),
@@ -493,6 +543,8 @@ pub fn default_ai_profiles() -> Vec<AiModelProfile> {
             api_key: String::new(),
             license: "Commercial-API".into(),
             estimated_vram_mb: 0,
+            estimated_size_mb: 0,
+            expected_sha256: String::new(),
             enabled: false,
             builtin: false,
             notes: "Natürliche KI-Sprecherstimmen für mehrsprachige Erklärvideos (DE/EN).".into(),
@@ -519,6 +571,8 @@ pub struct AiModelProfileView {
     pub commercial_safe: bool,
     pub blocked_by_policy: bool,
     pub estimated_vram_mb: u64,
+    pub estimated_size_mb: u64,
+    pub expected_sha256: String,
     pub enabled: bool,
     pub builtin: bool,
     pub notes: String,
@@ -594,7 +648,6 @@ pub fn merge_preserving_secrets(existing: &AdminConfig, mut incoming: AdminConfi
 }
 
 pub fn build_masked_view(cfg: &AdminConfig, config_path: &Path) -> AdminConfigResponse {
-    let models_root = PathBuf::from(&cfg.security.models_dir);
     let models = cfg
         .models
         .iter()
@@ -604,7 +657,7 @@ pub fn build_masked_view(cfg: &AdminConfig, config_path: &Path) -> AdminConfigRe
                 || (cfg.security.offline_local_only && m.location == ModelLocation::Cloud);
 
             let (file_installed, file_size_mb) = if m.provider == AiProviderKind::LocalFile {
-                let p = resolve_local_model_path(&models_root, &m.local_path);
+                let p = resolve_model_target_path_unchecked(cfg, m);
                 if p.is_file() {
                     let mb = std::fs::metadata(&p)
                         .map(|md| md.len() as f64 / (1024.0 * 1024.0))
@@ -634,6 +687,8 @@ pub fn build_masked_view(cfg: &AdminConfig, config_path: &Path) -> AdminConfigRe
                 commercial_safe,
                 blocked_by_policy,
                 estimated_vram_mb: m.estimated_vram_mb,
+                estimated_size_mb: m.estimated_size_mb,
+                expected_sha256: m.expected_sha256.clone(),
                 enabled: m.enabled,
                 builtin: m.builtin,
                 notes: m.notes.clone(),
@@ -654,13 +709,62 @@ pub fn build_masked_view(cfg: &AdminConfig, config_path: &Path) -> AdminConfigRe
     }
 }
 
-fn resolve_local_model_path(models_root: &Path, raw: &str) -> PathBuf {
+pub fn resolve_local_model_path(models_root: &Path, raw: &str) -> PathBuf {
     let p = PathBuf::from(raw.trim());
     if p.is_absolute() {
         p
     } else {
         models_root.join(p)
     }
+}
+
+/// Base directory for a local model profile (`third_party/chromium` for chrome-headless-shell,
+/// otherwise `cfg.security.models_dir`).
+pub fn model_base_dir(cfg: &AdminConfig, profile: &AiModelProfile) -> PathBuf {
+    if profile.id == "chrome-headless-shell" || profile.roles.iter().any(|r| r == "gfx_web") {
+        PathBuf::from("third_party/chromium")
+    } else {
+        PathBuf::from(&cfg.security.models_dir)
+    }
+}
+
+pub fn resolve_model_target_path_unchecked(cfg: &AdminConfig, profile: &AiModelProfile) -> PathBuf {
+    let base = model_base_dir(cfg, profile);
+    resolve_local_model_path(&base, &profile.local_path)
+}
+
+/// Resolves a local model target path strictly inside the allowed base directory
+/// (rejecting `..` path traversal and arbitrary absolute paths for downloads/deletes).
+pub fn resolve_safe_model_target_path(
+    cfg: &AdminConfig,
+    profile: &AiModelProfile,
+) -> Result<PathBuf, String> {
+    let raw = profile.local_path.trim();
+    if raw.is_empty() {
+        return Err("Kein lokaler Dateiname (local_path) konfiguriert.".into());
+    }
+    if raw.ends_with('/') || raw.ends_with('\\') {
+        return Err("Ungültiger Dateipfad: Muss auf eine Datei zeigen, nicht auf einen Ordner.".into());
+    }
+    let rel = Path::new(raw);
+    if rel.is_absolute() {
+        return Err("Für den 1-Klick-Downloader sind nur relative Dateinamen im Modell-Ordner erlaubt.".into());
+    }
+    if rel.file_name().is_none() {
+        return Err("Ungültiger Dateiname.".into());
+    }
+    for comp in rel.components() {
+        if matches!(
+            comp,
+            std::path::Component::CurDir
+                | std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        ) {
+            return Err("Ungültiger Dateipfad ('.', '..' oder absolute Pfade sind nicht erlaubt).".into());
+        }
+    }
+    Ok(model_base_dir(cfg, profile).join(rel))
 }
 
 /// Live connection / installation check for any local or cloud AI profile.
@@ -693,8 +797,7 @@ pub fn test_provider_connection(cfg: &AdminConfig, profile: &AiModelProfile) -> 
     }
 
     if profile.provider == AiProviderKind::LocalFile {
-        let models_root = PathBuf::from(&cfg.security.models_dir);
-        let full = resolve_local_model_path(&models_root, &profile.local_path);
+        let full = resolve_model_target_path_unchecked(cfg, profile);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if full.is_file() {
             let mb = std::fs::metadata(&full)
@@ -967,17 +1070,22 @@ mod tests {
     #[test]
     fn secret_masking_and_sentinel_preservation_work() {
         let mut cfg = AdminConfig::default();
-        cfg.models[7].api_key = "AIzaSySecretKey123456".into();
+        let idx = cfg
+            .models
+            .iter()
+            .position(|m| m.id == "cloud-gemini")
+            .expect("cloud-gemini profile present");
+        cfg.models[idx].api_key = "AIzaSySecretKey123456".into();
 
         let view = build_masked_view(&cfg, Path::new("aethercut.admin.json"));
-        assert_eq!(view.models[7].api_key_masked, "••••••••3456");
-        assert!(view.models[7].has_saved_key);
+        assert_eq!(view.models[idx].api_key_masked, "••••••••3456");
+        assert!(view.models[idx].has_saved_key);
 
         let mut incoming = cfg.clone();
-        incoming.models[7].api_key = KEEP_SECRET_SENTINEL.into();
+        incoming.models[idx].api_key = KEEP_SECRET_SENTINEL.into();
         incoming.broadcast.target_lufs = -23.0;
         let merged = merge_preserving_secrets(&cfg, incoming);
-        assert_eq!(merged.models[7].api_key, "AIzaSySecretKey123456");
+        assert_eq!(merged.models[idx].api_key, "AIzaSySecretKey123456");
         assert_eq!(merged.broadcast.target_lufs, -23.0);
     }
 

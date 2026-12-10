@@ -3,6 +3,7 @@ import { initAdminCenter } from "./admin";
 import { initStudioV4, type V4ClipAudio, type V4TransitionSpec } from "./studio_v4";
 import { collectClipKeyframeTicks, initKeyframeEditor } from "./keyframes";
 import { initAudioEditor, type FullAudioClipLike } from "./audio_editor";
+import { initCaptionsStudio } from "./captions";
 import { attachClipTransitionRamps, attachClipVolumeCurveOverlay, initLayoutResizers } from "./layout_resizer";
 
 interface ProjectSummary {
@@ -2020,6 +2021,7 @@ function refreshSelectedClipInspector() {
     studioV4.syncSelectedClip(null);
     keyframeEditor.syncClip(null, false);
     syncAudioEditorClips();
+    captionsStudio.syncAssets(details?.assets ?? [], null);
     return;
   }
   const { clip, track } = found;
@@ -2028,6 +2030,7 @@ function refreshSelectedClipInspector() {
   studioV4.syncSelectedClip(clip);
   keyframeEditor.syncClip(clip, track.kind === "audio");
   syncAudioEditorClips();
+  captionsStudio.syncAssets(details?.assets ?? [], clip.asset_id);
 }
 
 function populateInspectorForClip(clip: FullClip, track: FullTrack, asset: AssetRecord | null) {
@@ -3165,6 +3168,9 @@ function switchRightTab(tab: string) {
     syncAudioEditorClips();
     void audioEditor.refreshActiveAnalysis();
   }
+  if (tab === "captions") {
+    void captionsStudio.refreshActive();
+  }
   if (tab === "ai") void studioV4.refreshAiStatus();
 }
 
@@ -3902,6 +3908,25 @@ const audioEditor = initAudioEditor({
   openGainKeyframes: () => {
     keyframeEditor.focusChannel("gain_db");
     switchRightTab("keyframes");
+  },
+  setStatusHint,
+});
+
+const captionsStudio = initCaptionsStudio({
+  fetchJson,
+  getToken: () => sessionToken,
+  getAssets: () => details?.assets ?? [],
+  getSelectedAssetId: () => findClipAndTrack(selectedClipId)?.clip.asset_id ?? null,
+  seekPlayhead: (tick: number) => {
+    stopPlayback();
+    requestFrame(tick, { draft: false });
+  },
+  formatTc,
+  refreshState,
+  refreshAudioMix: refreshAudioMixNow,
+  openAdminModels: () => {
+    stopPlayback();
+    void adminCtrl.open("models");
   },
   setStatusHint,
 });

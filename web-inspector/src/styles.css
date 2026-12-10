@@ -3208,3 +3208,225 @@ body.resizing-row * {
   gap: 8px;
   flex-shrink: 0;
 }
+
+/* ============================================================================
+   1-CLICK MODEL DOWNLOADER & LIVE CAPTIONS / SUBTITLES STUDIO
+   ============================================================================ */
+.mc-actions-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.mc-dl-box {
+  margin-top: 6px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  font-size: 11px;
+  border: 1px solid #2b3242;
+  background: #141821;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.mc-dl-box.active {
+  border-color: rgba(59, 130, 246, 0.55);
+  background: rgba(59, 130, 246, 0.08);
+}
+.mc-dl-box.ok {
+  border-color: rgba(34, 197, 94, 0.45);
+  background: rgba(34, 197, 94, 0.08);
+  color: #bbf7d0;
+}
+.mc-dl-box.fail {
+  border-color: rgba(239, 68, 68, 0.5);
+  background: rgba(239, 68, 68, 0.1);
+  color: #fecaca;
+}
+.mc-dl-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.mc-dl-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 99px;
+  background: #0f131b;
+  overflow: hidden;
+}
+.mc-dl-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #3b82f6, #22c55e);
+  transition: width 0.2s ease;
+}
+.mc-dl-sha {
+  font-size: 10px;
+  color: #94a3b8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cap-runtime-row {
+  margin-bottom: 6px;
+}
+.cap-rt-badge {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 3px 7px;
+  border-radius: 4px;
+  border: 1px solid #334155;
+  background: #1e2432;
+  color: #cbd5e1;
+}
+.cap-rt-badge.ok {
+  border-color: rgba(34, 197, 94, 0.5);
+  background: rgba(34, 197, 94, 0.14);
+  color: #86efac;
+}
+.cap-rt-badge.warn {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  color: #fde68a;
+}
+.cap-inline-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  align-items: end;
+}
+.cap-run-wrap {
+  display: flex;
+}
+.cap-opts-grid {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px 8px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.cap-color-inp {
+  width: 44px;
+  height: 24px;
+  border: 1px solid #334155;
+  border-radius: 4px;
+  background: #141720;
+  cursor: pointer;
+  padding: 1px;
+}
+.cap-btn-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.cap-segments-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+  margin-top: 6px;
+}
+.cap-seg-row {
+  padding: 6px 7px;
+  border-radius: 6px;
+  border: 1px solid #262c38;
+  background: #141720;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.cap-seg-row.dropped {
+  opacity: 0.52;
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.06);
+}
+.cap-seg-row.retake-keep {
+  border-color: rgba(34, 197, 94, 0.4);
+}
+.cap-seg-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+.cap-seg-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.cap-drop-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 10px;
+  color: #f87171;
+  cursor: pointer;
+}
+.cap-tc-btn {
+  background: transparent;
+  border: 1px solid #2b3242;
+  border-radius: 4px;
+  color: #93c5fd;
+  font-size: 10px;
+  padding: 1px 5px;
+  cursor: pointer;
+}
+.cap-tc-btn:hover {
+  background: rgba(59, 130, 246, 0.16);
+}
+.cap-seg-badges {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+.cap-mini-tag {
+  font-size: 9.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #1e2432;
+  color: #cbd5e1;
+}
+.cap-mini-tag.ok {
+  background: rgba(34, 197, 94, 0.18);
+  color: #86efac;
+}
+.cap-mini-tag.warn {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fde68a;
+}
+.cap-mini-tag.danger {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+}
+.cap-seg-input {
+  width: 100%;
+  font-size: 11px !important;
+  padding: 4px 6px !important;
+}
+.cap-word-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+.cap-word-chip {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid #2a3140;
+  background: #1b202c;
+  color: #e2e8f0;
+  cursor: pointer;
+}
+.cap-word-chip:hover {
+  border-color: #3b82f6;
+  color: #ffffff;
+}
+.cap-word-chip.filler {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+}

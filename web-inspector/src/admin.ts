@@ -35,11 +35,41 @@ export interface AiModelProfileView {
   commercial_safe: boolean;
   blocked_by_policy: boolean;
   estimated_vram_mb: number;
+  estimated_size_mb: number;
+  expected_sha256: string;
   enabled: boolean;
   builtin: boolean;
   notes: string;
   file_installed: boolean | null;
   file_size_mb: number | null;
+}
+
+interface DownloadJobView {
+  job_id: string;
+  model_id: string;
+  model_label: string;
+  status: "queued" | "downloading" | "verifying" | "extracting" | "completed" | "cancelled" | "failed";
+  progress: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  speed_mbps: number;
+  target_path: string;
+  sha256_actual: string | null;
+  sha256_expected: string | null;
+  sha256_verified: boolean | null;
+  message: string;
+  error: string | null;
+}
+
+interface ModelVerifyResult {
+  model_id: string;
+  installed: boolean;
+  size_bytes: number;
+  sha256_actual: string | null;
+  sha256_expected: string | null;
+  verified: boolean | null;
+  target_path: string;
+  message: string;
 }
 
 interface EditableModelProfile extends AiModelProfileView {
@@ -133,6 +163,7 @@ const ROLE_META: Array<{ id: string; label: string }> = [
   { id: "llm", label: "Regie / Schnitt-LLM" },
   { id: "stt", label: "Sprache → Text (STT)" },
   { id: "voice_enhance", label: "Audio-Entrauschung" },
+  { id: "gfx_web", label: "Web-Grafik Bridge" },
   { id: "translate", label: "Übersetzung (i18n)" },
   { id: "vision_pii", label: "Vision / PII-Scan" },
   { id: "tts", label: "Voiceover (TTS)" },
@@ -232,6 +263,11 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
 
   const testResults = new Map<string, ProviderTestResult>();
   const testingIds = new Set<string>();
+  const downloadJobs = new Map<string, DownloadJobView>();
+  const verifyResults = new Map<string, ModelVerifyResult>();
+  const verifyingIds = new Set<string>();
+  let downloadPollTimer: number | null = null;
+  let pollingInFlight = false;
 
   async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
     const token = hooks.getToken();
@@ -298,6 +334,8 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
         api_key: m.draft_api_key,
         license: m.license,
         estimated_vram_mb: m.estimated_vram_mb,
+        estimated_size_mb: m.estimated_size_mb,
+        expected_sha256: m.expected_sha256,
         enabled: m.enabled,
         builtin: m.builtin,
         notes: m.notes,
@@ -371,6 +409,173 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
     setStatus("JSON exportiert (ohne API-Keys)", "saved");
   }
 
+  function stopDownloadPoll() {
+    if (downloadPollTimer !== null) {
+      window.clearInterval(downloadPollTimer);
+      downloadPollTimer = null;
+    }
+  }
+
+  function isJobActive(j: DownloadJobView): boolean {
+    return (
+      j.status === "queued" ||
+      j.status === "downloading" ||
+      j.status === "verifying" ||
+      j.status === "extracting"
+    );
+  }
+
+  async function pollDownloadsOnce() {
+    if (pollingInFlight) return;
+    pollingInFlight = true;
+    try {
+      const res = await apiJson<{ jobs: DownloadJobView[] }>("/api/admin/models/downloads");
+      let anyActive = false;
+      let anyJustCompleted = false;
+      for (const job of res.jobs) {
+        const prev = downloadJobs.get(job.model_id);
+        if (prev && isJobActive(prev) && job.status === "completed") {
+          anyJustCompleted = true;
+          const m = models.find((x) => x.id === job.model_id);
+          if (m) {
+            m.file_installed = true;
+            m.file_size_mb = Math.round((job.downloaded_bytes / (1024 * 1024)) * 10) / 10;
+          }
+        }
+        downloadJobs.set(job.model_id, job);
+        if (isJobActive(job)) anyActive = true;
+      }
+      if (anyActive) {
+        ensureDownloadPolling();
+      } else {
+        stopDownloadPoll();
+      }
+      if (anyJustCompleted && !dirty) {
+        await loadConfig();
+      } else if (visible && activeSection === "models") {
+        // Avoid stealing caret/focus when the user is actively typing inside an expanded model editor
+        const activeEl = document.activeElement;
+        const editingInside =
+          activeEl instanceof HTMLElement &&
+          contentEl.contains(activeEl) &&
+          (activeEl.tagName === "INPUT" ||
+            activeEl.tagName === "TEXTAREA" ||
+            activeEl.tagName === "SELECT");
+        if (!editingInside) {
+          renderCurrentSection();
+        }
+      }
+    } catch {
+      stopDownloadPoll();
+    } finally {
+      pollingInFlight = false;
+    }
+  }
+
+  function ensureDownloadPolling() {
+    if (downloadPollTimer !== null) return;
+    downloadPollTimer = window.setInterval(() => {
+      void pollDownloadsOnce();
+    }, 500);
+  }
+
+  async function startModelDownload(m: EditableModelProfile) {
+    try {
+      const res = await apiJson<{ job: DownloadJobView }>("/api/admin/models/download", {
+        method: "POST",
+        body: JSON.stringify({
+          model_id: m.id,
+          expected_sha256: m.expected_sha256 || undefined,
+          base_url: m.base_url || undefined,
+          local_path: m.local_path || undefined,
+        }),
+      });
+      downloadJobs.set(m.id, res.job);
+      ensureDownloadPolling();
+      renderCurrentSection();
+    } catch (err) {
+      downloadJobs.set(m.id, {
+        job_id: "",
+        model_id: m.id,
+        model_label: m.label,
+        status: "failed",
+        progress: 0,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        speed_mbps: 0,
+        target_path: m.local_path,
+        sha256_actual: null,
+        sha256_expected: m.expected_sha256 || null,
+        sha256_verified: null,
+        message: String(err),
+        error: String(err),
+      });
+      renderCurrentSection();
+    }
+  }
+
+  async function cancelModelDownload(jobId: string) {
+    if (!jobId) return;
+    try {
+      await apiJson(`/api/admin/models/download/${encodeURIComponent(jobId)}/cancel`, {
+        method: "POST",
+      });
+      await pollDownloadsOnce();
+    } catch (err) {
+      setStatus(`Abbruchfehler: ${String(err)}`, "err");
+    }
+  }
+
+  async function verifyModelSha(m: EditableModelProfile) {
+    verifyingIds.add(m.id);
+    renderCurrentSection();
+    try {
+      const res = await apiJson<ModelVerifyResult>("/api/admin/models/verify", {
+        method: "POST",
+        body: JSON.stringify({
+          model_id: m.id,
+          expected_sha256: m.expected_sha256 || undefined,
+          local_path: m.local_path || undefined,
+        }),
+      });
+      verifyResults.set(m.id, res);
+    } catch (err) {
+      verifyResults.set(m.id, {
+        model_id: m.id,
+        installed: false,
+        size_bytes: 0,
+        sha256_actual: null,
+        sha256_expected: m.expected_sha256 || null,
+        verified: false,
+        target_path: m.local_path,
+        message: String(err),
+      });
+    } finally {
+      verifyingIds.delete(m.id);
+      renderCurrentSection();
+    }
+  }
+
+  async function deleteLocalModel(m: EditableModelProfile) {
+    if (!window.confirm(`Lokale Modelldatei „${m.local_path}“ wirklich von der Festplatte löschen?`)) {
+      return;
+    }
+    try {
+      await apiJson("/api/admin/models/delete", {
+        method: "POST",
+        body: JSON.stringify({ model_id: m.id, local_path: m.local_path || undefined }),
+      });
+      downloadJobs.delete(m.id);
+      verifyResults.delete(m.id);
+      m.file_installed = false;
+      m.file_size_mb = null;
+      setStatus(`Modelldatei ${m.local_path} entfernt`, "saved");
+      renderCurrentSection();
+    } catch (err) {
+      setStatus(`Löschfehler: ${String(err)}`, "err");
+    }
+  }
+
   async function runProviderTest(m: EditableModelProfile) {
     testingIds.add(m.id);
     renderCurrentSection();
@@ -442,6 +647,8 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
       commercial_safe: true,
       blocked_by_policy: false,
       estimated_vram_mb: def.location === "local" ? 1500 : 0,
+      estimated_size_mb: 0,
+      expected_sha256: "",
       enabled: true,
       builtin: false,
       notes: "",
@@ -455,11 +662,20 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
     renderCurrentSection();
   }
 
+  function isNonCommercialLicense(license: string): boolean {
+    const lower = license.toLowerCase();
+    const withoutLgpl = lower.replace(/lgpl/g, "").replace(/lesser gpl/g, "");
+    return (
+      withoutLgpl.includes("non-commercial") ||
+      withoutLgpl.includes("noncommercial") ||
+      withoutLgpl.includes("cc-by-nc") ||
+      withoutLgpl.includes("gpl")
+    );
+  }
+
   function isBlockedNow(m: EditableModelProfile): boolean {
     if (!security) return false;
-    const lower = m.license.toLowerCase();
-    const withoutLgpl = lower.replace(/lgpl/g, "").replace(/lesser gpl/g, "");
-    const nc = withoutLgpl.includes("non-commercial") || withoutLgpl.includes("gpl");
+    const nc = isNonCommercialLicense(m.license);
     return (security.strict_commercial_licenses && nc) || (security.offline_local_only && m.location === "cloud");
   }
 
@@ -569,10 +785,14 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
         statusBadge = `<span class="mc-badge status-ok">LOKAL-SERVER</span>`;
       }
 
-      const licCls = m.license.toLowerCase().includes("non-commercial") ? "lic-nc" : "lic-ok";
+      const licCls = isNonCommercialLicense(m.license) ? "lic-nc" : "lic-ok";
+      const baseDirDisp =
+        m.id === "chrome-headless-shell" || m.roles.includes("gfx_web")
+          ? "third_party/chromium"
+          : security!.models_dir;
       const targetSub =
         m.provider === "local_file"
-          ? `${security!.models_dir}/${m.local_path} · ${m.estimated_vram_mb > 0 ? `${m.estimated_vram_mb} MB VRAM` : "CPU (0 MB VRAM)"}`
+          ? `${baseDirDisp}/${m.local_path} · ${m.estimated_vram_mb > 0 ? `${m.estimated_vram_mb} MB VRAM` : "CPU (0 MB VRAM)"}`
           : `${m.model_name} @ ${m.base_url}`;
 
       const head = document.createElement("div");
@@ -649,6 +869,60 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
         card.appendChild(box);
       }
 
+      // 1-Click Download live progress / SHA-256 verification status box
+      const dlJob = downloadJobs.get(m.id);
+      if (dlJob) {
+        const dlBox = document.createElement("div");
+        const active = isJobActive(dlJob);
+        const cls =
+          dlJob.status === "completed"
+            ? "ok"
+            : dlJob.status === "failed" || dlJob.status === "cancelled"
+              ? "fail"
+              : "active";
+        dlBox.className = `mc-dl-box ${cls}`;
+        const pct = Math.round(Math.max(0, Math.min(1, dlJob.progress)) * 100);
+        const topRow = document.createElement("div");
+        topRow.className = "mc-dl-top";
+        const msgSpan = document.createElement("span");
+        msgSpan.textContent = dlJob.message;
+        const pctSpan = document.createElement("span");
+        pctSpan.className = "mono";
+        pctSpan.textContent = active ? `${pct}%` : dlJob.status.toUpperCase();
+        topRow.appendChild(msgSpan);
+        topRow.appendChild(pctSpan);
+        dlBox.appendChild(topRow);
+
+        if (active) {
+          const track = document.createElement("div");
+          track.className = "mc-dl-track";
+          const fill = document.createElement("div");
+          fill.className = "mc-dl-fill";
+          fill.style.width = `${pct}%`;
+          track.appendChild(fill);
+          dlBox.appendChild(track);
+        }
+        if (dlJob.sha256_actual) {
+          const shaLine = document.createElement("div");
+          shaLine.className = "mc-dl-sha mono";
+          shaLine.title = dlJob.sha256_actual;
+          shaLine.textContent = `SHA-256: ${dlJob.sha256_actual}`;
+          dlBox.appendChild(shaLine);
+        }
+        card.appendChild(dlBox);
+      }
+
+      const vRes = verifyResults.get(m.id);
+      if (vRes) {
+        const vBox = document.createElement("div");
+        vBox.className = `mc-test-out ${vRes.verified === false || !vRes.installed ? "fail" : "ok"}`;
+        vBox.textContent = vRes.message;
+        if (vRes.sha256_actual) {
+          vBox.title = `SHA-256: ${vRes.sha256_actual}`;
+        }
+        card.appendChild(vBox);
+      }
+
       // Expanded inline editor
       if (isExpanded) {
         card.appendChild(buildModelEditor(m));
@@ -657,15 +931,58 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
       // Action bar
       const actions = document.createElement("div");
       actions.className = "mc-actions";
-      const btnTest = document.createElement("button");
-      btnTest.className = "studio-btn";
-      btnTest.disabled = testingIds.has(m.id);
-      btnTest.textContent = testingIds.has(m.id)
-        ? "Prüfe…"
-        : m.provider === "local_file"
-          ? "Datei prüfen"
-          : "Verbindung testen";
-      btnTest.addEventListener("click", () => void runProviderTest(m));
+
+      const leftActs = document.createElement("div");
+      leftActs.className = "mc-actions-left";
+
+      if (m.provider === "local_file") {
+        const dlActive = dlJob ? isJobActive(dlJob) : false;
+        if (dlActive && dlJob) {
+          const btnCancel = document.createElement("button");
+          btnCancel.className = "studio-btn danger";
+          btnCancel.textContent = "Abbrechen";
+          btnCancel.addEventListener("click", () => void cancelModelDownload(dlJob.job_id));
+          leftActs.appendChild(btnCancel);
+        } else {
+          const btnDl = document.createElement("button");
+          btnDl.className = `studio-btn ${m.file_installed ? "" : "accent"}`;
+          const offlineBlocked = Boolean(security?.offline_local_only);
+          btnDl.disabled = blocked || offlineBlocked || !m.base_url.trim();
+          const szHint = m.estimated_size_mb > 0 ? ` (~${m.estimated_size_mb} MB)` : "";
+          btnDl.textContent = m.file_installed ? "↻ Neu laden" : `⬇ Herunterladen${szHint}`;
+          btnDl.title = blocked
+            ? "Durch Lizenz-Richtlinie gesperrt"
+            : offlineBlocked
+              ? "Offline-Modus ist aktiv"
+              : "1-Klick-Download inkl. SHA-256-Prüfung starten";
+          btnDl.addEventListener("click", () => void startModelDownload(m));
+          leftActs.appendChild(btnDl);
+
+          if (m.file_installed) {
+            const btnSha = document.createElement("button");
+            btnSha.className = "studio-btn";
+            btnSha.disabled = verifyingIds.has(m.id);
+            btnSha.textContent = verifyingIds.has(m.id) ? "SHA-256…" : "SHA-256";
+            btnSha.title = "SHA-256-Prüfsumme berechnen & verifizieren";
+            btnSha.addEventListener("click", () => void verifyModelSha(m));
+            leftActs.appendChild(btnSha);
+
+            const btnRmFile = document.createElement("button");
+            btnRmFile.className = "studio-btn danger";
+            btnRmFile.textContent = "🗑";
+            btnRmFile.title = "Lokale Modelldatei löschen";
+            btnRmFile.addEventListener("click", () => void deleteLocalModel(m));
+            leftActs.appendChild(btnRmFile);
+          }
+        }
+      } else {
+        const btnTest = document.createElement("button");
+        btnTest.className = "studio-btn";
+        btnTest.disabled = testingIds.has(m.id);
+        btnTest.textContent = testingIds.has(m.id) ? "Prüfe…" : "Verbindung testen";
+        btnTest.addEventListener("click", () => void runProviderTest(m));
+        leftActs.appendChild(btnTest);
+      }
 
       const rightActs = document.createElement("div");
       rightActs.className = "mc-actions-right";
@@ -692,7 +1009,7 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
         rightActs.appendChild(btnDel);
       }
 
-      actions.appendChild(btnTest);
+      actions.appendChild(leftActs);
       actions.appendChild(rightActs);
       card.appendChild(actions);
 
@@ -801,11 +1118,22 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
         }),
       );
       fg.appendChild(
-        mkTextField("Download-Quelle (optional)", m.base_url, (v) => {
+        mkTextField("Download-Quelle (URL)", m.base_url, (v) => {
           m.base_url = v;
           markDirty();
         }),
       );
+      const shaF = mkTextField(
+        "Erwarteter SHA-256 Hash (optional, 64 Hex-Zeichen — bricht bei Abweichung ab)",
+        m.expected_sha256,
+        (v) => {
+          m.expected_sha256 = v.trim();
+          markDirty();
+        },
+        "leer = SHA-256 berechnen & anzeigen; 64 Hex = strikte Verifizierung",
+      );
+      shaF.classList.add("span2");
+      fg.appendChild(shaF);
     } else {
       const urlF = mkTextField(
         "Endpoint Base-URL",
@@ -1530,9 +1858,11 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
     } else {
       renderCurrentSection();
     }
+    await pollDownloadsOnce();
   }
 
   function close() {
+    stopDownloadPoll();
     visible = false;
     adminWorkspace.classList.add("hidden");
     studioBody.classList.remove("hidden");

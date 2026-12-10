@@ -1,6 +1,7 @@
 mod admin_config;
 mod ai_director;
 mod demo;
+mod model_downloader;
 mod recent_projects;
 mod web_server;
 

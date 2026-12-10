@@ -2204,6 +2204,18 @@ impl AetherEngine {
 
     /// Phase 2: VRAM-sequenced STT / VAD-fallback transcription stored in SQLite IngestDb.
     pub fn media_transcribe(&self, asset_id: &str, language: &str) -> anyhow::Result<Transcript> {
+        self.media_transcribe_with_models_dir(asset_id, language, None)
+    }
+
+    /// Live STT transcription that automatically uses local `whisper-rs` (`large-v3-turbo-q5_0`)
+    /// when compiled with `--features whisper` and model weights are present, otherwise falls back
+    /// cleanly to local energy-VAD segmentation.
+    pub fn media_transcribe_with_models_dir(
+        &self,
+        asset_id: &str,
+        language: &str,
+        whisper_model_path: Option<&Path>,
+    ) -> anyhow::Result<Transcript> {
         let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let asset = doc
             .assets
@@ -2213,17 +2225,454 @@ impl AetherEngine {
         let audio_16k = resample_stereo_f32(&audio.samples, audio.sample_rate, 16_000, 0.0)?;
         let mono_16k = stereo_to_mono(&audio_16k);
 
-        let provider = VadSegmentFallbackProvider;
-        let tr = run_vram_sequenced_stt(
-            &provider,
-            &self.model_manager,
-            &self.compositor.ctx.arbiter,
-            asset_id,
-            language,
-            &mono_16k,
-        )?;
-        self.ingest_db.lock().unwrap_or_else(|e| e.into_inner()).save_transcript(&tr)?;
+        let tr = {
+            #[cfg(feature = "whisper")]
+            {
+                let whisper_path = whisper_model_path
+                    .map(|p| {
+                        if p.is_dir() {
+                            p.join("ggml-large-v3-turbo-q5_0.bin")
+                        } else {
+                            p.to_path_buf()
+                        }
+                    })
+                    .unwrap_or_else(|| PathBuf::from("third_party/models/ggml-large-v3-turbo-q5_0.bin"));
+                if whisper_path.is_file() {
+                    let wp = aethercut_inference::stt::WhisperRsProvider {
+                        model_path: whisper_path,
+                    };
+                    run_vram_sequenced_stt(
+                        &wp,
+                        &self.model_manager,
+                        &self.compositor.ctx.arbiter,
+                        asset_id,
+                        language,
+                        &mono_16k,
+                    )?
+                } else {
+                    let provider = VadSegmentFallbackProvider;
+                    run_vram_sequenced_stt(
+                        &provider,
+                        &self.model_manager,
+                        &self.compositor.ctx.arbiter,
+                        asset_id,
+                        language,
+                        &mono_16k,
+                    )?
+                }
+            }
+            #[cfg(not(feature = "whisper"))]
+            {
+                let _ = whisper_model_path;
+                let provider = VadSegmentFallbackProvider;
+                run_vram_sequenced_stt(
+                    &provider,
+                    &self.model_manager,
+                    &self.compositor.ctx.arbiter,
+                    asset_id,
+                    language,
+                    &mono_16k,
+                )?
+            }
+        };
+        self.ingest_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .save_transcript(&tr)?;
         Ok(tr)
+    }
+
+    pub fn media_get_transcript(&self, asset_id: &str) -> anyhow::Result<Option<Transcript>> {
+        Ok(self
+            .ingest_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .load_transcript(asset_id)?)
+    }
+
+    pub fn media_save_transcript(&self, transcript: &Transcript) -> anyhow::Result<()> {
+        let mut clean = transcript.clone();
+        for seg in &mut clean.segments {
+            for w in &mut seg.words {
+                w.is_filler = aethercut_inference::is_filler_word(&w.text);
+            }
+        }
+        self.ingest_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .save_transcript(&clean)?;
+        Ok(())
+    }
+
+    /// Convert a transcript into broadcast-ready subtitle cues (splitting long segments by word count).
+    pub fn build_subtitle_cues_from_transcript(
+        transcript: &Transcript,
+        max_words_per_cue: usize,
+    ) -> Vec<SubtitleCue> {
+        let max_w = max_words_per_cue.clamp(1, 16);
+        let mut cues = Vec::new();
+        for seg in &transcript.segments {
+            if seg.words.is_empty() {
+                let txt = seg.text.trim();
+                if !txt.is_empty() && seg.end_tick > seg.start_tick {
+                    cues.push(SubtitleCue {
+                        start_tick: seg.start_tick,
+                        end_tick: seg.end_tick,
+                        text: txt.to_string(),
+                    });
+                }
+                continue;
+            }
+            for chunk in seg.words.chunks(max_w) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let start_tick = chunk.first().map(|w| w.start_tick).unwrap_or(seg.start_tick);
+                let end_tick = chunk
+                    .last()
+                    .map(|w| w.end_tick)
+                    .unwrap_or(seg.end_tick)
+                    .max(start_tick.saturating_add(100 * TICKS_PER_MS));
+                let text = chunk
+                    .iter()
+                    .map(|w| w.text.trim())
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !text.is_empty() {
+                    cues.push(SubtitleCue {
+                        start_tick,
+                        end_tick,
+                        text,
+                    });
+                }
+            }
+        }
+        cues
+    }
+
+    /// Render SRT or WebVTT text directly from a stored asset transcript.
+    pub fn export_transcript_subtitles_text(
+        &self,
+        asset_id: &str,
+        format: &str,
+        max_words_per_cue: usize,
+    ) -> anyhow::Result<(String, usize)> {
+        let tr = self
+            .media_get_transcript(asset_id)?
+            .ok_or_else(|| anyhow::anyhow!("Kein Transkript für Asset '{asset_id}' vorhanden."))?;
+        let cues = Self::build_subtitle_cues_from_transcript(&tr, max_words_per_cue);
+        let count = cues.len();
+        let text = match format.to_ascii_lowercase().as_str() {
+            "vtt" | "webvtt" => export_webvtt(&cues),
+            _ => export_srt(&cues),
+        };
+        Ok((text, count))
+    }
+
+    /// Render native SIMD `vello_cpu` Word-Level Karaoke Subtitles onto a dedicated overlay track
+    /// in a single atomic OCC Undo transaction.
+    pub fn timeline_apply_karaoke_subtitles(
+        &self,
+        asset_id: &str,
+        track_id: Option<&str>,
+        highlight_hex: &str,
+        max_words_per_cue: usize,
+    ) -> anyhow::Result<serde_json::Value> {
+        let tr = self
+            .media_get_transcript(asset_id)?
+            .ok_or_else(|| anyhow::anyhow!("Kein Transkript für Asset '{asset_id}' vorhanden."))?;
+        if tr.segments.is_empty() {
+            anyhow::bail!("Transkript für '{asset_id}' enthält keine Segmente.");
+        }
+
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
+        let width = doc.canvas.width;
+        let height = doc.canvas.height;
+        let max_w = max_words_per_cue.clamp(1, 12);
+        let safe_asset = sanitize_id_segment(asset_id);
+
+        // Collect all timeline clips referencing `asset_id` so subtitles stay synchronized
+        // across trimmed clips, retake cuts, and silence removals!
+        let mut ref_clips: Vec<(Tick, Tick, Tick)> = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .filter(|c| c.asset_id == asset_id && c.duration > 0)
+            .map(|c| (c.source_in, c.source_in.saturating_add(c.duration), c.timeline_start))
+            .collect();
+        ref_clips.sort_by_key(|c| c.2);
+
+        let project_scope = sanitize_id_segment(&doc.name);
+        let out_dir = self
+            .project_dir()
+            .unwrap_or_else(|| {
+                std::env::temp_dir()
+                    .join("aethercut_karaoke")
+                    .join(format!("{project_scope}_{}", Uuid::new_v4().simple()))
+            })
+            .join("subtitles_karaoke")
+            .join(&safe_asset);
+        std::fs::create_dir_all(&out_dir)?;
+
+        let target_track_id = track_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("g_subtitles")
+            .to_string();
+
+        let owned_prefix = format!("c_sub_{safe_asset}_");
+        let mut ops: Vec<IrOp> = Vec::new();
+        if let Some(existing_track) = doc.tracks.iter().find(|t| t.id == target_track_id) {
+            // Only replace previously generated karaoke overlays for this asset (never wipe other assets or video!)
+            for old_clip in &existing_track.clips {
+                if old_clip.id.starts_with(&owned_prefix) {
+                    ops.push(IrOp::RemoveClip {
+                        clip_id: old_clip.id.clone(),
+                    });
+                }
+            }
+        } else {
+            ops.push(IrOp::AddTrack {
+                id: target_track_id.clone(),
+                name: "Untertitel (Karaoke)".into(),
+                kind: aethercut_ir::TrackKind::Video,
+            });
+        }
+
+        // Map a source word interval [ws, we] onto timeline coordinates via placed clips (or 1:1 if unplaced)
+        let map_word_to_timeline = |ws: Tick, we: Tick| -> Option<(Tick, Tick)> {
+            if ref_clips.is_empty() {
+                let s = ws.max(0);
+                let e = we.max(s.saturating_add(1));
+                return Some((s, e));
+            }
+            for &(src_in, src_end, tl_start) in &ref_clips {
+                let ov_s = ws.max(src_in);
+                let ov_e = we.min(src_end);
+                if ov_e > ov_s {
+                    let tl_s = tl_start.saturating_add(ov_s.saturating_sub(src_in)).max(0);
+                    let tl_e = tl_start.saturating_add(ov_e.saturating_sub(src_in)).max(tl_s.saturating_add(1));
+                    return Some((tl_s, tl_e));
+                }
+            }
+            None
+        };
+
+        let mut scheduled: Vec<(Vec<String>, usize, Tick, Tick)> = Vec::new();
+        let mut cue_count = 0usize;
+
+        for seg in &tr.segments {
+            let word_list: Vec<(String, Tick, Tick)> = if seg.words.is_empty() {
+                let t = seg.text.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                vec![(t.to_string(), seg.start_tick, seg.end_tick)]
+            } else {
+                seg.words
+                    .iter()
+                    .filter(|w| !w.text.trim().is_empty())
+                    .map(|w| (w.text.trim().to_string(), w.start_tick, w.end_tick))
+                    .collect()
+            };
+
+            for chunk in word_list.chunks(max_w) {
+                let mut mapped_chunk: Vec<(String, Tick, Tick)> = Vec::new();
+                for (wtxt, ws, we) in chunk {
+                    if let Some((tl_s, tl_e)) = map_word_to_timeline(*ws, *we) {
+                        mapped_chunk.push((wtxt.clone(), tl_s, tl_e));
+                    }
+                }
+                if mapped_chunk.is_empty() {
+                    continue;
+                }
+                cue_count += 1;
+                let words_str: Vec<String> = mapped_chunk.iter().map(|(t, _, _)| t.clone()).collect();
+                for (w_idx, (_, tl_s, tl_e)) in mapped_chunk.into_iter().enumerate() {
+                    scheduled.push((words_str.clone(), w_idx, tl_s, tl_e));
+                }
+            }
+        }
+
+        if scheduled.is_empty() {
+            anyhow::bail!("Keine sichtbaren Untertitel-Wörter innerhalb der platzierten Clips gefunden.");
+        }
+
+        scheduled.sort_by_key(|item| item.2);
+
+        let mut clip_count = 0usize;
+        let mut last_end_t: Tick = 0;
+
+        for idx in 0..scheduled.len() {
+            let (ref words_str, w_idx, raw_s, raw_e) = scheduled[idx];
+            let next_start = scheduled.get(idx + 1).map(|n| n.2);
+            let start_t = raw_s.max(last_end_t);
+            let desired_end = raw_e.max(start_t.saturating_add(60 * TICKS_PER_MS));
+            let end_t = match next_start {
+                Some(ns) if ns > start_t => desired_end.min(ns),
+                _ => desired_end,
+            };
+            let dur_t = end_t.saturating_sub(start_t);
+            if dur_t <= 0 {
+                continue;
+            }
+            last_end_t = start_t.saturating_add(dur_t);
+
+            let tpl = NativeOverlayTemplate::WordSubtitle {
+                words: words_str.clone(),
+                active_word_idx: w_idx,
+                highlight_hex: highlight_hex.to_string(),
+            };
+            let aid = format!("sub_{safe_asset}_{clip_count:04}");
+            let png_path = out_dir.join(format!("{aid}.png"));
+            self.gfx_native.render_to_png(&tpl, width, height, &png_path)?;
+
+            ops.push(IrOp::UpsertAsset {
+                asset: aethercut_ir::AssetRecord {
+                    id: aid.clone(),
+                    path: png_path.to_string_lossy().into_owned(),
+                    kind: aethercut_ir::AssetKind::Image,
+                    color_branch: ColorBranch::Graphics,
+                    sha256: format!("karaoke_{aid}"),
+                    duration_ticks: dur_t,
+                    width: Some(width),
+                    height: Some(height),
+                    fps: None,
+                    is_vfr: false,
+                    audio_sample_rate: None,
+                    audio_channels: None,
+                },
+            });
+            ops.push(IrOp::PlaceClip {
+                track_id: target_track_id.clone(),
+                clip: Box::new(aethercut_ir::Clip {
+                    id: format!("c_{aid}"),
+                    asset_id: aid,
+                    timeline_start: start_t,
+                    duration: dur_t,
+                    source_in: 0,
+                    speed: Default::default(),
+                    transform: Default::default(),
+                    blend_mode: Default::default(),
+                    fx_graph: Default::default(),
+                    audio: aethercut_ir::ClipAudioSpec::default(),
+                    transition_in: None,
+                    transition_out: None,
+                    trigger_anchor: None,
+                }),
+            });
+            clip_count += 1;
+        }
+
+        if clip_count == 0 {
+            anyhow::bail!("Keine darstellbaren Untertitel-Wörter im Transkript gefunden.");
+        }
+
+        let summary = self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!("Karaoke-Untertitel ({clip_count} Wort-Overlays) für {asset_id}"),
+                ops,
+            },
+            false,
+        )?;
+
+        Ok(serde_json::json!({
+            "track_id": target_track_id,
+            "cue_count": cue_count,
+            "word_clip_count": clip_count,
+            "summary": summary,
+        }))
+    }
+
+    /// Detect retakes and atomically cut dropped segments out of the timeline.
+    pub fn timeline_auto_cut_retakes(
+        &self,
+        track_id: Option<&str>,
+        asset_id: &str,
+        drop_segment_ids: Option<&[String]>,
+        similarity_threshold: f32,
+        pad_ms: i64,
+        micro_punch_in: bool,
+    ) -> anyhow::Result<serde_json::Value> {
+        let tr = self
+            .media_get_transcript(asset_id)?
+            .ok_or_else(|| anyhow::anyhow!("Kein Transkript für Asset '{asset_id}' vorhanden."))?;
+
+        let drops: std::collections::HashSet<String> = if let Some(explicit) = drop_segment_ids {
+            explicit.iter().cloned().collect()
+        } else {
+            detect_retakes(&tr, similarity_threshold)
+                .into_iter()
+                .flat_map(|g| g.drop_segment_ids)
+                .collect()
+        };
+
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
+        let resolved_track_id = if let Some(tid) = track_id.filter(|s| !s.trim().is_empty()) {
+            tid.to_string()
+        } else if let Some(t) = doc
+            .tracks
+            .iter()
+            .find(|t| t.clips.iter().any(|c| c.asset_id == asset_id))
+        {
+            t.id.clone()
+        } else if let Some(t) = doc.tracks.first() {
+            t.id.clone()
+        } else {
+            "v1".to_string()
+        };
+
+        let mut ops: Vec<IrOp> = Vec::new();
+        if let Some(existing_track) = doc.tracks.iter().find(|t| t.id == resolved_track_id) {
+            for c in &existing_track.clips {
+                if c.asset_id == asset_id {
+                    ops.push(IrOp::RemoveClip {
+                        clip_id: c.id.clone(),
+                    });
+                }
+            }
+        } else {
+            ops.push(IrOp::AddTrack {
+                id: resolved_track_id.clone(),
+                name: "Video 1".into(),
+                kind: aethercut_ir::TrackKind::Video,
+            });
+        }
+
+        let cut_ops = build_cut_by_transcript_ops(
+            &resolved_track_id,
+            asset_id,
+            &tr,
+            &drops,
+            pad_ms,
+            micro_punch_in,
+        );
+        let kept_segments = cut_ops.len();
+        if kept_segments == 0 {
+            anyhow::bail!("Retake-Schnitt abgebrochen: Es würde kein einziges Segment übrig bleiben.");
+        }
+        ops.extend(cut_ops);
+
+        let summary = self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!(
+                    "Auto-Retake-Schnitt für {asset_id} ({} verworfen, {} behalten)",
+                    drops.len(),
+                    kept_segments
+                ),
+                ops,
+            },
+            false,
+        )?;
+
+        Ok(serde_json::json!({
+            "track_id": resolved_track_id,
+            "dropped_count": drops.len(),
+            "kept_segments": kept_segments,
+            "summary": summary,
+        }))
     }
 
     /// Phase 2: Detect retakes on a stored transcript.
@@ -2235,7 +2684,7 @@ impl AetherEngine {
         let tr = self
             .ingest_db
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .load_transcript(asset_id)?
             .ok_or_else(|| anyhow::anyhow!("no transcript stored for '{asset_id}'"))?;
         Ok(detect_retakes(&tr, similarity_threshold))
@@ -2269,6 +2718,7 @@ impl AetherEngine {
     }
 
     /// Phase 2: Remove silences from an asset via VAD and place clean clips onto `track_id`.
+    /// Replaces existing clips of `asset_id` on `track_id` and creates `track_id` if absent.
     pub fn timeline_remove_silences(
         &self,
         track_id: &str,
@@ -2284,7 +2734,32 @@ impl AetherEngine {
         let audio = decode_audio_pcm_f32(&asset.path)?;
         let mono = stereo_to_mono(&audio.samples);
         let active = AdaptiveEnergyVad::default().detect_activity(&mono, audio.sample_rate);
-        let ops = build_remove_silences_ops(track_id, asset_id, &active, pad_ms, micro_punch_in);
+        if active.is_empty() {
+            anyhow::bail!("Keine aktive Sprache in '{asset_id}' erkannt — Clip bleibt unverändert.");
+        }
+        let mut ops: Vec<IrOp> = Vec::new();
+        if let Some(existing_track) = doc.tracks.iter().find(|t| t.id == track_id) {
+            for c in &existing_track.clips {
+                if c.asset_id == asset_id {
+                    ops.push(IrOp::RemoveClip {
+                        clip_id: c.id.clone(),
+                    });
+                }
+            }
+        } else {
+            ops.push(IrOp::AddTrack {
+                id: track_id.to_string(),
+                name: "Video 1".into(),
+                kind: aethercut_ir::TrackKind::Video,
+            });
+        }
+        ops.extend(build_remove_silences_ops(
+            track_id,
+            asset_id,
+            &active,
+            pad_ms,
+            micro_punch_in,
+        ));
         let rev = doc.revision_id;
         self.project_apply_patch(
             IrTransaction {
@@ -2308,7 +2783,7 @@ impl AetherEngine {
         let tr = self
             .ingest_db
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .load_transcript(asset_id)?
             .ok_or_else(|| anyhow::anyhow!("no transcript stored for '{asset_id}'"))?;
         let drops: std::collections::HashSet<String> = drop_segment_ids.iter().cloned().collect();
@@ -3047,4 +3522,22 @@ fn rebuild_serial_dag_edges(dag: &mut aethercut_ir::EffectDag) {
         from: prev,
         to: "output".to_string(),
     });
+}
+
+fn sanitize_id_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "asset".to_string()
+    } else {
+        cleaned
+    }
 }

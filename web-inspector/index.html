@@ -230,6 +230,7 @@
             <button class="panel-tab" data-tab="chroma">Fusion</button>
             <button class="panel-tab" data-tab="scopes">Color</button>
             <button class="panel-tab" data-tab="fairlight">Fairlight</button>
+            <button class="panel-tab" data-tab="captions">Untertitel</button>
             <button class="panel-tab" data-tab="ai">KI-Regie</button>
             <button class="panel-tab" data-tab="deliver">Deliver</button>
             <button class="panel-tab" data-tab="review">Review <span id="pin-count" class="mini-badge">0</span></button>
@@ -627,6 +628,71 @@
         </div>
 
         <!-- TAB: LIVE KI-REGIE-ASSISTENT -->
+        <!-- TAB: LIVE-TRANSKRIPTION, AUTO-UNTERTITEL (SRT/VTT + KARAOKE) & RETAKE/STILLE-SCHNITT -->
+        <div id="tab-captions" class="inspector-panel hidden">
+          <div class="insp-section">
+            <div class="insp-section-hdr">
+              <span>LIVE-TRANSKRIPTION &amp; AUTO-UNTERTITEL</span>
+              <button id="btn-cap-open-admin" class="mini-btn" title="Lokales Whisper-Modell im Admin-Center laden">Modelle</button>
+            </div>
+            <div class="cap-runtime-row">
+              <span id="cap-runtime-badge" class="cap-rt-badge warn">Prüfe STT-Engine…</span>
+            </div>
+            <div class="deliver-form">
+              <label class="t-lbl">Quell-Asset (Video / Audio)</label>
+              <select id="cap-asset-select" class="studio-select full"></select>
+              <div class="cap-inline-2">
+                <div>
+                  <label class="t-lbl">Sprache</label>
+                  <select id="cap-lang-select" class="studio-select full">
+                    <option value="de" selected>Deutsch (de)</option>
+                    <option value="en">Englisch (en)</option>
+                    <option value="fr">Französisch (fr)</option>
+                    <option value="es">Spanisch (es)</option>
+                    <option value="it">Italienisch (it)</option>
+                  </select>
+                </div>
+                <div class="cap-run-wrap">
+                  <button id="btn-cap-transcribe" class="studio-btn accent full-btn">🎙 Transkribieren</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="insp-section">
+            <div class="insp-section-hdr"><span>UNTERTITEL &amp; AUTO-SCHNITT</span></div>
+            <div class="cap-opts-grid">
+              <label class="t-lbl">Max. Wörter/Cue</label>
+              <input type="number" id="cap-max-words" class="studio-num" min="1" max="14" value="7" />
+              <label class="t-lbl">Karaoke-Farbe</label>
+              <input type="color" id="cap-karaoke-color" class="cap-color-inp" value="#F59E0B" />
+              <label class="t-lbl">Schnitt-Pad (ms)</label>
+              <input type="number" id="cap-pad-ms" class="studio-num" min="0" max="400" step="10" value="60" />
+              <label class="switch-inline" style="grid-column: span 2">
+                <input type="checkbox" id="cap-micro-punch" checked />
+                <span>Micro-Punch-In (108%) bei Jump-Cuts</span>
+              </label>
+            </div>
+            <div class="cap-btn-grid">
+              <button id="btn-cap-srt" class="studio-btn" disabled>⬇ SRT</button>
+              <button id="btn-cap-vtt" class="studio-btn" disabled>⬇ WebVTT</button>
+              <button id="btn-cap-karaoke" class="studio-btn accent" style="grid-column: span 2" disabled>✨ Karaoke-Untertitel auf Timeline</button>
+              <button id="btn-cap-cut-retakes" class="studio-btn" disabled>✂ Retakes schneiden</button>
+              <button id="btn-cap-remove-silences" class="studio-btn" disabled>🔇 Stille entfernen</button>
+            </div>
+          </div>
+
+          <div class="insp-section">
+            <div class="insp-section-hdr">
+              <span>TRANSKRIPT-EDITOR</span>
+              <button id="btn-cap-save" class="mini-btn accent" disabled>Speichern</button>
+            </div>
+            <div id="cap-stats-line" class="micro-status">0 Segmente · 0 Wörter</div>
+            <div id="cap-status-hint" class="micro-status">Klicke auf einen Zeitstempel oder ein Wort, um dorthin zu springen.</div>
+            <div id="cap-segments-list" class="cap-segments-list"></div>
+          </div>
+        </div>
+
         <div id="tab-ai" class="inspector-panel hidden">
           <div class="insp-section">
             <div class="insp-section-hdr">
