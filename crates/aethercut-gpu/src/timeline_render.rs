@@ -1,7 +1,7 @@
 //! Timeline-to-GPU frame evaluator connecting `ProjectDocument` + `DecoderPool` + `GpuCompositor`.
 
 use crate::context::GpuError;
-use crate::renderer::{CompositeLayer, GpuCompositor};
+use crate::renderer::{CompositeLayer, GpuCompositor, GpuTransitionParams};
 use crate::vfx::ColorGradeParams;
 use aethercut_io::{DecodedVideoFrame, DecoderPool, FrameIndexStore};
 use aethercut_ir::{Clip, EffectOp, ProjectDocument, Tick, TrackKind, TransitionKind};
@@ -37,6 +37,7 @@ struct PreparedLayer {
     opacity: f32,
     blend_mode: aethercut_ir::BlendMode,
     color_grade: Option<ColorGradeParams>,
+    transitions: Vec<GpuTransitionParams>,
 }
 
 /// Evaluate all visible video tracks at `tick`, invoking `fx_hook` per decoded clip frame
@@ -83,42 +84,41 @@ pub fn render_timeline_frame_with_fx(
             fx_hook(clip, &mut frame);
 
             let mut opacity = clip.transform.opacity.evaluate(local_tick).clamp(0.0, 1.0);
-            let mut pos = clip.transform.position.evaluate(local_tick);
+            let pos = clip.transform.position.evaluate(local_tick);
+            let mut transitions: Vec<GpuTransitionParams> = Vec::new();
 
-            // Evaluate Transition In (CrossDissolve / DipToColor / Wipe / Slide)
+            // Proportionally clamp transition durations so In & Out never overlap on short clips
+            let raw_in = clip
+                .transition_in
+                .as_ref()
+                .map_or(0, |t| t.duration_ticks.max(0));
+            let raw_out = clip
+                .transition_out
+                .as_ref()
+                .map_or(0, |t| t.duration_ticks.max(0));
+            let tr_sum = raw_in.saturating_add(raw_out);
+            let (eff_in, eff_out) = if tr_sum > clip.duration && tr_sum > 0 {
+                let scale = (clip.duration.max(0) as f64) / (tr_sum as f64);
+                let ei = ((raw_in as f64) * scale).floor() as Tick;
+                (ei, (clip.duration - ei).max(0))
+            } else {
+                (raw_in, raw_out)
+            };
+
+            // Evaluate Transition In (100% GPU via transitions.wgsl; CrossDissolve via opacity)
             if let Some(ref tr_in) = clip.transition_in
-                && local_tick < tr_in.duration_ticks
-                && tr_in.duration_ticks > 0
+                && eff_in > 0
+                && local_tick < eff_in
             {
-                let progress = ((local_tick as f32) / (tr_in.duration_ticks as f32)).clamp(0.0, 1.0);
-                apply_transition(
-                    &mut frame,
-                    &mut opacity,
-                    &mut pos,
-                    doc.canvas.width as f32,
-                    doc.canvas.height as f32,
-                    &tr_in.kind,
-                    progress,
-                    true,
-                );
-            }
-
-            // Evaluate Transition Out (CrossDissolve / DipToColor / Wipe / Slide)
-            if let Some(ref tr_out) = clip.transition_out {
+                let progress = ((local_tick as f32) / (eff_in as f32)).clamp(0.0, 1.0);
+                enqueue_transition(&tr_in.kind, progress, true, &mut opacity, &mut transitions);
+            } else if let Some(ref tr_out) = clip.transition_out
+                && eff_out > 0
+            {
                 let remaining = clip.duration - local_tick;
-                if remaining < tr_out.duration_ticks && tr_out.duration_ticks > 0 {
-                    let progress =
-                        ((remaining as f32) / (tr_out.duration_ticks as f32)).clamp(0.0, 1.0);
-                    apply_transition(
-                        &mut frame,
-                        &mut opacity,
-                        &mut pos,
-                        doc.canvas.width as f32,
-                        doc.canvas.height as f32,
-                        &tr_out.kind,
-                        progress,
-                        false,
-                    );
+                if remaining < eff_out {
+                    let progress = ((remaining as f32) / (eff_out as f32)).clamp(0.0, 1.0);
+                    enqueue_transition(&tr_out.kind, progress, false, &mut opacity, &mut transitions);
                 }
             }
 
@@ -139,6 +139,7 @@ pub fn render_timeline_frame_with_fx(
                 opacity,
                 blend_mode: clip.blend_mode,
                 color_grade,
+                transitions,
             });
         }
     }
@@ -157,81 +158,139 @@ pub fn render_timeline_frame_with_fx(
             opacity: item.opacity,
             blend_mode: item.blend_mode,
             color_grade: item.color_grade.clone(),
+            transitions: &item.transitions,
         })
         .collect();
 
     compositor.render_layers(doc.canvas.width, doc.canvas.height, &layers)
 }
 
-/// Apply `CrossDissolve`, `DipToColor { rgba }`, `Wipe { angle_deg }`, or `Slide { direction }`
-/// to a decoded RGBA8 clip frame + transform state.
-#[allow(clippy::too_many_arguments)]
-fn apply_transition(
-    frame: &mut DecodedVideoFrame,
-    opacity: &mut f32,
-    pos: &mut [f32; 2],
-    canvas_w: f32,
-    canvas_h: f32,
+fn direction_vec(dir: &str) -> [f32; 2] {
+    match dir.trim().to_ascii_lowercase().as_str() {
+        "right" => [-1.0, 0.0],
+        "up" => [0.0, 1.0],
+        "down" => [0.0, -1.0],
+        _ => [1.0, 0.0], // "left"
+    }
+}
+
+/// Map an IR `TransitionKind` into zero-cost opacity (`CrossDissolve`) or a WGSL GPU pass.
+pub fn transition_to_gpu_params(
     kind: &TransitionKind,
     progress: f32,
     is_in: bool,
-) {
-    let p = progress.clamp(0.0, 1.0);
+) -> Option<GpuTransitionParams> {
+    let p = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let fin_clamp = |v: f32, def: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { def };
     match kind {
-        TransitionKind::CrossDissolve => {
-            *opacity *= p;
-        }
-        TransitionKind::DipToColor { rgba } => {
-            // Blend clip pixels from target dip color (p = 0) into source image (p = 1)
-            let cr = (rgba[0].clamp(0.0, 1.0) * 255.0).round();
-            let cg = (rgba[1].clamp(0.0, 1.0) * 255.0).round();
-            let cb = (rgba[2].clamp(0.0, 1.0) * 255.0).round();
-            let ca = (rgba[3].clamp(0.0, 1.0) * 255.0).round();
-            let inv = 1.0 - p;
-            for px in frame.rgba.as_chunks_mut::<4>().0 {
-                px[0] = (px[0] as f32 * p + cr * inv).clamp(0.0, 255.0) as u8;
-                px[1] = (px[1] as f32 * p + cg * inv).clamp(0.0, 255.0) as u8;
-                px[2] = (px[2] as f32 * p + cb * inv).clamp(0.0, 255.0) as u8;
-                px[3] = (px[3] as f32 * p + ca * inv).clamp(0.0, 255.0) as u8;
-            }
-        }
+        TransitionKind::CrossDissolve => None,
+        TransitionKind::DipToColor { rgba } => Some(GpuTransitionParams {
+            mode: 1,
+            progress: p,
+            is_in,
+            params: [0.0; 4],
+            dip_rgba: [
+                fin_clamp(rgba[0], 0.0),
+                fin_clamp(rgba[1], 0.0),
+                fin_clamp(rgba[2], 0.0),
+                fin_clamp(rgba[3], 1.0),
+            ],
+        }),
         TransitionKind::Wipe { angle_deg } => {
-            let w = frame.width as usize;
-            let h = frame.height as usize;
-            if w == 0 || h == 0 || frame.rgba.len() < w * h * 4 {
-                return;
-            }
-            let rad = angle_deg.to_radians();
-            let dx = rad.cos();
-            let dy = rad.sin();
-            let min_proj = dx.min(0.0) + dy.min(0.0);
-            let max_proj = dx.max(0.0) + dy.max(0.0);
-            let span = (max_proj - min_proj).max(1e-5);
-            let feather = 0.02f32;
-            let inv_w = 1.0 / (w as f32);
-            let inv_h = 1.0 / (h as f32);
-            for y in 0..h {
-                let ny = (y as f32 + 0.5) * inv_h;
-                let row_off = y * w * 4;
-                for x in 0..w {
-                    let nx = (x as f32 + 0.5) * inv_w;
-                    let proj = (nx * dx + ny * dy - min_proj) / span;
-                    let mask = ((p - proj) / feather + 0.5).clamp(0.0, 1.0);
-                    let a_idx = row_off + x * 4 + 3;
-                    frame.rgba[a_idx] = ((frame.rgba[a_idx] as f32) * mask).round() as u8;
-                }
-            }
+            let rad = if angle_deg.is_finite() {
+                angle_deg.to_radians()
+            } else {
+                0.0
+            };
+            Some(GpuTransitionParams {
+                mode: 2,
+                progress: p,
+                is_in,
+                params: [rad.cos(), rad.sin(), 0.025, 0.0],
+                dip_rgba: [0.0; 4],
+            })
         }
         TransitionKind::Slide { direction } => {
-            let ease = 1.0 - (1.0 - p) * (1.0 - p);
-            let remaining = 1.0 - ease;
-            let sign = if is_in { -1.0 } else { 1.0 };
-            match direction.to_ascii_lowercase().as_str() {
-                "right" => pos[0] -= sign * canvas_w * remaining,
-                "up" => pos[1] += sign * canvas_h * remaining,
-                "down" => pos[1] -= sign * canvas_h * remaining,
-                _ => pos[0] += sign * canvas_w * remaining,
-            }
+            let d = direction_vec(direction);
+            Some(GpuTransitionParams {
+                mode: 3,
+                progress: p,
+                is_in,
+                params: [d[0], d[1], 0.0, 0.0],
+                dip_rgba: [0.0; 4],
+            })
         }
+        TransitionKind::Zoom {
+            scale_factor,
+            blur_strength,
+        } => {
+            let sf = if scale_factor.is_finite() {
+                scale_factor.clamp(0.25, 4.0)
+            } else {
+                1.85
+            };
+            let bs = if blur_strength.is_finite() {
+                blur_strength.clamp(0.0, 1.0)
+            } else {
+                0.45
+            };
+            Some(GpuTransitionParams {
+                mode: 4,
+                progress: p,
+                is_in,
+                params: [sf, bs, 0.0, 0.0],
+                dip_rgba: [0.0; 4],
+            })
+        }
+        TransitionKind::WhipPan {
+            direction,
+            blur_strength,
+        } => {
+            let d = direction_vec(direction);
+            let bs = if blur_strength.is_finite() {
+                blur_strength.clamp(0.0, 1.0)
+            } else {
+                0.65
+            };
+            Some(GpuTransitionParams {
+                mode: 5,
+                progress: p,
+                is_in,
+                params: [d[0], d[1], bs, 0.0],
+                dip_rgba: [0.0; 4],
+            })
+        }
+        TransitionKind::LumaMatte { softness, invert } => {
+            let soft = if softness.is_finite() {
+                softness.clamp(0.02, 0.5)
+            } else {
+                0.18
+            };
+            Some(GpuTransitionParams {
+                mode: 6,
+                progress: p,
+                is_in,
+                params: [soft, if *invert { 1.0 } else { 0.0 }, 0.0, 0.0],
+                dip_rgba: [0.0; 4],
+            })
+        }
+    }
+}
+
+fn enqueue_transition(
+    kind: &TransitionKind,
+    progress: f32,
+    is_in: bool,
+    opacity: &mut f32,
+    out: &mut Vec<GpuTransitionParams>,
+) {
+    if matches!(kind, TransitionKind::CrossDissolve) {
+        *opacity *= progress.clamp(0.0, 1.0);
+    } else if let Some(gpu_tr) = transition_to_gpu_params(kind, progress, is_in) {
+        out.push(gpu_tr);
     }
 }

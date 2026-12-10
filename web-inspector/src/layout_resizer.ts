@@ -694,6 +694,21 @@ export interface InlineTransitionCallbacks {
   isBladeMode: () => boolean;
 }
 
+const TRANSITION_CYCLE = [
+  "cross_dissolve",
+  "dip_to_color",
+  "wipe",
+  "slide",
+  "zoom",
+  "whip_pan",
+  "luma_matte",
+] as const;
+
+function nextTransitionKind(current: string): string {
+  const idx = TRANSITION_CYCLE.indexOf(current.toLowerCase() as (typeof TRANSITION_CYCLE)[number]);
+  return TRANSITION_CYCLE[(idx + 1) % TRANSITION_CYCLE.length];
+}
+
 function transitionKindLabel(kind: string): string {
   switch (kind.toLowerCase()) {
     case "dip_to_color":
@@ -701,6 +716,14 @@ function transitionKindLabel(kind: string): string {
       return "Dip to Black";
     case "wipe":
       return "Wipe";
+    case "slide":
+      return "Slide";
+    case "zoom":
+      return "Zoom Blur";
+    case "whip_pan":
+      return "Whip Pan";
+    case "luma_matte":
+      return "Luma Matte";
     default:
       return "Cross Dissolve";
   }
@@ -714,7 +737,7 @@ function transitionKindLabel(kind: string): string {
  *   - Drag the yellow diagonal ramp OR top corner handle horizontally: resizes transition duration live (ms)
  *   - Drag from 0 ms inward: creates a CrossDissolve transition immediately
  *   - Drag back to < 40 ms (or right-click): removes the transition cleanly
- *   - Double-click ramp or handle: toggles CrossDissolve <-> DipToColor (or adds 500 ms if none)
+ *   - Double-click ramp or handle: cycles through all 7 GPU transition kinds (or adds 500 ms if none)
  *   - Hold Shift while dragging: snaps to 100 ms steps
  */
 export function attachClipTransitionRamps(
@@ -939,7 +962,7 @@ export function attachClipTransitionRamps(
           inMs = Math.min(500, Math.max(50, Math.floor(Math.min(durMs * 0.45, durMs - outMs))));
           inKind = "cross_dissolve";
         } else {
-          inKind = inKind === "dip_to_color" ? "cross_dissolve" : "dip_to_color";
+          inKind = nextTransitionKind(inKind);
         }
         renderRamps();
         void commitTransition(true, inMs, inKind);
@@ -948,7 +971,7 @@ export function attachClipTransitionRamps(
           outMs = Math.min(500, Math.max(50, Math.floor(Math.min(durMs * 0.45, durMs - inMs))));
           outKind = "cross_dissolve";
         } else {
-          outKind = outKind === "dip_to_color" ? "cross_dissolve" : "dip_to_color";
+          outKind = nextTransitionKind(outKind);
         }
         renderRamps();
         void commitTransition(false, outMs, outKind);

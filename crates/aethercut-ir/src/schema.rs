@@ -345,9 +345,49 @@ impl Default for ClipAudioSpec {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TransitionKind {
     CrossDissolve,
-    DipToColor { rgba: [f32; 4] },
-    Wipe { angle_deg: f32 },
-    Slide { direction: String },
+    DipToColor {
+        rgba: [f32; 4],
+    },
+    Wipe {
+        angle_deg: f32,
+    },
+    Slide {
+        direction: String,
+    },
+    Zoom {
+        #[serde(default = "default_zoom_scale")]
+        scale_factor: f32,
+        #[serde(default = "default_zoom_blur")]
+        blur_strength: f32,
+    },
+    WhipPan {
+        #[serde(default = "default_whip_dir")]
+        direction: String,
+        #[serde(default = "default_whip_blur")]
+        blur_strength: f32,
+    },
+    LumaMatte {
+        #[serde(default = "default_luma_softness")]
+        softness: f32,
+        #[serde(default)]
+        invert: bool,
+    },
+}
+
+fn default_zoom_scale() -> f32 {
+    1.85
+}
+fn default_zoom_blur() -> f32 {
+    0.45
+}
+fn default_whip_dir() -> String {
+    "left".into()
+}
+fn default_whip_blur() -> f32 {
+    0.65
+}
+fn default_luma_softness() -> f32 {
+    0.18
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

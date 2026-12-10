@@ -2390,16 +2390,72 @@ struct ClipPropertiesBody {
     audio: Option<ClipAudioInput>,
 }
 
-fn parse_transition_input(tr: TransitionInput) -> Option<TransitionSpec> {
-    let kind_l = tr.kind.to_lowercase();
+fn parse_transition_input(
+    tr: TransitionInput,
+    existing: Option<&TransitionSpec>,
+) -> Option<TransitionSpec> {
+    let kind_l = tr.kind.trim().to_ascii_lowercase();
     if kind_l == "none" || tr.duration_ms <= 0 {
         return None;
     }
+    let existing_kind = existing.map(|e| &e.kind);
     let k = match kind_l.as_str() {
-        "dip_to_color" | "dip_to_black" => TransitionKind::DipToColor {
-            rgba: [0.0, 0.0, 0.0, 1.0],
+        "dip_to_color" | "dip_to_black" => match existing_kind {
+            Some(TransitionKind::DipToColor { rgba }) => TransitionKind::DipToColor { rgba: *rgba },
+            _ => TransitionKind::DipToColor {
+                rgba: [0.0, 0.0, 0.0, 1.0],
+            },
         },
-        "wipe" => TransitionKind::Wipe { angle_deg: 0.0 },
+        "wipe" => match existing_kind {
+            Some(TransitionKind::Wipe { angle_deg }) => TransitionKind::Wipe {
+                angle_deg: *angle_deg,
+            },
+            _ => TransitionKind::Wipe { angle_deg: 0.0 },
+        },
+        "slide" => match existing_kind {
+            Some(TransitionKind::Slide { direction }) => TransitionKind::Slide {
+                direction: direction.clone(),
+            },
+            _ => TransitionKind::Slide {
+                direction: "left".into(),
+            },
+        },
+        "zoom" | "zoom_blur" => match existing_kind {
+            Some(TransitionKind::Zoom {
+                scale_factor,
+                blur_strength,
+            }) => TransitionKind::Zoom {
+                scale_factor: *scale_factor,
+                blur_strength: *blur_strength,
+            },
+            _ => TransitionKind::Zoom {
+                scale_factor: 1.85,
+                blur_strength: 0.45,
+            },
+        },
+        "whip_pan" | "whippan" => match existing_kind {
+            Some(TransitionKind::WhipPan {
+                direction,
+                blur_strength,
+            }) => TransitionKind::WhipPan {
+                direction: direction.clone(),
+                blur_strength: *blur_strength,
+            },
+            _ => TransitionKind::WhipPan {
+                direction: "left".into(),
+                blur_strength: 0.65,
+            },
+        },
+        "luma_matte" | "lumamatte" => match existing_kind {
+            Some(TransitionKind::LumaMatte { softness, invert }) => TransitionKind::LumaMatte {
+                softness: *softness,
+                invert: *invert,
+            },
+            _ => TransitionKind::LumaMatte {
+                softness: 0.18,
+                invert: false,
+            },
+        },
         _ => TransitionKind::CrossDissolve,
     };
     Some(TransitionSpec {
@@ -2434,16 +2490,21 @@ async fn api_clip_properties(
         "soft_light" => BlendMode::SoftLight,
         _ => BlendMode::Normal,
     });
-    let tr_in = body.transition_in.map(parse_transition_input);
-    let tr_out = body.transition_out.map(parse_transition_input);
+    let doc_snap = st.engine.project_snapshot();
+    let existing_clip = doc_snap
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips.iter())
+        .find(|c| c.id == body.clip_id);
+    let tr_in = body
+        .transition_in
+        .map(|tr| parse_transition_input(tr, existing_clip.and_then(|c| c.transition_in.as_ref())));
+    let tr_out = body
+        .transition_out
+        .map(|tr| parse_transition_input(tr, existing_clip.and_then(|c| c.transition_out.as_ref())));
 
     let audio_spec = if let Some(a) = body.audio {
-        let doc = st.engine.project_snapshot();
-        let existing = doc
-            .tracks
-            .iter()
-            .flat_map(|t| t.clips.iter())
-            .find(|c| c.id == body.clip_id)
+        let existing = existing_clip
             .map(|c| c.audio.clone())
             .unwrap_or_else(ClipAudioSpec::default);
         let mut next = existing;

@@ -1,7 +1,7 @@
 # AetherCut — Projekt-Übergabe (Session Handoff)
 
-**Stand:** 2026-12-09 · **Repository:** `D:\A_AI_Experi\antigravity\Aethercut` · **Branch:** `master`  
-**Status:** Alle 4 Must-Have-Phasen (**M0–M14 + Gates 1–4**), Live-8-Pass-GPU-Chroma-Keying + Live-GPU-Color-Grading (`color_grade.wgsl`) im Timeline-Renderer, 1080p30-Demo-Renderer (`aethercut demo`), **Release-Build** (`target/release/aethercut.exe`) und das gehärtete **DaVinci Resolve Studio Pro-NLE Web-UI v5.5 + Admin Center** (inkl. scroll-stabiler Timeline, direkt ziehbarer Transitionrampen an Video-/Grafik-Clips, adaptiver Timecode-Ruler-Labels, XSS-Schutz, Firefox-Scrollbars, atomarem Track-Solo & `scale_xy`-Undo, BT.709-Export-Matrix, echter Wipe/Slide/DipToColor/SoftLight-Implementierung, Streaming-MP4-Download sowie zentraler Qualitäts-Gate `scripts/check-all.ps1` mit `[workspace.lints]`, `rustfmt.toml`, striktem TypeScript & `@biomejs/biome`) sind fertig, verifiziert (**52/52 Tests grün, 0 Clippy-Warnings, 0 Biome-Errors, LGPL PASS**) und sauber committet.
+**Stand:** 2026-12-10 · **Repository:** `D:\A_AI_Experi\antigravity\Aethercut` · **Branch:** `master`  
+**Status:** Alle 4 Must-Have-Phasen (**M0–M14 + Gates 1–4**), das vollständige **DaVinci Resolve Studio Pro-NLE Web-UI v5.8 + Admin Center** inkl. **1-Klick-Modell-Downloader** (SHA-256 + Fortschritt + Zip-Slip-Schutz), **Live-Transkription / Karaoke-Untertitel / Retake- & Stille-Auto-Schnitt**, **Deliver-Presets (inkl. 9:16 Reels/Shorts Smart-Reframe) & Sidecar-SRT/VTT/Kapitel-Export**, **Multi-Cam Auto-Sync UI (GCC-PHAT + RANSAC + Drift-ppm)** sowie **100% WGSL-GPU-Übergängen (`transitions.wgsl`: Zoom Blur, Whip Pan, Luma Matte, Wipe, Slide, DipToColor)** sind fertig, jeweils unabhängig senior-reviewed, getestet (**56/56 Tests grün, 0 Clippy-Warnings, 0 Biome-Errors, LGPL PASS**) und sauber committet.
 
 ---
 
@@ -47,7 +47,10 @@
 | `ad2c04f` | **Projekt-Manager v5.2 (Recent 3+, Pin, Duplizieren, Backup)** | Persistenter Verlauf (`aethercut.recent.json`, Letzte 3+ Projekte + Favoriten-Pin), Duplizieren, Umbenennen, Löschen, Explorer-Reveal & portables Backup-Archiv (`/api/project/duplicate`, `/rename`, `/pin`, `/remove_recent`, `/delete_file`, `/reveal`, `/archive`, `/browse_open`, `/browse_save`) (**50/50 Tests grün**) |
 | `7441616` | **Studio Datei-Explorer v5.3 (Firefox-Explorer & Desktop-Guard)** | Integrierter **Studio Datei-Explorer** (`#fs-explorer-modal`, `GET /api/fs/list`, `POST /api/fs/mkdir`) mit Laufwerken (`C:\`/`D:\`), Schnellzugriff, Live-Projektmetadaten, Ordner-Erstellung & Pfad-Kopieren direkt in Firefox; Win32-Desktop-Erkennung (`is_interactive_desktop()`) + `NATIVE_DIALOG_BUSY`-Guard verhindert hängende unsichtbare WinForms-Dialoge auf isolierten Hintergrund-Desktops (`exebox-*`) und schaltet `/api/project/reveal` automatisch auf den Studio Datei-Explorer um (**51/51 Tests grün**) |
 | `775c4c6` | **Studio UI v5.4 (Scroll-Erhalt & Draggable Transitionramps)** | `renderTimeline()` nutzt atomare `DocumentFragment`/`replaceChildren()`-Updates inkl. `scrollTop`/`scrollLeft`-Erhalt (0 px Sprung bei Volume-Keyframes); neue interaktive `attachClipTransitionRamps` direkt auf Video-/Grafik-Clips (Rampen- & Eck-Handle-Drag, Live-HUD, Rechtsklick-Entfernen, Doppelklick-Typwechsel) |
-| `HEAD` | **Full-Stack Audit Hardening & Linting Suite v5.5 (Paket B #1–#27)** | XSS-Escaping in allen UI-Renderern, `curl --config -` Newline-/URL-Scheme-Härtung, eindeutige `RippleDelete`-IDs, Zero-Panic-Guards (`Animatable`, `FrameRate`, `CubeLut3D`, KLT, Prescan, PII) & 139× Mutex-Poisoning-Schutz, LGPL-Substring-Fix, echte BT.709 `sws_setColorspaceDetails`-Matrix, echte `Wipe`/`Slide`/`DipToColor`/`SoftLight`/`clip.speed`-Unterstützung, Audio-Fade-Out & J-Cut-Keyframe-Fix + A/V-Ripple-Sync, Export-`catch_unwind` + `ServeFile`-MP4-Streaming + Streaming-SHA256, `URL.revokeObjectURL` + Projektwechsel-Cache-Reset, adaptiver Timecode-Ruler (0 Überlappung), `try/catch` in Async-Handlern, Zero-Copy-Seek-Decoder + `LoadOp::Clear`, Modal-Shortcut-Guards, `pointercancel`-Cleanup, atomares `POST /api/track/solo` & `scale_xy`-Undo, Firefox-Scrollbars, **0 Clippy-Warnings (`-D warnings`)** inkl. `Box<Clip>` & `[workspace.lints]` + `rustfmt.toml`, striktes `tsconfig.json`, `@biomejs/biome` (TS+CSS) & `scripts/check-all.ps1` (**52/52 Tests grün**) |
+| `79df62d` | **Full-Stack Audit Hardening & Linting Suite v5.5 (Paket B #1–#27)** | XSS-Escaping in allen UI-Renderern, `curl --config -` Newline-/URL-Scheme-Härtung, eindeutige `RippleDelete`-IDs, Zero-Panic-Guards (`Animatable`, `FrameRate`, `CubeLut3D`, KLT, Prescan, PII) & 139× Mutex-Poisoning-Schutz, LGPL-Substring-Fix, echte BT.709 `sws_setColorspaceDetails`-Matrix, echte `Wipe`/`Slide`/`DipToColor`/`SoftLight`/`clip.speed`-Unterstützung, Audio-Fade-Out & J-Cut-Keyframe-Fix + A/V-Ripple-Sync, Export-`catch_unwind` + `ServeFile`-MP4-Streaming + Streaming-SHA256, `URL.revokeObjectURL` + Projektwechsel-Cache-Reset, adaptiver Timecode-Ruler (0 Überlappung), `try/catch` in Async-Handlern, Zero-Copy-Seek-Decoder + `LoadOp::Clear`, Modal-Shortcut-Guards, `pointercancel`-Cleanup, atomares `POST /api/track/solo` & `scale_xy`-Undo, Firefox-Scrollbars, **0 Clippy-Warnings (`-D warnings`)** inkl. `Box<Clip>` & `[workspace.lints]` + `rustfmt.toml`, striktes `tsconfig.json`, `@biomejs/biome` (TS+CSS) & `scripts/check-all.ps1` (**52/52 Tests grün**) |
+| `020281b` | **Model Downloader & Live Captions v5.6** | 1-Klick-Modell-Downloader im Admin-Center (`model_downloader.rs`, Live-Fortschritt, Abbruch, Streaming-SHA-256, strikte Offline-/Loopback-/Lizenz- & Zip-Slip-Guards) + `Untertitel`-Tab (`captions.ts`, Live-Transkription, SRT/WebVTT, native Karaoke-Wort-Spur, Retake- & Stille-Auto-Schnitt); 11 unabhängige Review-Findings behoben (**55/55 Tests grün**) |
+| `460854c` | **Deliver Presets, Sidecars & Multi-Cam Sync v5.7** | Deliver-Presets (YouTube 1080p/4K, **9:16 Reels/Shorts**, 1:1, 720p) mit uniformem Canvas-Reframing (`cover`/`fit`/`stretch` inkl. Untertitel-Schutz), direkter SRT/WebVTT/Kapitel-Sidecar-Export & `Sync`-Tab (`deliver_sync.ts`, VAD + GCC-PHAT + RANSAC inkl. `drift_ppm`); 8 unabhängige Review-Findings behoben (**56/56 Tests grün**) |
+| `HEAD` | **WGSL GPU Transitions v5.8** | Dedizierter WGSL-Compute-Shader `shaders/vfx/transitions.wgsl` (`Zoom` Radial-Blur, `WhipPan` Directional-Blur, `LumaMatte`, `Wipe`, `Slide`, `DipToColor`) direkt in `GpuCompositor` (`Rgba16Float` Linear Rec.709), IR `TransitionKind`-Erweiterung, KI-Regie-Integration, Inspector- & Rampen-Zyklus; 6 unabhängige Review-Findings behoben (**56/56 Tests grün**) |
 
 ---
 
@@ -78,15 +81,12 @@
 
 ---
 
-## 5. Sinnvolle nächste Schritte für die neue Session (Backlog)
-Je nach Benutzerziel kann die neue Session direkt hier ansetzen:
-1. **1-Klick-Modell-Downloader & Lokale Whisper/VAD/DeepFilterNet-Ausführung:**
-   - Direkter **1-Klick-Downloader** mit SHA-256-Prüfung & Fortschrittsbalken im Admin-Center für kommerziell lizenzsaubere lokale Modelle (`whisper-large-v3-turbo-q5_0` MIT mit `--features whisper`, `silero_vad.onnx`, `DeepFilterNet 3`, `chrome-headless-shell` nach `third_party/chromium/`).
-   - Live-Transkriptions- & Auto-Untertitel-Workflow direkt im Web-Inspector (SRT/WebVTT + Karaoke-Wort-Untertitel + Retake-/Stille-Auto-Schnitt per Klick).
-2. **Erweiterte WGSL-GPU-Übergänge (Wipe, Slide, Zoom):**
-   - Echte WGSL-Wipe-/Slide-/Zoom-Übergangs-Shader direkt im `GpuCompositor` (ergänzend zu CrossDissolve & DipToColor).
-3. **Praxis-Produktionen & Export-Presets:**
-   - Weitere reale Video-Projekte (z. B. 9:16 Reels/Shorts, Multi-Cam-Sync-Projekte, SRT/Kapitel-Export direkt aus der Deliver-Page).
+## 5. Status des Backlogs
+Alle 3 bisherigen Backlog-Punkte (1-Klick-Modell-Downloader & Live-Untertitel/Karaoke, Deliver-Presets/Sidecars/Multi-Cam-Sync-UI, WGSL-GPU-Übergänge `Zoom`/`WhipPan`/`LumaMatte`/`Wipe`/`Slide`/`DipToColor`) sind vollständig umgesetzt, unabhängig reviewt und getestet.
+
+Nächste optionale Ausbaustufen (Phase 5 / Scale):
+1. **Release-Binary neu bauen** (`cargo build --release --bin aethercut`) für produktive Praxis-Produktionen.
+2. **Phase-5-Optionen:** OTIO-Import/Export, OpenColorIO v2 / ACES, oder neue reale Praxis-Videoproduktionen.
 
 ---
 

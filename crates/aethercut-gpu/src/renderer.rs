@@ -10,6 +10,7 @@ use std::time::Instant;
 pub const WGSL_RGBA_TO_LINEAR: &str = include_str!("../../../shaders/core/rgba_to_linear.wgsl");
 pub const WGSL_TRANSFORM_BLEND: &str = include_str!("../../../shaders/core/transform_blend.wgsl");
 pub const WGSL_LINEAR_TO_SRGB: &str = include_str!("../../../shaders/core/linear_to_srgb_rgba8.wgsl");
+pub const WGSL_TRANSITIONS: &str = include_str!("../../../shaders/vfx/transitions.wgsl");
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -44,6 +45,29 @@ struct GradeUniforms {
     gain: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct TransitionUniforms {
+    mode: u32,
+    progress: f32,
+    is_in: u32,
+    _pad0: u32,
+    params: [f32; 4],
+    dip_rgba: [f32; 4],
+}
+
+/// GPU transition pass executed directly in Linear Rec.709 `Rgba16Float` via `transitions.wgsl`.
+#[derive(Debug, Clone, Copy)]
+pub struct GpuTransitionParams {
+    /// `1=DipToColor`, `2=Wipe`, `3=Slide`, `4=Zoom`, `5=WhipPan`, `6=LumaMatte`
+    pub mode: u32,
+    /// `0.0` = fully hidden/dipped, `1.0` = fully visible (identity pass-through)
+    pub progress: f32,
+    pub is_in: bool,
+    pub params: [f32; 4],
+    pub dip_rgba: [f32; 4],
+}
+
 /// One compositing layer ready for GPU upload and Linear Premultiplied blending.
 pub struct CompositeLayer<'a> {
     pub width: u32,
@@ -57,6 +81,7 @@ pub struct CompositeLayer<'a> {
     pub opacity: f32,
     pub blend_mode: BlendMode,
     pub color_grade: Option<ColorGradeParams>,
+    pub transitions: &'a [GpuTransitionParams],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +98,7 @@ pub struct GpuCompositor {
     pub ctx: GpuContext,
     pipe_to_linear: wgpu::ComputePipeline,
     pipe_color_grade: wgpu::ComputePipeline,
+    pipe_transition: wgpu::ComputePipeline,
     pipe_blend: wgpu::ComputePipeline,
     pipe_to_srgb: wgpu::ComputePipeline,
     sampler: wgpu::Sampler,
@@ -97,6 +123,7 @@ impl GpuCompositor {
 
         let pipe_to_linear = make_pipe("rgba_to_linear", WGSL_RGBA_TO_LINEAR);
         let pipe_color_grade = make_pipe("color_grade", WGSL_COLOR_GRADE);
+        let pipe_transition = make_pipe("transitions", WGSL_TRANSITIONS);
         let pipe_blend = make_pipe("transform_blend", WGSL_TRANSFORM_BLEND);
         let pipe_to_srgb = make_pipe("linear_to_srgb", WGSL_LINEAR_TO_SRGB);
 
@@ -113,6 +140,7 @@ impl GpuCompositor {
             ctx,
             pipe_to_linear,
             pipe_color_grade,
+            pipe_transition,
             pipe_blend,
             pipe_to_srgb,
             sampler,
@@ -129,10 +157,27 @@ impl GpuCompositor {
     ) -> Result<Vec<u8>, GpuError> {
         self.ctx.arbiter.set_phase(GpuPhase::RenderExport);
 
-        // Estimate temporary VRAM for 2 ping-pong Rgba16Float canvases + output Rgba8
-        let canvas_f16_bytes = (width as u64) * (height as u64) * 8;
-        let out_u8_bytes = (width as u64) * (height as u64) * 4;
-        let reserve_bytes = canvas_f16_bytes * 2 + out_u8_bytes;
+        // Estimate temporary VRAM for 2 ping-pong Rgba16Float canvases + output Rgba8 + active transition scratch
+        let canvas_f16_bytes = (width as u64).saturating_mul(height as u64).saturating_mul(8);
+        let out_u8_bytes = (width as u64).saturating_mul(height as u64).saturating_mul(4);
+        let transition_scratch_bytes: u64 = layers
+            .iter()
+            .map(|l| {
+                let active_tr = l
+                    .transitions
+                    .iter()
+                    .filter(|t| t.mode != 0 && t.progress.is_finite() && t.progress < 0.9999)
+                    .count() as u64;
+                (l.width as u64)
+                    .saturating_mul(l.height as u64)
+                    .saturating_mul(8)
+                    .saturating_mul(active_tr)
+            })
+            .fold(0u64, u64::saturating_add);
+        let reserve_bytes = canvas_f16_bytes
+            .saturating_mul(2)
+            .saturating_add(out_u8_bytes)
+            .saturating_add(transition_scratch_bytes);
         self.ctx.arbiter.try_reserve(reserve_bytes)?;
 
         let result = self.render_layers_inner(width, height, layers);
@@ -286,7 +331,7 @@ impl GpuCompositor {
             }
 
             // Optional Pass 1.5: Primary Color Grading in Linear Rec.709 (Lift/Gamma/Gain/Exposure/Temp/Tint)
-            let blend_src_view = if let Some(ref grade) = layer.color_grade {
+            let mut blend_src_view = if let Some(ref grade) = layer.color_grade {
                 let graded_lin = dev.create_texture(&wgpu::TextureDescriptor {
                     label: Some("layer_graded_lin_f16"),
                     size: wgpu::Extent3d {
@@ -357,6 +402,84 @@ impl GpuCompositor {
             } else {
                 src_lin_view
             };
+
+            // Optional Pass 1.75: WGSL GPU Transitions (DipToColor / Wipe / Slide / Zoom / WhipPan / LumaMatte)
+            for tr in layer.transitions {
+                let safe_progress = if tr.progress.is_finite() {
+                    tr.progress.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if tr.mode == 0 || safe_progress >= 0.9999 {
+                    continue;
+                }
+                let tr_lin = dev.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("layer_transition_lin_f16"),
+                    size: wgpu::Extent3d {
+                        width: layer.width,
+                        height: layer.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::STORAGE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let tr_view = tr_lin.create_view(&Default::default());
+                let t_uni = TransitionUniforms {
+                    mode: tr.mode,
+                    progress: safe_progress,
+                    is_in: u32::from(tr.is_in),
+                    _pad0: 0,
+                    params: tr.params,
+                    dip_rgba: tr.dip_rgba,
+                };
+                let t_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("transition_uniform_buf"),
+                    size: std::mem::size_of::<TransitionUniforms>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                queue.write_buffer(&t_buf, 0, bytemuck::bytes_of(&t_uni));
+                let bg_tr = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bg_transition"),
+                    layout: &self.pipe_transition.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&blend_src_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&tr_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: t_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+                {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("pass_transition"),
+                        timestamp_writes: None,
+                    });
+                    cpass.set_pipeline(&self.pipe_transition);
+                    cpass.set_bind_group(0, &bg_tr, &[]);
+                    cpass.dispatch_workgroups(layer.width.div_ceil(16), layer.height.div_ceil(16), 1);
+                }
+                _keep_alive_textures.push(tr_lin);
+                _keep_alive_buffers.push(t_buf);
+                blend_src_view = tr_view;
+            }
 
             // Pass 2: Transform + Crop + Linear Premultiplied Blend over canvas_a -> canvas_b
             let rad = layer.rotation_deg.to_radians();
@@ -556,6 +679,7 @@ impl GpuCompositor {
                 opacity: 1.0,
                 blend_mode: BlendMode::Normal,
                 color_grade: None,
+                transitions: &[],
             },
             CompositeLayer {
                 width: w,
@@ -569,6 +693,7 @@ impl GpuCompositor {
                 opacity: 0.85,
                 blend_mode: BlendMode::Normal,
                 color_grade: None,
+                transitions: &[],
             },
         ];
 
@@ -733,6 +858,7 @@ mod tests {
             ("rgba_to_linear", WGSL_RGBA_TO_LINEAR),
             ("transform_blend", WGSL_TRANSFORM_BLEND),
             ("linear_to_srgb", WGSL_LINEAR_TO_SRGB),
+            ("transitions", WGSL_TRANSITIONS),
         ] {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}: {}", e.emit_to_string(src)));
@@ -774,6 +900,7 @@ mod tests {
                     opacity: 1.0,
                     blend_mode: BlendMode::Normal,
                     color_grade: None,
+                    transitions: &[],
                 }],
             )
             .unwrap();
@@ -801,10 +928,146 @@ mod tests {
                     opacity: 1.0,
                     blend_mode: BlendMode::Normal,
                     color_grade: Some(warm_grade),
+                    transitions: &[],
                 }],
             )
             .unwrap();
         assert!(graded[0] > graded[1] && graded[1] > graded[2], "warm grade did not shift R > G > B: {:?}", &graded[0..4]);
+
+        // Verify ALL 6 WGSL GPU transitions (DipToColor, Wipe, Slide, Zoom, WhipPan, LumaMatte)
+        let mut grad_img = vec![0u8; 64 * 64 * 4];
+        for y in 0..64usize {
+            for x in 0..64usize {
+                let off = (y * 64 + x) * 4;
+                // Left half dark (40), right half bright (240) to test Wipe, Slide, Zoom, WhipPan & LumaMatte
+                let v = if x < 32 { 40u8 } else { 240u8 };
+                grad_img[off] = v;
+                grad_img[off + 1] = v;
+                grad_img[off + 2] = v;
+                grad_img[off + 3] = 255;
+            }
+        }
+        let render_tr = |tr: GpuTransitionParams| -> Vec<u8> {
+            comp.render_layers(
+                64,
+                64,
+                &[CompositeLayer {
+                    width: 64,
+                    height: 64,
+                    rgba8: &grad_img,
+                    pos_px: [0.0, 0.0],
+                    scale: [1.0, 1.0],
+                    rotation_deg: 0.0,
+                    anchor: [0.5, 0.5],
+                    crop: [0.0; 4],
+                    opacity: 1.0,
+                    blend_mode: BlendMode::Normal,
+                    color_grade: None,
+                    transitions: &[tr],
+                }],
+            )
+            .unwrap()
+        };
+
+        // 1. Wipe (angle 0 deg -> left-to-right):
+        //    In (is_in=true) at p=0.5: left side visible, right side hidden
+        //    Out (is_in=false) at p=0.5: continues sweeping left-to-right (left hidden, right visible!)
+        let wipe_mid = render_tr(GpuTransitionParams {
+            mode: 2,
+            progress: 0.5,
+            is_in: true,
+            params: [1.0, 0.0, 0.025, 0.0],
+            dip_rgba: [0.0; 4],
+        });
+        assert!(wipe_mid[(32 * 64 + 8) * 4 + 3] > 240, "wipe-in left half should be visible");
+        assert!(wipe_mid[(32 * 64 + 56) * 4 + 3] < 15, "wipe-in right half should be hidden");
+
+        let wipe_out_mid = render_tr(GpuTransitionParams {
+            mode: 2,
+            progress: 0.5,
+            is_in: false,
+            params: [1.0, 0.0, 0.025, 0.0],
+            dip_rgba: [0.0; 4],
+        });
+        assert!(wipe_out_mid[(32 * 64 + 8) * 4 + 3] < 15, "wipe-out left half should be wiped away");
+        assert!(wipe_out_mid[(32 * 64 + 56) * 4 + 3] > 240, "wipe-out right half should remain visible");
+
+        // 2. Slide (left): at p=0.0 fully transparent; at p=1.0 exact pass-through
+        let slide_zero = render_tr(GpuTransitionParams {
+            mode: 3,
+            progress: 0.0,
+            is_in: true,
+            params: [1.0, 0.0, 0.0, 0.0],
+            dip_rgba: [0.0; 4],
+        });
+        assert_eq!(slide_zero[(32 * 64 + 32) * 4 + 3], 0);
+        let slide_full = render_tr(GpuTransitionParams {
+            mode: 3,
+            progress: 1.0,
+            is_in: true,
+            params: [1.0, 0.0, 0.0, 0.0],
+            dip_rgba: [0.0; 4],
+        });
+        assert_eq!(slide_full[(32 * 64 + 48) * 4], 240);
+
+        // 3. Zoom with radial blur: at p=0.5 center is visible & non-zero, at p=0.0 transparent
+        let zoom_mid = render_tr(GpuTransitionParams {
+            mode: 4,
+            progress: 0.5,
+            is_in: true,
+            params: [1.85, 0.45, 0.0, 0.0],
+            dip_rgba: [0.0; 4],
+        });
+        assert!(zoom_mid[(32 * 64 + 32) * 4 + 3] > 200);
+
+        // 4. WhipPan with directional motion blur: at p=0.5 produces visible motion-blurred pixels
+        let whip_mid = render_tr(GpuTransitionParams {
+            mode: 5,
+            progress: 0.5,
+            is_in: true,
+            params: [1.0, 0.0, 0.65, 0.0],
+            dip_rgba: [0.0; 4],
+        });
+        let whip_non_empty = whip_mid.as_chunks::<4>().0.iter().filter(|px| px[3] > 20).count();
+        assert!(whip_non_empty > 500, "whip pan mid frame should have visible pixels");
+
+        // 5. LumaMatte: non-inverted reveals bright half first; inverted reveals dark half first!
+        let luma_mid = render_tr(GpuTransitionParams {
+            mode: 6,
+            progress: 0.35,
+            is_in: true,
+            params: [0.15, 0.0, 0.0, 0.0],
+            dip_rgba: [0.0; 4],
+        });
+        let a_dark = luma_mid[(32 * 64 + 8) * 4 + 3];
+        let a_bright = luma_mid[(32 * 64 + 56) * 4 + 3];
+        assert!(
+            a_bright > a_dark + 80,
+            "LumaMatte should reveal bright pixels before dark ones: bright_a={a_bright}, dark_a={a_dark}"
+        );
+        let luma_inv = render_tr(GpuTransitionParams {
+            mode: 6,
+            progress: 0.35,
+            is_in: true,
+            params: [0.15, 1.0, 0.0, 0.0],
+            dip_rgba: [0.0; 4],
+        });
+        let inv_dark = luma_inv[(32 * 64 + 8) * 4 + 3];
+        let inv_bright = luma_inv[(32 * 64 + 56) * 4 + 3];
+        assert!(
+            inv_dark > inv_bright + 80,
+            "Inverted LumaMatte should reveal dark pixels before bright ones: dark_a={inv_dark}, bright_a={inv_bright}"
+        );
+
+        // 6. DipToColor (black): at p=0.0 pure opaque black
+        let dip_zero = render_tr(GpuTransitionParams {
+            mode: 1,
+            progress: 0.0,
+            is_in: true,
+            params: [0.0; 4],
+            dip_rgba: [0.0, 0.0, 0.0, 1.0],
+        });
+        assert_eq!(&dip_zero[(32 * 64 + 48) * 4..(32 * 64 + 48) * 4 + 4], &[0, 0, 0, 255]);
 
         // Run 10-frame 1080p micro-benchmark on real GTX 1660 Ti!
         let bench = comp.run_microbenchmark_10_frames().unwrap();

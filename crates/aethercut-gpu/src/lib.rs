@@ -9,8 +9,9 @@ pub mod vfx;
 
 pub use context::{GpuAdapterInfo, GpuContext, GpuError, GpuPhase, VramArbiter};
 pub use renderer::{
-    BenchmarkResult, CompositeLayer, GpuCompositor, WGSL_LINEAR_TO_SRGB, WGSL_RGBA_TO_LINEAR,
-    WGSL_TRANSFORM_BLEND, build_contact_sheet, encode_png, encode_qoi,
+    BenchmarkResult, CompositeLayer, GpuCompositor, GpuTransitionParams, WGSL_LINEAR_TO_SRGB,
+    WGSL_RGBA_TO_LINEAR, WGSL_TRANSFORM_BLEND, WGSL_TRANSITIONS, build_contact_sheet, encode_png,
+    encode_qoi,
 };
 pub use timeline_render::{render_timeline_frame, render_timeline_frame_with_fx};
 pub use vfx::{

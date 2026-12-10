@@ -338,7 +338,7 @@ fn director_system_prompt() -> &'static str {
 Antworte AUSSCHLIESSLICH mit einem validen JSON-Objekt im Format:
 {"reply": "Kurze deutsche Antwort", "actions": [ ... ]}
 Erlaubte Action-Objekte in "actions":
-- {"type":"set_transition","clip_id":null,"kind":"cross_dissolve"|"dip_to_color"|"none","duration_ms":1000,"side":"both"|"in"|"out"}
+- {"type":"set_transition","clip_id":null,"kind":"cross_dissolve"|"dip_to_color"|"wipe"|"slide"|"zoom"|"whip_pan"|"luma_matte"|"none","duration_ms":1000,"side":"both"|"in"|"out"}
 - {"type":"set_blend_mode","clip_id":null,"mode":"normal"|"screen"|"add"|"multiply"|"overlay"}
 - {"type":"set_color_preset","clip_id":null,"preset":"warm"|"cinema"|"cool"|"vivid"|"bw"|"reset"}
 - {"type":"set_audio_bus","bus":"voice"|"screencast"|"music"|"sfx"|"ambience","gain_db":-6.0,"muted":false}
@@ -573,19 +573,34 @@ fn parse_offline_director_plan(
         };
     }
 
-    // Transitions (CrossDissolve / DipToColor / Blende / Übergang)
+    // Transitions (CrossDissolve / DipToColor / Wipe / Slide / Zoom / WhipPan / LumaMatte)
     if low.contains("blende")
         || low.contains("übergang")
         || low.contains("uebergang")
         || low.contains("dissolve")
         || low.contains("fade")
         || low.contains("transition")
+        || low.contains("whip")
+        || low.contains("luma")
+        || low.contains("wipe")
+        || low.contains("slide")
+        || (low.contains("zoom") && !low.contains("smart"))
     {
         let dur_ms = extract_duration_ms(&low).unwrap_or(1000);
-        let kind = if low.contains("schwarz") || low.contains("dip") || low.contains("black") {
-            "dip_to_color"
-        } else if low.contains("entfern") || low.contains("kein") || low.contains("none") {
+        let kind = if low.contains("entfern") || low.contains("kein") || low.contains("none") {
             "none"
+        } else if low.contains("whip") {
+            "whip_pan"
+        } else if low.contains("luma") {
+            "luma_matte"
+        } else if low.contains("zoom") {
+            "zoom"
+        } else if low.contains("slide") || low.contains("schieb") {
+            "slide"
+        } else if low.contains("wipe") || low.contains("wisch") {
+            "wipe"
+        } else if low.contains("schwarz") || low.contains("dip") || low.contains("black") {
+            "dip_to_color"
         } else {
             "cross_dissolve"
         };
@@ -882,14 +897,30 @@ fn execute_planned_action(
                     summary: "Kein Ziel-Clip auf der Timeline gefunden.".into(),
                 };
             };
-            let spec = if kind == "none" {
+            let kind_l = kind.trim().to_ascii_lowercase();
+            let spec = if kind_l == "none" {
                 None
             } else {
-                let k = match kind.as_str() {
-                    "dip_to_color" => TransitionKind::DipToColor {
+                let k = match kind_l.as_str() {
+                    "dip_to_color" | "dip_to_black" => TransitionKind::DipToColor {
                         rgba: [0.0, 0.0, 0.0, 1.0],
                     },
                     "wipe" => TransitionKind::Wipe { angle_deg: 0.0 },
+                    "slide" => TransitionKind::Slide {
+                        direction: "left".into(),
+                    },
+                    "zoom" | "zoom_blur" => TransitionKind::Zoom {
+                        scale_factor: 1.85,
+                        blur_strength: 0.45,
+                    },
+                    "whip_pan" | "whippan" => TransitionKind::WhipPan {
+                        direction: "left".into(),
+                        blur_strength: 0.65,
+                    },
+                    "luma_matte" | "lumamatte" => TransitionKind::LumaMatte {
+                        softness: 0.18,
+                        invert: false,
+                    },
                     _ => TransitionKind::CrossDissolve,
                 };
                 Some(TransitionSpec {
