@@ -231,6 +231,7 @@
             <button class="panel-tab" data-tab="scopes">Color</button>
             <button class="panel-tab" data-tab="fairlight">Fairlight</button>
             <button class="panel-tab" data-tab="captions">Untertitel</button>
+            <button class="panel-tab" data-tab="sync">Sync</button>
             <button class="panel-tab" data-tab="ai">KI-Regie</button>
             <button class="panel-tab" data-tab="deliver">Deliver</button>
             <button class="panel-tab" data-tab="review">Review <span id="pin-count" class="mini-badge">0</span></button>
@@ -693,6 +694,35 @@
           </div>
         </div>
 
+        <!-- TAB: MULTI-CAM AUTO-SYNC (VAD + GCC-PHAT + RANSAC) -->
+        <div id="tab-sync" class="inspector-panel hidden">
+          <div class="insp-section">
+            <div class="insp-section-hdr">
+              <span>MULTI-CAM &amp; AUDIO AUTO-SYNC</span>
+              <span class="micro-lbl">GCC-PHAT + RANSAC</span>
+            </div>
+            <div class="deliver-form">
+              <label class="t-lbl">Referenz-Spur (z. B. Kamera A)</label>
+              <select id="sync-ref-asset" class="studio-select full"></select>
+
+              <label class="t-lbl">Ziel-Spur ausrichten (z. B. externes Mikro / Cam B)</label>
+              <select id="sync-tgt-asset" class="studio-select full"></select>
+            </div>
+            <div class="deliver-actions" style="margin-top:8px">
+              <button id="btn-sync-analyze" class="studio-btn accent full-btn" disabled>🔍 Auto-Sync berechnen</button>
+            </div>
+            <div id="sync-status-hint" class="micro-status" style="margin-top:6px">Erkennt Start-Offset (&lt; 2 ms) &amp; Clock-Drift (ppm) vollautomatisch.</div>
+          </div>
+
+          <div class="insp-section">
+            <div class="insp-section-hdr"><span>ANALYSE-ERGEBNIS</span></div>
+            <div id="sync-result-box"></div>
+            <div class="deliver-actions" style="margin-top:8px">
+              <button id="btn-sync-apply" class="studio-btn ok-btn full-btn" disabled>⚡ Synchron auf Timeline ausrichten</button>
+            </div>
+          </div>
+        </div>
+
         <div id="tab-ai" class="inspector-panel hidden">
           <div class="insp-section">
             <div class="insp-section-hdr">
@@ -732,6 +762,23 @@
               <span id="exp-qc-pill" class="exp-qc-pill">QC: --</span>
             </div>
             <div class="deliver-form">
+              <label class="t-lbl">Export-Preset (Format &amp; Zielplattform)</label>
+              <select id="exp-preset" class="studio-select full">
+                <option value="project" selected>Projekt-Standard (Canvas-Auflösung)</option>
+                <option value="youtube_1080p">YouTube / Web 1080p (1920×1080 · 16:9)</option>
+                <option value="youtube_4k">YouTube 4K UHD (3840×2160 · 16:9)</option>
+                <option value="reels_9x16">Reels / Shorts / TikTok (1080×1920 · 9:16)</option>
+                <option value="square_1x1">Social Feed / LinkedIn (1080×1080 · 1:1)</option>
+                <option value="web_720p">LMS / Schnell 720p (1280×720 · 16:9)</option>
+              </select>
+
+              <label class="t-lbl">Aspect-Reframing (bei Formatwechsel z. B. 16:9 → 9:16)</label>
+              <select id="exp-reframe" class="studio-select full">
+                <option value="cover" selected>Smart Cover (Zentrierter Zuschnitt, keine Balken)</option>
+                <option value="fit">Fit / Letterbox (Vollbild mit Balken)</option>
+                <option value="stretch">Stretch (Format füllen)</option>
+              </select>
+
               <label class="t-lbl">Dateiname (.mp4)</label>
               <input type="text" id="exp-filename" class="studio-text-input" value="aethercut_export.mp4" />
 
@@ -739,12 +786,14 @@
               <select id="exp-bitrate" class="studio-select full">
                 <option value="4">Draft / Schnell — 4 Mbps</option>
                 <option value="8" selected>YouTube / Web 1080p — 8 Mbps</option>
+                <option value="10">Reels / Shorts 9:16 — 10 Mbps</option>
                 <option value="16">Studio High — 16 Mbps</option>
-                <option value="25">Master Archive — 25 Mbps</option>
+                <option value="25">Master 4K / Archive — 25 Mbps</option>
               </select>
 
               <label class="t-lbl">Audio (48 kHz Stereo AAC)</label>
               <select id="exp-audio-bitrate" class="studio-select full">
+                <option value="128">Web / LMS — 128 kbps</option>
                 <option value="192" selected>Broadcast Standard — 192 kbps</option>
                 <option value="320">Master Audio — 320 kbps</option>
               </select>
@@ -781,6 +830,22 @@
             <button id="btn-export-download" class="studio-btn ok-btn hidden">
               MP4 herunterladen
             </button>
+          </div>
+
+          <div class="insp-section">
+            <div class="insp-section-hdr"><span>UNTERTITEL &amp; KAPITEL (SIDECAR-EXPORT)</span></div>
+            <div class="deliver-form">
+              <label class="t-lbl">Transkript-Quelle für SRT / WebVTT</label>
+              <select id="exp-sidecar-asset" class="studio-select full"></select>
+            </div>
+            <div id="exp-sidecar-meta" class="micro-status" style="margin:6px 0">0 Kapitelmarker · bereit für Export</div>
+            <div class="cap-btn-grid">
+              <button id="btn-exp-srt" class="studio-btn">⬇ SRT</button>
+              <button id="btn-exp-vtt" class="studio-btn">⬇ WebVTT</button>
+              <button id="btn-exp-chap-txt" class="studio-btn">⬇ Kapitel (TXT)</button>
+              <button id="btn-exp-chap-json" class="studio-btn">⬇ Kapitel (JSON)</button>
+              <button id="btn-exp-sidecars-all" class="studio-btn accent" style="grid-column: span 2">📦 Alle Sidecars in exports/ speichern</button>
+            </div>
           </div>
         </div>
 

@@ -1478,14 +1478,57 @@ impl AetherEngine {
         video_bitrate: u64,
         audio_bitrate: u64,
     ) -> anyhow::Result<ExportJobInfo> {
+        self.export_video_async_with_options(
+            out_path,
+            video_bitrate,
+            audio_bitrate,
+            ExportPresetOptions::default(),
+        )
+    }
+
+    /// Asynchronously export with custom preset resolution/FPS/aspect-reframing (`cover`/`fit`/`stretch`).
+    pub fn export_video_async_with_options(
+        self: &Arc<Self>,
+        out_path: PathBuf,
+        video_bitrate: u64,
+        audio_bitrate: u64,
+        opts: ExportPresetOptions,
+    ) -> anyhow::Result<ExportJobInfo> {
         if let Some(parent) = out_path.parent()
             && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
-        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
+        let base_doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
+        let target_w = opts.target_width.unwrap_or(base_doc.canvas.width);
+        let target_h = opts.target_height.unwrap_or(base_doc.canvas.height);
+        let target_fps = opts.target_fps.unwrap_or(base_doc.canvas.fps);
+        if target_fps.num == 0 || target_fps.den == 0 {
+            anyhow::bail!("Ungültige Export-Framerate.");
+        }
+        let fps_f = target_fps.as_f64();
+        if !fps_f.is_finite() || !(1.0..=240.0).contains(&fps_f) {
+            anyhow::bail!(
+                "Export-Framerate muss zwischen 1 und 240 fps liegen (erhalten: {fps_f:.2})."
+            );
+        }
+        let doc = if target_w != base_doc.canvas.width
+            || target_h != base_doc.canvas.height
+            || target_fps.num != base_doc.canvas.fps.num
+            || target_fps.den != base_doc.canvas.fps.den
+        {
+            Arc::new(reframe_doc_for_export(
+                &base_doc,
+                target_w,
+                target_h,
+                target_fps,
+                &opts.reframe_mode,
+            )?)
+        } else {
+            base_doc
+        };
         let total_ticks = doc.total_duration_ticks();
         let tpf = doc.canvas.fps.ticks_per_frame()?;
-        let total_frames = ((total_ticks + tpf - 1) / tpf).max(1) as u64;
+        let total_frames = (((total_ticks as i128) + (tpf as i128) - 1) / (tpf as i128)).max(1) as u64;
         let job_id = Uuid::new_v4().to_string();
 
         let initial = ExportJobInfo {
@@ -2200,6 +2243,203 @@ impl AetherEngine {
             .get(target_asset_id)
             .ok_or_else(|| anyhow::anyhow!("unknown target_asset_id: {target_asset_id}"))?;
         Ok(sync_audio_files(&ref_asset.path, &tgt_asset.path)?)
+    }
+
+    /// Apply a measured Multi-Cam / External-Mic sync offset + optional clock drift (ppm)
+    /// onto the timeline in 1 atomic Undo transaction.
+    pub fn timeline_apply_sync_offset(
+        &self,
+        ref_asset_id: &str,
+        target_asset_id: &str,
+        start_offset_ticks: Tick,
+        drift_ppm: Option<f64>,
+        target_clip_id: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
+        const MAX_SYNC_OFFSET_TICKS: Tick = 24 * 3600 * TICKS_PER_SEC;
+        if ref_asset_id == target_asset_id {
+            anyhow::bail!("Referenz-Asset und Ziel-Asset müssen unterschiedlich sein.");
+        }
+        if start_offset_ticks.saturating_abs() > MAX_SYNC_OFFSET_TICKS {
+            anyhow::bail!("Sync-Offset überschreitet das Maximum von ±24 Stunden.");
+        }
+        let validated_drift = match drift_ppm {
+            Some(d) => {
+                if !d.is_finite() || d.abs() > 5000.0 {
+                    anyhow::bail!("Clock-Drift muss endlich und innerhalb ±5000 ppm liegen.");
+                }
+                Some(d)
+            }
+            None => None,
+        };
+
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
+        if !doc.assets.contains_key(ref_asset_id) {
+            anyhow::bail!("Unbekanntes Referenz-Asset: {ref_asset_id}");
+        }
+        let tgt_asset = doc
+            .assets
+            .get(target_asset_id)
+            .ok_or_else(|| anyhow::anyhow!("Unbekanntes Ziel-Asset: {target_asset_id}"))?
+            .clone();
+
+        // Reference time origin on timeline: timeline_start - source_in of first clip using ref_asset_id (or 0)
+        let ref_origin: Tick = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.asset_id == ref_asset_id)
+            .map(|c| c.timeline_start.saturating_sub(c.source_in))
+            .unwrap_or(0);
+
+        let existing_target = doc.tracks.iter().find_map(|t| {
+            t.clips
+                .iter()
+                .find(|c| {
+                    if let Some(cid) = target_clip_id {
+                        c.id == cid && c.asset_id == target_asset_id
+                    } else {
+                        c.asset_id == target_asset_id
+                    }
+                })
+                .map(|c| (t.id.clone(), c.clone()))
+        });
+        if let Some(cid) = target_clip_id
+            && existing_target.is_none()
+        {
+            anyhow::bail!(
+                "Unbekannte Ziel-Clip-ID '{cid}' für Asset '{target_asset_id}'."
+            );
+        }
+
+        let mut ops: Vec<IrOp> = Vec::new();
+        let (applied_clip_id, applied_track_id, final_start, final_source_in, final_drift) =
+            if let Some((tid, clip)) = existing_target {
+                // Positive `start_offset_ticks` means event occurs LATER in `target` (`t_tgt = t_ref + offset`),
+                // so `target` must start EARLIER on the timeline (or advance `source_in`) to align with `ref`!
+                let desired_start = ref_origin
+                    .saturating_add(clip.source_in)
+                    .saturating_sub(start_offset_ticks);
+                let (out_start, out_src_in) = if desired_start >= 0 {
+                    ops.push(IrOp::MoveClip {
+                        clip_id: clip.id.clone(),
+                        target_track_id: Some(tid.clone()),
+                        new_timeline_start: desired_start,
+                    });
+                    (desired_start, clip.source_in)
+                } else {
+                    let trim_shift = desired_start.saturating_neg();
+                    if trim_shift >= clip.duration {
+                        anyhow::bail!(
+                            "Sync-Offset ({:.1} ms) ist größer als die verbleibende Clip-Dauer ({:.1} ms).",
+                            trim_shift as f64 / TICKS_PER_MS as f64,
+                            clip.duration as f64 / TICKS_PER_MS as f64
+                        );
+                    }
+                    let new_src_in = clip.source_in.saturating_add(trim_shift);
+                    let new_dur = clip.duration.saturating_sub(trim_shift);
+                    ops.push(IrOp::TrimClip {
+                        clip_id: clip.id.clone(),
+                        new_timeline_start: Some(0),
+                        new_source_in: Some(new_src_in),
+                        new_duration: Some(new_dur),
+                    });
+                    (0, new_src_in)
+                };
+                let applied_drift = validated_drift.unwrap_or(clip.audio.drift_ppm);
+                if let Some(d) = validated_drift {
+                    let mut next_audio = clip.audio.clone();
+                    next_audio.drift_ppm = d;
+                    ops.push(IrOp::SetClipAudio {
+                        clip_id: clip.id.clone(),
+                        audio: next_audio,
+                    });
+                }
+                (clip.id, tid, out_start, out_src_in, applied_drift)
+            } else {
+                let is_audio = matches!(tgt_asset.kind, aethercut_ir::AssetKind::Audio);
+                let tid = if is_audio {
+                    format!("a_sync_{}", sanitize_id_segment(target_asset_id))
+                } else {
+                    format!("v_sync_{}", sanitize_id_segment(target_asset_id))
+                };
+                if !doc.tracks.iter().any(|t| t.id == tid) {
+                    ops.push(IrOp::AddTrack {
+                        id: tid.clone(),
+                        name: if is_audio {
+                            format!("Sync Audio ({target_asset_id})")
+                        } else {
+                            format!("Sync Cam ({target_asset_id})")
+                        },
+                        kind: if is_audio {
+                            aethercut_ir::TrackKind::Audio
+                        } else {
+                            aethercut_ir::TrackKind::Video
+                        },
+                    });
+                }
+                let raw_start = ref_origin.saturating_sub(start_offset_ticks);
+                let full_dur = tgt_asset.duration_ticks.max(TICKS_PER_SEC);
+                let (tl_start, src_in, dur) = if raw_start >= 0 {
+                    (raw_start, 0, full_dur)
+                } else {
+                    let shift = raw_start.saturating_neg();
+                    if shift >= full_dur {
+                        anyhow::bail!(
+                            "Sync-Offset ({:.1} ms) ist größer als die Asset-Dauer ({:.1} ms).",
+                            shift as f64 / TICKS_PER_MS as f64,
+                            full_dur as f64 / TICKS_PER_MS as f64
+                        );
+                    }
+                    (0, shift, full_dur.saturating_sub(shift))
+                };
+                let cid = format!("c_sync_{}", Uuid::new_v4().simple());
+                let applied_drift = validated_drift.unwrap_or(0.0);
+                let clip_audio = aethercut_ir::ClipAudioSpec {
+                    drift_ppm: applied_drift,
+                    ..Default::default()
+                };
+                ops.push(IrOp::PlaceClip {
+                    track_id: tid.clone(),
+                    clip: Box::new(aethercut_ir::Clip {
+                        id: cid.clone(),
+                        asset_id: target_asset_id.to_string(),
+                        timeline_start: tl_start,
+                        duration: dur,
+                        source_in: src_in,
+                        speed: Default::default(),
+                        transform: Default::default(),
+                        blend_mode: Default::default(),
+                        fx_graph: Default::default(),
+                        audio: clip_audio,
+                        transition_in: None,
+                        transition_out: None,
+                        trigger_anchor: None,
+                    }),
+                });
+                (cid, tid, tl_start, src_in, applied_drift)
+            };
+
+        let summary = self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!(
+                    "Multi-Cam Sync: {target_asset_id} auf {ref_asset_id} ({:.1} ms, {:.1} ppm)",
+                    start_offset_ticks as f64 / TICKS_PER_MS as f64,
+                    final_drift
+                ),
+                ops,
+            },
+            false,
+        )?;
+
+        Ok(serde_json::json!({
+            "clip_id": applied_clip_id,
+            "track_id": applied_track_id,
+            "timeline_start": final_start,
+            "source_in": final_source_in,
+            "drift_ppm": final_drift,
+            "summary": summary,
+        }))
     }
 
     /// Phase 2: VRAM-sequenced STT / VAD-fallback transcription stored in SQLite IngestDb.
@@ -3310,6 +3550,18 @@ impl AetherEngine {
         self.project_checkout_branch(&branch_name)
     }
 
+    /// Render YouTube/LMS chapters directly from current project markers (`txt` or `json`).
+    pub fn export_chapters_text(&self, format: &str) -> anyhow::Result<(String, usize)> {
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
+        let (txt, chapters): (String, Vec<ChapterEntry>) = export_chapters(&doc);
+        let count = chapters.len();
+        let content = match format.to_ascii_lowercase().as_str() {
+            "json" => serde_json::to_string_pretty(&chapters)?,
+            _ => txt,
+        };
+        Ok((content, count))
+    }
+
     /// Phase 4 (M14): Export SRT, WebVTT, and YouTube/LMS Chapters (TXT + JSON).
     pub fn export_subtitles_and_chapters(
         &self,
@@ -3539,5 +3791,128 @@ fn sanitize_id_segment(raw: &str) -> String {
         "asset".to_string()
     } else {
         cleaned
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportPresetOptions {
+    pub target_width: Option<u32>,
+    pub target_height: Option<u32>,
+    pub target_fps: Option<FrameRate>,
+    pub reframe_mode: String,
+}
+
+impl Default for ExportPresetOptions {
+    fn default() -> Self {
+        Self {
+            target_width: None,
+            target_height: None,
+            target_fps: None,
+            reframe_mode: "cover".into(),
+        }
+    }
+}
+
+/// Clone and adapt a `ProjectDocument` snapshot for a custom export resolution / aspect ratio
+/// using uniform canvas-to-canvas reframing (`cover` / `fit` / `stretch`) matching `transform_blend.wgsl`.
+/// Graphics overlays (`ColorBranch::Graphics`, `GraphicsNative`, `GraphicsWeb`) automatically use `fit`
+/// during `cover` aspect changes so lower-thirds and Karaoke captions never crop off-screen!
+pub fn reframe_doc_for_export(
+    doc: &ProjectDocument,
+    target_width: u32,
+    target_height: u32,
+    target_fps: FrameRate,
+    reframe_mode: &str,
+) -> anyhow::Result<ProjectDocument> {
+    if !(16..=4096).contains(&target_width)
+        || !(16..=4096).contains(&target_height)
+        || !target_width.is_multiple_of(2)
+        || !target_height.is_multiple_of(2)
+    {
+        anyhow::bail!(
+            "Export-Auflösung muss gerade und zwischen 16 und 4096 px liegen (erhalten: {target_width}x{target_height})."
+        );
+    }
+    if target_fps.num == 0 || target_fps.den == 0 {
+        anyhow::bail!("Ungültige Export-Framerate.");
+    }
+    let fps_f = target_fps.as_f64();
+    if !fps_f.is_finite() || !(1.0..=240.0).contains(&fps_f) {
+        anyhow::bail!(
+            "Export-Framerate muss zwischen 1 und 240 fps liegen (erhalten: {fps_f:.2})."
+        );
+    }
+
+    let mut out = doc.clone();
+    let orig_w = doc.canvas.width.max(1) as f32;
+    let orig_h = doc.canvas.height.max(1) as f32;
+    let dst_w = target_width as f32;
+    let dst_h = target_height as f32;
+
+    out.canvas.width = target_width;
+    out.canvas.height = target_height;
+    out.canvas.fps = target_fps;
+
+    if target_width == doc.canvas.width && target_height == doc.canvas.height {
+        return Ok(out);
+    }
+
+    let mode = reframe_mode.trim().to_ascii_lowercase();
+    let rx = dst_w / orig_w;
+    let ry = dst_h / orig_h;
+    let k_fit = rx.min(ry);
+    let k_cover = rx.max(ry);
+
+    for track in &mut out.tracks {
+        if matches!(track.kind, aethercut_ir::TrackKind::Audio) {
+            continue;
+        }
+        let is_gfx_track = matches!(
+            track.kind,
+            aethercut_ir::TrackKind::GraphicsNative | aethercut_ir::TrackKind::GraphicsWeb
+        );
+        for clip in &mut track.clips {
+            let is_gfx_asset = out
+                .assets
+                .get(&clip.asset_id)
+                .is_some_and(|a| matches!(a.color_branch, ColorBranch::Graphics));
+
+            if mode == "stretch" {
+                transform_anim_vec2(&mut clip.transform.position, rx, ry, 0.0, 0.0);
+                continue;
+            }
+
+            // Keep captions / lower-thirds fully visible inside 9:16 exports!
+            let k = if mode == "fit" || is_gfx_track || is_gfx_asset {
+                k_fit
+            } else {
+                k_cover
+            };
+            let sx_mul = (k * orig_w) / dst_w;
+            let sy_mul = (k * orig_h) / dst_h;
+            let anchor = clip.transform.anchor;
+            let dx = (k * orig_w - dst_w) * (anchor[0] - 0.5);
+            let dy = (k * orig_h - dst_h) * (anchor[1] - 0.5);
+
+            transform_anim_vec2(&mut clip.transform.scale, sx_mul, sy_mul, 0.0, 0.0);
+            transform_anim_vec2(&mut clip.transform.position, k, k, dx, dy);
+        }
+    }
+
+    Ok(out)
+}
+
+fn transform_anim_vec2(anim: &mut Animatable<[f32; 2]>, mx: f32, my: f32, bx: f32, by: f32) {
+    match anim {
+        Animatable::Static(v) => {
+            v[0] = v[0] * mx + bx;
+            v[1] = v[1] * my + by;
+        }
+        Animatable::Keyframed { keyframes } => {
+            for kf in keyframes {
+                kf.value[0] = kf.value[0] * mx + bx;
+                kf.value[1] = kf.value[1] * my + by;
+            }
+        }
     }
 }

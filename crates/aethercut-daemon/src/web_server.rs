@@ -21,7 +21,7 @@ use aethercut_ir::{
     Keyframe, SidechainDuckConfig, TICKS_PER_MS, Tick, TrackKind, TransitionKind, TransitionSpec,
 };
 use aethercut_keyer::{ChromaKeyParams, DiagViewMode};
-use aethercut_mcp::AetherEngine;
+use aethercut_mcp::{AetherEngine, ExportPresetOptions};
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
@@ -197,6 +197,10 @@ pub fn build_router(state: WebState, static_dist_dir: PathBuf) -> Router {
         .route("/api/export/status/{job_id}", get(api_export_status))
         .route("/api/export/cancel/{job_id}", post(api_export_cancel))
         .route("/api/export/download/{job_id}", get(api_export_download))
+        .route("/api/export/chapters", get(api_export_chapters))
+        .route("/api/export/sidecars", post(api_export_sidecars))
+        .route("/api/sync/analyze", post(api_sync_analyze))
+        .route("/api/sync/apply", post(api_sync_apply))
         .route(
             "/api/admin/config",
             get(api_admin_get_config).post(api_admin_save_config),
@@ -1307,6 +1311,18 @@ struct ExportStartReq {
     video_bitrate_mbps: f32,
     #[serde(default = "default_audio_bitrate_kbps")]
     audio_bitrate_kbps: u32,
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    fps_num: Option<u32>,
+    #[serde(default)]
+    fps_den: Option<u32>,
+    #[serde(default)]
+    reframe_mode: Option<String>,
 }
 
 fn default_video_bitrate_mbps() -> f32 {
@@ -1314,6 +1330,37 @@ fn default_video_bitrate_mbps() -> f32 {
 }
 fn default_audio_bitrate_kbps() -> u32 {
     192
+}
+
+fn resolve_export_preset_options(body: &ExportStartReq) -> ExportPresetOptions {
+    let (pw, ph, pfps, preframe) = match body.preset.as_deref().unwrap_or("project") {
+        "youtube_1080p" => (Some(1920), Some(1080), Some(FrameRate::FPS_30), "cover"),
+        "youtube_4k" => (Some(3840), Some(2160), Some(FrameRate::FPS_30), "cover"),
+        "reels_9x16" => (Some(1080), Some(1920), Some(FrameRate::FPS_30), "cover"),
+        "square_1x1" => (Some(1080), Some(1080), Some(FrameRate::FPS_30), "cover"),
+        "web_720p" => (Some(1280), Some(720), Some(FrameRate::FPS_30), "cover"),
+        _ => (None, None, None, "cover"),
+    };
+    let target_width = body.width.or(pw);
+    let target_height = body.height.or(ph);
+    let target_fps = match (body.fps_num, body.fps_den) {
+        (Some(n), Some(d)) if n > 0 && d > 0 => Some(FrameRate { num: n, den: d }),
+        (Some(n), None) if n > 0 => Some(FrameRate { num: n, den: 1 }),
+        _ => pfps,
+    };
+    let reframe_mode = body
+        .reframe_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(preframe)
+        .to_string();
+    ExportPresetOptions {
+        target_width,
+        target_height,
+        target_fps,
+        reframe_mode,
+    }
 }
 
 async fn api_export_start(
@@ -1342,8 +1389,12 @@ async fn api_export_start(
     let out_path = out_dir.join(safe);
     let v_bps = ((body.video_bitrate_mbps.clamp(1.0, 50.0)) * 1_000_000.0) as u64;
     let a_bps = (body.audio_bitrate_kbps.clamp(96, 384) as u64) * 1_000;
+    let opts = resolve_export_preset_options(&body);
 
-    match st.engine.export_video_async(out_path, v_bps, a_bps) {
+    match st
+        .engine
+        .export_video_async_with_options(out_path, v_bps, a_bps, opts)
+    {
         Ok(info) => Json(info).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
@@ -3300,6 +3351,278 @@ async fn api_transcript_remove_silences(
     }
 }
 
+// ============================================================================
+// DELIVER SIDECAR EXPORTS (SRT / WEBVTT / YOUTUBE & LMS CHAPTERS) + MULTI-CAM SYNC
+// ============================================================================
+
+#[derive(Deserialize)]
+struct ExportChaptersQuery {
+    #[serde(default = "default_chap_fmt")]
+    format: String,
+}
+fn default_chap_fmt() -> String {
+    "txt".into()
+}
+
+#[derive(Deserialize)]
+struct ExportSidecarsBody {
+    #[serde(default)]
+    stem: Option<String>,
+    #[serde(default)]
+    asset_id: Option<String>,
+    #[serde(default = "default_sub_max_words")]
+    max_words: usize,
+}
+
+#[derive(Deserialize)]
+struct SyncAnalyzeBody {
+    ref_asset_id: String,
+    target_asset_id: String,
+}
+
+#[derive(Deserialize)]
+struct SyncApplyBody {
+    ref_asset_id: String,
+    target_asset_id: String,
+    start_offset_ticks: Tick,
+    #[serde(default)]
+    drift_ppm: Option<f64>,
+    #[serde(default)]
+    target_clip_id: Option<String>,
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    matches!(
+        up.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn safe_export_stem(raw: &str, fallback: &str) -> String {
+    let trimmed_raw = raw.trim();
+    let stripped = if trimmed_raw.len() >= 4
+        && trimmed_raw[trimmed_raw.len() - 4..].eq_ignore_ascii_case(".mp4")
+    {
+        &trimmed_raw[..trimmed_raw.len() - 4]
+    } else {
+        trimmed_raw
+    };
+    let cleaned: String = stripped
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() || is_windows_reserved_device_name(trimmed) {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+async fn api_export_chapters(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<ExportChaptersQuery>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let fmt = q.format.to_ascii_lowercase();
+    let doc = st.engine.project_snapshot();
+    let stem = safe_export_stem(&doc.name, "aethercut_chapters");
+    match st.engine.export_chapters_text(&fmt) {
+        Ok((text, _count)) => {
+            let (ext, mime) = if fmt == "json" {
+                ("chapters.json", "application/json; charset=utf-8")
+            } else {
+                ("chapters.txt", "text/plain; charset=utf-8")
+            };
+            let disp = format!("attachment; filename=\"{stem}.{ext}\"");
+            (
+                [
+                    (header::CONTENT_TYPE, mime.to_string()),
+                    (header::CONTENT_DISPOSITION, disp),
+                ],
+                text,
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn api_export_sidecars(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ExportSidecarsBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+        let doc = eng.project_snapshot();
+        let stem = safe_export_stem(
+            body.stem.as_deref().unwrap_or(&doc.name),
+            "aethercut_export",
+        );
+        let out_dir = eng
+            .project_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("exports");
+
+        let mut cues = Vec::new();
+        let candidate_ids: Vec<String> = if let Some(ref aid) = body.asset_id
+            && !aid.trim().is_empty()
+        {
+            vec![aid.trim().to_string()]
+        } else {
+            doc.assets.keys().cloned().collect()
+        };
+        let mut resolved_asset_id: Option<String> = None;
+        for aid in candidate_ids {
+            if let Ok(Some(tr)) = eng.media_get_transcript(&aid)
+                && !tr.segments.is_empty()
+            {
+                cues = AetherEngine::build_subtitle_cues_from_transcript(&tr, body.max_words);
+                resolved_asset_id = Some(aid);
+                break;
+            }
+        }
+
+        if cues.is_empty() {
+            // Do NOT overwrite existing SRT/VTT files with empty content — write only chapters!
+            std::fs::create_dir_all(&out_dir)?;
+            let (chap_txt, chap_cnt) = eng.export_chapters_text("txt")?;
+            let (chap_json, _) = eng.export_chapters_text("json")?;
+            let chap_txt_path = out_dir.join(format!("{stem}.chapters.txt"));
+            let chap_json_path = out_dir.join(format!("{stem}.chapters.json"));
+            std::fs::write(&chap_txt_path, &chap_txt)?;
+            std::fs::write(&chap_json_path, &chap_json)?;
+            return Ok(json!({
+                "srt_path": null,
+                "vtt_path": null,
+                "chapters_txt_path": chap_txt_path.to_string_lossy(),
+                "chapters_json_path": chap_json_path.to_string_lossy(),
+                "cue_count": 0,
+                "chapter_count": chap_cnt,
+                "transcript_asset_id": null,
+            }));
+        }
+
+        let mut val = eng.export_subtitles_and_chapters(&cues, &out_dir, &stem)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "transcript_asset_id".into(),
+                resolved_asset_id
+                    .map(serde_json::Value::String)
+                    .unwrap_or(serde_json::Value::Null),
+            );
+        }
+        Ok(val)
+    })
+    .await
+    {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_sync_analyze(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<SyncAnalyzeBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    if body.ref_asset_id.trim().is_empty() || body.target_asset_id.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "Referenz- und Ziel-Asset müssen gewählt werden.")
+            .into_response();
+    }
+    if body.ref_asset_id == body.target_asset_id {
+        return (StatusCode::BAD_REQUEST, "Referenz- und Ziel-Asset müssen unterschiedlich sein.")
+            .into_response();
+    }
+    let eng = st.engine.clone();
+    let ref_id = body.ref_asset_id;
+    let tgt_id = body.target_asset_id;
+    match tokio::task::spawn_blocking(move || eng.media_sync_streams(&ref_id, &tgt_id)).await {
+        Ok(Ok(res)) => Json(json!({
+            "start_offset_sec": res.start_offset_sec,
+            "start_offset_ms": (res.start_offset_sec * 1000.0 * 10.0).round() / 10.0,
+            "start_offset_ticks": res.start_offset_tick,
+            "drift_ppm": (res.drift_ppm * 10.0).round() / 10.0,
+            "confidence": (res.confidence * 10.0).round() / 10.0,
+            "window_matches": res.inlier_count,
+            "total_windows": res.total_windows,
+            "low_confidence": res.low_confidence_warning,
+        }))
+        .into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_sync_apply(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<SyncApplyBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || {
+        eng.timeline_apply_sync_offset(
+            &body.ref_asset_id,
+            &body.target_asset_id,
+            body.start_offset_ticks,
+            body.drift_ppm,
+            body.target_clip_id.as_deref(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(val)) => {
+            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            Json(val).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3785,5 +4108,178 @@ mod tests {
             .unwrap();
         assert_eq!(cut["dropped_count"].as_u64().unwrap(), 1);
         assert_eq!(cut["kept_segments"].as_u64().unwrap(), 1);
+    }
+
+    #[test]
+    fn deliver_presets_reframe_chapters_and_multicam_sync_work() {
+        use aethercut_ir::{AssetKind, AssetRecord, IrOp, IrTransaction, Marker, TICKS_PER_SEC};
+
+        let engine = Arc::new(AetherEngine::new(None).unwrap());
+        let rev = engine.project_snapshot().revision_id;
+        engine
+            .project_apply_patch(
+                IrTransaction {
+                    base_revision_id: rev,
+                    reason: "setup 16:9 project for presets & sync".into(),
+                    ops: vec![
+                        IrOp::UpsertAsset {
+                            asset: AssetRecord {
+                                id: "a_cam".into(),
+                                path: "cam.mp4".into(),
+                                sha256: "h_cam".into(),
+                                kind: AssetKind::Video,
+                                color_branch: ColorBranch::Camera,
+                                duration_ticks: 10 * TICKS_PER_SEC,
+                                width: Some(1920),
+                                height: Some(1080),
+                                fps: None,
+                                is_vfr: false,
+                                audio_sample_rate: Some(48_000),
+                                audio_channels: Some(2),
+                            },
+                        },
+                        IrOp::UpsertAsset {
+                            asset: AssetRecord {
+                                id: "a_mic".into(),
+                                path: "mic.wav".into(),
+                                sha256: "h_mic".into(),
+                                kind: AssetKind::Audio,
+                                color_branch: ColorBranch::Camera,
+                                duration_ticks: 10 * TICKS_PER_SEC,
+                                width: None,
+                                height: None,
+                                fps: None,
+                                is_vfr: false,
+                                audio_sample_rate: Some(48_000),
+                                audio_channels: Some(2),
+                            },
+                        },
+                        IrOp::AddTrack {
+                            id: "v1".into(),
+                            name: "Camera A".into(),
+                            kind: TrackKind::Video,
+                        },
+                        IrOp::PlaceClip {
+                            track_id: "v1".into(),
+                            clip: Box::new(aethercut_ir::Clip {
+                                id: "c_cam".into(),
+                                asset_id: "a_cam".into(),
+                                timeline_start: 2 * TICKS_PER_SEC,
+                                duration: 8 * TICKS_PER_SEC,
+                                source_in: 0,
+                                speed: Default::default(),
+                                transform: Default::default(),
+                                blend_mode: Default::default(),
+                                fx_graph: Default::default(),
+                                audio: ClipAudioSpec::default(),
+                                transition_in: None,
+                                transition_out: None,
+                                trigger_anchor: None,
+                            }),
+                        },
+                        IrOp::AddMarker {
+                            marker: Marker {
+                                id: "m1".into(),
+                                tick: 0,
+                                label: "Intro".into(),
+                                is_chapter: true,
+                            },
+                        },
+                        IrOp::AddMarker {
+                            marker: Marker {
+                                id: "m2".into(),
+                                tick: 5 * TICKS_PER_SEC,
+                                label: "Hauptteil".into(),
+                                is_chapter: true,
+                            },
+                        },
+                    ],
+                },
+                false,
+            )
+            .unwrap();
+
+        // 1. 9:16 Reels/Shorts Reframe (1920x1080 -> 1080x1920 cover & fit)
+        let snap = engine.project_snapshot();
+        let cover_doc = aethercut_mcp::reframe_doc_for_export(
+            &snap,
+            1080,
+            1920,
+            FrameRate::FPS_30,
+            "cover",
+        )
+        .unwrap();
+        assert_eq!(cover_doc.canvas.width, 1080);
+        assert_eq!(cover_doc.canvas.height, 1920);
+        let sc = cover_doc.tracks[0].clips[0].transform.scale.evaluate(0);
+        // 16:9 / 9:16 = 3.1605 -> cover scales X by ~3.16, Y stays 1.0 (center crop, 0 distortion!)
+        assert!((sc[0] - (16.0 / 9.0) / (9.0 / 16.0)).abs() < 0.02);
+        assert!((sc[1] - 1.0).abs() < 1e-4);
+
+        let fit_doc = aethercut_mcp::reframe_doc_for_export(
+            &snap,
+            1080,
+            1920,
+            FrameRate::FPS_30,
+            "fit",
+        )
+        .unwrap();
+        let sf = fit_doc.tracks[0].clips[0].transform.scale.evaluate(0);
+        assert!((sf[0] - 1.0).abs() < 1e-4);
+        assert!((sf[1] - (9.0 / 16.0) / (16.0 / 9.0)).abs() < 0.02);
+
+        // Odd dimensions rejected
+        assert!(
+            aethercut_mcp::reframe_doc_for_export(&snap, 1081, 1920, FrameRate::FPS_30, "cover")
+                .is_err()
+        );
+
+        // 2. Chapters TXT & JSON export
+        let (chap_txt, chap_cnt) = engine.export_chapters_text("txt").unwrap();
+        assert_eq!(chap_cnt, 2);
+        assert!(chap_txt.contains("Intro"));
+        assert!(chap_txt.contains("Hauptteil"));
+        let (chap_json, _) = engine.export_chapters_text("json").unwrap();
+        assert!(chap_json.contains("Hauptteil"));
+
+        // 3. Multi-Cam Sync apply: +500 ms leading delay & +42.5 ppm drift -> aligns at 2.0s - 0.5s = 1.5s!
+        let applied = engine
+            .timeline_apply_sync_offset("a_cam", "a_mic", 500 * TICKS_PER_MS, Some(42.5), None)
+            .unwrap();
+        assert_eq!(applied["timeline_start"].as_i64().unwrap(), 1500 * TICKS_PER_MS);
+        assert!((applied["drift_ppm"].as_f64().unwrap() - 42.5).abs() < 1e-4);
+        let applied_cid = applied["clip_id"].as_str().unwrap().to_string();
+
+        // Large +3000 ms leading delay (2.0s - 3.0s = -1.0s) trims source_in forward by 1.0s at timeline_start = 0!
+        let applied_trim = engine
+            .timeline_apply_sync_offset(
+                "a_cam",
+                "a_mic",
+                3000 * TICKS_PER_MS,
+                Some(42.5),
+                Some(&applied_cid),
+            )
+            .unwrap();
+        assert_eq!(applied_trim["timeline_start"].as_i64().unwrap(), 0);
+        assert_eq!(applied_trim["source_in"].as_i64().unwrap(), 1000 * TICKS_PER_MS);
+
+        // Unknown explicit clip_id or excessive offset > clip duration must error cleanly
+        assert!(
+            engine
+                .timeline_apply_sync_offset("a_cam", "a_mic", 0, None, Some("nonexistent"))
+                .is_err()
+        );
+        assert!(
+            engine
+                .timeline_apply_sync_offset(
+                    "a_cam",
+                    "a_mic",
+                    30 * TICKS_PER_SEC,
+                    None,
+                    Some(&applied_cid)
+                )
+                .is_err()
+        );
+        assert_eq!(safe_export_stem("CON.Mp4", "fallback"), "fallback");
     }
 }

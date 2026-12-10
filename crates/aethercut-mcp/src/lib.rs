@@ -3,7 +3,10 @@
 pub mod engine;
 pub mod server;
 
-pub use engine::{AetherEngine, ExportJobInfo, FrameInspectResult, JobState, SystemCapabilities};
+pub use engine::{
+    AetherEngine, ExportJobInfo, ExportPresetOptions, FrameInspectResult, JobState,
+    SystemCapabilities, reframe_doc_for_export,
+};
 pub use server::{dispatch_tool, run_stdio_server, tool_catalog};
 
 #[cfg(test)]

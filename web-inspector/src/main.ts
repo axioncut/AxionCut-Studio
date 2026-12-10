@@ -4,6 +4,7 @@ import { initStudioV4, type V4ClipAudio, type V4TransitionSpec } from "./studio_
 import { collectClipKeyframeTicks, initKeyframeEditor } from "./keyframes";
 import { initAudioEditor, type FullAudioClipLike } from "./audio_editor";
 import { initCaptionsStudio } from "./captions";
+import { initDeliverAndSync } from "./deliver_sync";
 import { attachClipTransitionRamps, attachClipVolumeCurveOverlay, initLayoutResizers } from "./layout_resizer";
 
 interface ProjectSummary {
@@ -79,6 +80,11 @@ interface FullTrack {
 interface ProjectDetails {
   name: string;
   revision_id: number;
+  canvas?: {
+    width: number;
+    height: number;
+    fps: { num: number; den: number };
+  };
   assets: AssetRecord[];
   markers: MarkerRecord[];
   tracks: FullTrack[];
@@ -325,7 +331,6 @@ const slCgTint = document.getElementById("sl-cg-tint") as HTMLInputElement;
 const expFilenameIn = document.getElementById("exp-filename") as HTMLInputElement;
 const expBitrateSel = document.getElementById("exp-bitrate") as HTMLSelectElement;
 const expAudioBitrateSel = document.getElementById("exp-audio-bitrate") as HTMLSelectElement;
-const expSpecSummary = document.getElementById("exp-spec-summary")!;
 const expQcPill = document.getElementById("exp-qc-pill")!;
 const btnExportStart = document.getElementById("btn-export-start") as HTMLButtonElement;
 const btnExportCancel = document.getElementById("btn-export-cancel") as HTMLButtonElement;
@@ -436,6 +441,7 @@ function clearProjectMediaCaches() {
   audioRawWavRev = null;
   audioDecodedRev = null;
   audioBuffer = null;
+  deliverSync.resetProjectState();
 }
 
 function fpsValue(): number {
@@ -709,7 +715,6 @@ async function refreshState() {
   renderTimeline();
   refreshSelectedClipInspector();
   renderComments();
-  expSpecSummary.textContent = `${summary.resolution[0]}×${summary.resolution[1]} · ${fpsStr} fps · ${summary.duration_sec.toFixed(1)}s`;
   void runLinter();
   updatePlayheadUi(currentTick);
   requestFrame(currentTick, { draft: false });
@@ -2022,6 +2027,7 @@ function refreshSelectedClipInspector() {
     keyframeEditor.syncClip(null, false);
     syncAudioEditorClips();
     captionsStudio.syncAssets(details?.assets ?? [], null);
+    deliverSync.syncProjectContext();
     return;
   }
   const { clip, track } = found;
@@ -2031,6 +2037,7 @@ function refreshSelectedClipInspector() {
   keyframeEditor.syncClip(clip, track.kind === "audio");
   syncAudioEditorClips();
   captionsStudio.syncAssets(details?.assets ?? [], clip.asset_id);
+  deliverSync.syncProjectContext();
 }
 
 function populateInspectorForClip(clip: FullClip, track: FullTrack, asset: AssetRecord | null) {
@@ -2807,13 +2814,14 @@ async function startMp4Export() {
   btnExportDownload.classList.add("hidden");
   expStateBadge.textContent = "STARTET…";
   try {
+    const exportPayload = deliverSync.getExportStartPayload(
+      expFilenameIn.value.trim() || "aethercut_export.mp4",
+      Number(expBitrateSel.value) || 8,
+      Number(expAudioBitrateSel.value) || 192,
+    );
     const info = await fetchJson<ExportJobInfo>("/api/export/start", {
       method: "POST",
-      body: JSON.stringify({
-        filename: expFilenameIn.value.trim() || "aethercut_export.mp4",
-        video_bitrate_mbps: Number(expBitrateSel.value) || 8,
-        audio_bitrate_kbps: Number(expAudioBitrateSel.value) || 192,
-      }),
+      body: JSON.stringify(exportPayload),
     });
     activeExportJobId = info.job_id;
     updateExportUi(info);
@@ -3170,6 +3178,9 @@ function switchRightTab(tab: string) {
   }
   if (tab === "captions") {
     void captionsStudio.refreshActive();
+  }
+  if (tab === "sync" || tab === "deliver") {
+    deliverSync.syncProjectContext();
   }
   if (tab === "ai") void studioV4.refreshAiStatus();
 }
@@ -3928,6 +3939,26 @@ const captionsStudio = initCaptionsStudio({
     stopPlayback();
     void adminCtrl.open("models");
   },
+  setStatusHint,
+});
+
+const deliverSync = initDeliverAndSync({
+  fetchJson,
+  getToken: () => sessionToken,
+  getProjectCanvas: () => {
+    const c = details?.canvas;
+    const fps = c && c.fps.den > 0 ? c.fps.num / c.fps.den : fpsValue();
+    return {
+      width: c?.width ?? summary?.resolution[0] ?? 1920,
+      height: c?.height ?? summary?.resolution[1] ?? 1080,
+      fps,
+      durationSec: summary?.duration_sec ?? 0,
+    };
+  },
+  getAssets: () => details?.assets ?? [],
+  getMarkerCount: () => details?.markers.length ?? 0,
+  refreshState,
+  refreshAudioMix: refreshAudioMixNow,
   setStatusHint,
 });
 

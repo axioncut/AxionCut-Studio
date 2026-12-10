@@ -3430,3 +3430,27 @@ body.resizing-row * {
   background: rgba(245, 158, 11, 0.14);
   color: #fde68a;
 }
+.sync-res-card {
+  padding: 8px 9px;
+  border-radius: 6px;
+  border: 1px solid #2b3242;
+  background: #141821;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sync-res-card.ok {
+  border-color: rgba(34, 197, 94, 0.45);
+  background: rgba(34, 197, 94, 0.06);
+}
+.sync-res-card.warn {
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.08);
+}
+.sync-res-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+}
