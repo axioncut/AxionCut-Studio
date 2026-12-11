@@ -610,23 +610,114 @@
 
           <div class="insp-section">
             <div class="insp-section-hdr">
-              <span>EBU R128 BROADCAST LOUDNESS</span>
-              <button id="btn-fl-measure" class="mini-btn" title="Lautheit neu messen">Messen</button>
+              <span>KI PROFI-AUDIOMASTERING (EBU R128)</span>
+              <div class="fl-hdr-acts">
+                <label class="switch-inline" title="Master-Bus DSP aktivieren / umgehen">
+                  <input type="checkbox" id="chk-fl-master-enabled" />
+                  <span>AKTIV</span>
+                </label>
+                <button id="btn-fl-measure" class="mini-btn" title="Lautheit &amp; Spektrum neu messen">Messen</button>
+              </div>
             </div>
-            <div class="telemetry-grid">
+
+            <div class="fl-ai-controls">
+              <div class="fl-profile-row">
+                <select id="fl-master-profile" class="studio-select full" title="Mastering-Zielprofil wählen">
+                  <option value="youtube">YouTube / Web (-14 LUFS)</option>
+                  <option value="podcast" selected>Podcast / Stimme (-16 LUFS)</option>
+                  <option value="broadcast_ebu">Broadcast EBU R128 (-23 LUFS)</option>
+                  <option value="reels">Reels / Shorts (-13 LUFS)</option>
+                  <option value="cinema">Cinema / Doku (-18 LUFS)</option>
+                  <option value="music">Musik / Soundtrack (-14 LUFS)</option>
+                </select>
+              </div>
+              <div class="fl-profile-row" style="margin-top:5px">
+                <select id="fl-master-ref-clip" class="studio-select full" title="Optionaler Referenz-Clip für automatisches EQ-Matching">
+                  <option value="">EQ-Ziel: Profil-Referenzkurve (Auto)</option>
+                </select>
+              </div>
+              <div class="fl-ai-btn-row">
+                <button id="btn-fl-master" class="studio-btn accent full-btn">
+                  ✨ KI Profi-Auto-Master
+                </button>
+              </div>
+              <div class="fl-ab-row">
+                <button id="btn-fl-ab" class="studio-btn fl-ab-btn" title="Lautheits-gematchter A/B-Hörvergleich (Master vs. Original)" disabled>
+                  A/B: MASTER (A)
+                </button>
+                <button id="btn-fl-master-reset" class="mini-btn" title="Master-Bus DSP zurücksetzen">Reset</button>
+              </div>
+            </div>
+
+            <div class="telemetry-grid" style="margin-top:8px">
               <div class="tele-card"><span class="tele-lbl">INTEGRATED</span><strong id="fl-lufs-val" class="tele-val">-- LUFS</strong></div>
               <div class="tele-card"><span class="tele-lbl">TRUE PEAK</span><strong id="fl-tp-val" class="tele-val">-- dBTP</strong></div>
-              <div class="tele-card"><span class="tele-lbl">ZIEL (ADMIN)</span><strong id="fl-target-val" class="tele-val">-16.0 LUFS</strong></div>
-              <div class="tele-card"><span class="tele-lbl">CLIPPING</span><strong id="fl-clip-val" class="tele-val">0</strong></div>
+              <div class="tele-card"><span class="tele-lbl">ZIEL / LRA</span><strong id="fl-target-val" class="tele-val">-16.0 LUFS</strong></div>
+              <div class="tele-card"><span class="tele-lbl">SNR / CLIP</span><strong id="fl-clip-val" class="tele-val">0</strong></div>
             </div>
             <div class="fl-meter-track" title="EBU R128 Lautheitspegel (-48 bis 0 LUFS)">
               <div id="fl-lufs-bar" class="fl-meter-fill" style="width:0%"></div>
-              <div class="fl-meter-target" style="left:66.6%" title="Ziel: -16 LUFS"></div>
+              <div id="fl-lufs-target-mark" class="fl-meter-target" style="left:66.6%" title="Ziel-LUFS"></div>
             </div>
-            <button id="btn-fl-master" class="studio-btn accent full-btn" style="margin-top:8px">
-              1-Klick Broadcast-Mastering (EBU R128)
-            </button>
-            <div id="fl-master-status" class="micro-status">Passt aktive Busse atomar (Undo-fähig) auf Ziel-LUFS bei ≤ -1.0 dBTP an.</div>
+
+            <div class="fl-rta-box" title="32-Band RTA Master-Spektrum (30 Hz – 18 kHz) &amp; Phasenkorrelation">
+              <div class="fl-rta-head">
+                <span>MASTER RTA-SPEKTRUM (30 HZ – 18 KHZ)</span>
+                <span id="fl-phase-val" class="mono">Phase +1.00</span>
+              </div>
+              <canvas id="fl-rta-canvas" width="300" height="68"></canvas>
+            </div>
+
+            <div id="fl-master-status" class="micro-status">Analysiert Spektrum, Rauschen, 50/60 Hz Brummen, LRA &amp; True Peak und baut automatisch eine nicht-destruktive Profi-Mastering-Kette (1 Undo-Schritt).</div>
+
+            <div id="fl-diag-list" class="fl-diag-list hidden"></div>
+
+            <details id="fl-pro-drawer" class="fl-pro-drawer">
+              <summary class="fl-pro-summary">Master-Chain Feintuning (EQ · Multiband · Limiter)</summary>
+              <div class="resolve-sliders compact-sliders fl-pro-sliders">
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Ziel-Lautheit (LUFS)</span><span id="val-fm-lufs" class="num-val">-16.0</span></div>
+                  <input type="range" id="sl-fm-lufs" class="r-range" min="-24" max="-10" step="0.5" value="-16" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>True-Peak Ceiling (dBTP)</span><span id="val-fm-ceiling" class="num-val">-1.0</span></div>
+                  <input type="range" id="sl-fm-ceiling" class="r-range" min="-3.0" max="-0.2" step="0.1" value="-1.0" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Spektral-Denoiser (STFT)</span><span id="val-fm-denoise" class="num-val">0%</span></div>
+                  <input type="range" id="sl-fm-denoise" class="r-range" min="0" max="1" step="0.02" value="0" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Vocal Rider / Auto-Leveler</span><span id="val-fm-leveler" class="num-val">0%</span></div>
+                  <input type="range" id="sl-fm-leveler" class="r-range" min="0" max="1" step="0.02" value="0" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>3-Band LR4 Multiband-Comp</span><span id="val-fm-multiband" class="num-val">0%</span></div>
+                  <input type="range" id="sl-fm-multiband" class="r-range" min="0" max="1" step="0.02" value="0" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Split-Band De-Esser</span><span id="val-fm-deess" class="num-val">0%</span></div>
+                  <input type="range" id="sl-fm-deess" class="r-range" min="0" max="1" step="0.02" value="0" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Tape Warmth / Sättigung</span><span id="val-fm-warmth" class="num-val">0%</span></div>
+                  <input type="range" id="sl-fm-warmth" class="r-range" min="0" max="1" step="0.02" value="0" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Mid/Side Stereo-Breite</span><span id="val-fm-width" class="num-val">100%</span></div>
+                  <input type="range" id="sl-fm-width" class="r-range" min="0.5" max="1.5" step="0.02" value="1.0" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Bass-Mono Crossover (Hz)</span><span id="val-fm-bassmono" class="num-val">Aus</span></div>
+                  <input type="range" id="sl-fm-bassmono" class="r-range" min="0" max="220" step="10" value="0" />
+                </div>
+                <div class="r-slider-row">
+                  <div class="r-slider-head"><span>Voice-Carve Musik-EQ (dB)</span><span id="val-fm-carve" class="num-val">0.0 dB</span></div>
+                  <input type="range" id="sl-fm-carve" class="r-range" min="-9" max="0" step="0.5" value="0" />
+                </div>
+              </div>
+              <div id="fl-eq-pills" class="fl-eq-pills"></div>
+            </details>
           </div>
 
           <div class="insp-section">

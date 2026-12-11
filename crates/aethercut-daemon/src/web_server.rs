@@ -179,6 +179,9 @@ pub fn build_router(state: WebState, static_dist_dir: PathBuf) -> Router {
         .route("/api/audio/bus", post(api_audio_bus))
         .route("/api/audio/bus_ducking", post(api_audio_bus_ducking))
         .route("/api/audio/master", post(api_audio_master))
+        .route("/api/audio/master/analyze", get(api_audio_master_analyze))
+        .route("/api/audio/master/auto", post(api_audio_master_auto))
+        .route("/api/audio/master/config", post(api_audio_master_config))
         .route("/api/audio/clip_analyze", get(api_audio_clip_analyze))
         .route("/api/audio/clip_normalize", post(api_audio_clip_normalize))
         .route("/api/audio/clip_remove_silences", post(api_audio_clip_remove_silences))
@@ -620,35 +623,51 @@ async fn api_track_solo(
     }
 }
 
-async fn api_audio_mix(State(st): State<WebState>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct AudioMixQuery {
+    #[serde(default)]
+    bypass_master: Option<u8>,
+}
+
+async fn api_audio_mix(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<AudioMixQuery>,
+) -> Response {
     if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
         return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
     }
+    let bypass_master = q.bypass_master.unwrap_or(0) != 0;
     let current_rev = st.engine.project_snapshot().revision_id;
-    if let Some((cached_rev, peak_db, wav)) = st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-        && *cached_rev == current_rev {
-            return (
-                [
-                    (header::CONTENT_TYPE, "audio/wav".to_string()),
-                    (header::CACHE_CONTROL, "no-store".to_string()),
-                    (
-                        header::HeaderName::from_static("x-aethercut-revision"),
-                        cached_rev.to_string(),
-                    ),
-                    (
-                        header::HeaderName::from_static("x-aethercut-peak-dbfs"),
-                        format!("{peak_db:.2}"),
-                    ),
-                ],
-                wav.clone(),
-            )
-                .into_response();
-        }
+    if !bypass_master
+        && let Some((cached_rev, peak_db, wav)) = st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && *cached_rev == current_rev
+    {
+        return (
+            [
+                (header::CONTENT_TYPE, "audio/wav".to_string()),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+                (
+                    header::HeaderName::from_static("x-aethercut-revision"),
+                    cached_rev.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aethercut-peak-dbfs"),
+                    format!("{peak_db:.2}"),
+                ),
+            ],
+            wav.clone(),
+        )
+            .into_response();
+    }
 
     let eng = st.engine.clone();
-    match tokio::task::spawn_blocking(move || eng.render_timeline_audio_wav()).await {
+    match tokio::task::spawn_blocking(move || eng.render_timeline_audio_wav_ab(bypass_master)).await {
         Ok(Ok((rev, report, wav))) => {
-            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((rev, report.peak_dbfs, wav.clone()));
+            if !bypass_master {
+                *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((rev, report.peak_dbfs, wav.clone()));
+            }
             (
                 [
                     (header::CONTENT_TYPE, "audio/wav".to_string()),
@@ -2621,7 +2640,11 @@ async fn api_audio_bus(
 #[derive(Deserialize)]
 struct AudioMasterBody {
     #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
     target_lufs: Option<f32>,
+    #[serde(default)]
+    reference_clip_id: Option<String>,
 }
 
 async fn api_audio_master(
@@ -2632,16 +2655,115 @@ async fn api_audio_master(
     if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
         return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
     }
-    let target = body
-        .target_lufs
-        .unwrap_or_else(|| st.admin_config.lock().unwrap_or_else(|e| e.into_inner()).broadcast.target_lufs);
+    let target = if body.profile.is_some() {
+        body.target_lufs
+    } else {
+        Some(body.target_lufs.unwrap_or_else(|| {
+            st.admin_config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .broadcast
+                .target_lufs
+        }))
+    };
     let eng = st.engine.clone();
-    match tokio::task::spawn_blocking(move || eng.audio_master_timeline_to_lufs(target)).await {
+    let profile = body.profile;
+    let ref_clip = body.reference_clip_id;
+    match tokio::task::spawn_blocking(move || {
+        eng.audio_ai_auto_master(profile.as_deref(), target, ref_clip.as_deref())
+    })
+    .await
+    {
         Ok(Ok(val)) => {
             *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             Json(val).into_response()
         }
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AudioMasterAnalyzeQuery {
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    target_lufs: Option<f32>,
+    #[serde(default)]
+    reference_clip_id: Option<String>,
+}
+
+async fn api_audio_master_analyze(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<AudioMasterAnalyzeQuery>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || {
+        eng.audio_master_analyze(
+            q.profile.as_deref(),
+            q.target_lufs,
+            q.reference_clip_id.as_deref(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_audio_master_auto(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<AudioMasterBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || {
+        eng.audio_ai_auto_master(
+            body.profile.as_deref(),
+            body.target_lufs,
+            body.reference_clip_id.as_deref(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(val)) => {
+            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            Json(val).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AudioMasterConfigBody {
+    master_audio: aethercut_ir::MasterBusDsp,
+}
+
+async fn api_audio_master_config(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<AudioMasterConfigBody>,
+) -> Response {
+    if !st.is_allowed_origin(&headers) || !st.is_valid_token(&headers) {
+        return (StatusCode::FORBIDDEN, "Unauthorized").into_response();
+    }
+    let eng = st.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.audio_set_master_dsp(body.master_audio)).await {
+        Ok(Ok(val)) => {
+            *st.audio_mix_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            Json(val).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

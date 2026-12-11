@@ -542,4 +542,51 @@ mod tests {
         assert_eq!(rev.tracks[0].clips.len(), 3);
         assert_eq!(ids.len(), 3, "RippleDelete produced duplicate clip IDs!");
     }
+
+    #[test]
+    fn master_audio_dsp_is_backward_compatible_and_undoable() {
+        // Legacy project JSON without `master_audio` field must deserialize with disabled default
+        let doc = ProjectDocument::new("LegacyProj", CanvasSpec::default());
+        let mut json_val = serde_json::to_value(&doc).unwrap();
+        json_val.as_object_mut().unwrap().remove("master_audio");
+        let legacy: ProjectDocument = serde_json::from_value(json_val).unwrap();
+        assert!(!legacy.master_audio.enabled);
+
+        let mut store = IrStore::new(legacy);
+        let pro = crate::schema::MasterBusDsp {
+            enabled: true,
+            profile: "youtube".into(),
+            target_lufs: -14.0,
+            denoise_strength: 0.45,
+            multiband_enabled: true,
+            multiband_amount: 0.5,
+            eq_bands: vec![crate::schema::MasterEqBand {
+                freq_hz: 210.0,
+                gain_db: -2.0,
+                q: 1.2,
+                kind: "peak".into(),
+            }],
+            ..Default::default()
+        };
+
+        let rev1 = store
+            .apply_transaction(IrTransaction {
+                base_revision_id: 0,
+                reason: "enable pro master".into(),
+                ops: vec![IrOp::SetMasterAudioDsp {
+                    master_audio: Box::new(pro.clone()),
+                }],
+            })
+            .unwrap();
+        assert!(rev1.master_audio.enabled);
+        assert_eq!(rev1.master_audio.target_lufs, -14.0);
+        assert_eq!(rev1.master_audio.eq_bands.len(), 1);
+
+        let undone = store.undo().unwrap();
+        assert!(!undone.master_audio.enabled);
+
+        let redone = store.redo().unwrap();
+        assert!(redone.master_audio.enabled);
+        assert_eq!(redone.master_audio, pro);
+    }
 }

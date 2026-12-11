@@ -9,6 +9,7 @@ aethercut-ir = { path = "../aethercut-ir" }
 thiserror.workspace = true
 serde.workspace = true
 rubato.workspace = true
+rustfft.workspace = true
 audioadapter-buffers = "5.2"
 
 [lints]

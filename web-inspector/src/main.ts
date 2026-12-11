@@ -766,6 +766,8 @@ function applyMasterGain() {
   updateAudioUiIndicators(false);
 }
 
+let audioMasterBypassAb = false;
+
 async function preloadAudioMixBytes(rev: number): Promise<ArrayBuffer | null> {
   if (audioRawWavRev === rev && audioRawWavBytes) {
     return audioRawWavBytes;
@@ -781,7 +783,8 @@ async function preloadAudioMixBytes(rev: number): Promise<ArrayBuffer | null> {
   }
   updateAudioUiIndicators(true);
 
-  const p = fetch(`/api/audio/mix?rev=${rev}`, {
+  const abParam = audioMasterBypassAb ? "&bypass_master=1" : "";
+  const p = fetch(`/api/audio/mix?rev=${rev}${abParam}`, {
     headers: sessionToken ? { "X-AetherCut-Token": sessionToken } : {},
   })
     .then(async (res) => {
@@ -3870,11 +3873,43 @@ const refreshAudioMixNow = async () => {
   }
 };
 
+const setAudioMasterBypassAb = async (bypass: boolean) => {
+  if (audioMasterBypassAb === bypass) return;
+  const wasPlaying = playing;
+  const resumeSession = playSessionId;
+  const resumeTick = currentTick;
+  if (wasPlaying) {
+    stopAudioSource();
+  }
+  audioMasterBypassAb = bypass;
+  await refreshAudioMixNow();
+  if (wasPlaying && playing && playSessionId === resumeSession) {
+    await startSyncedAudio(resumeSession, Math.max(0, resumeTick / TICKS_PER_SEC));
+  }
+};
+
 const studioV4 = initStudioV4({
   fetchJson,
   refreshState,
   refreshAudioMix: refreshAudioMixNow,
-  onProjectChanged: clearProjectMediaCaches,
+  setAudioMasterBypass: setAudioMasterBypassAb,
+  getAvailableAudioClips: () => {
+    const out: Array<{ id: string; label: string }> = [];
+    if (!details) return out;
+    for (const tr of details.tracks) {
+      for (const c of tr.clips) {
+        const asset = details.assets.find((a) => a.id === c.asset_id);
+        if (asset && (asset.kind === "audio" || asset.kind === "video")) {
+          out.push({ id: c.id, label: `${tr.name} · ${c.id}` });
+        }
+      }
+    }
+    return out;
+  },
+  onProjectChanged: () => {
+    audioMasterBypassAb = false;
+    clearProjectMediaCaches();
+  },
   getPlayheadTick: () => currentTick,
   getSelectedClipId: () => selectedClipId,
   openAdminRouting: () => {

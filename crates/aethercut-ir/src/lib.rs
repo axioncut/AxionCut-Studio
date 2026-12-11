@@ -23,9 +23,9 @@ pub use ops::{IrError, IrOp, IrTransaction};
 pub use persist::{load_project, save_atomic};
 pub use schema::{
     AssetKind, AssetRecord, AudioBusId, AudioBusSettings, BlendMode, BrandKit, CanvasSpec, Clip,
-    ClipAudioDsp, ClipAudioSpec, ColorBranch, Marker, OutputColorSpace, ProjectDocument,
-    SidechainDuckConfig, Track, TrackKind, Transform2D, TransitionKind, TransitionSpec, WordAnchor,
-    WorkingColorSpace, IR_SCHEMA_VERSION,
+    ClipAudioDsp, ClipAudioSpec, ColorBranch, Marker, MasterBusDsp, MasterEqBand, OutputColorSpace,
+    ProjectDocument, SidechainDuckConfig, Track, TrackKind, Transform2D, TransitionKind,
+    TransitionSpec, WordAnchor, WorkingColorSpace, IR_SCHEMA_VERSION,
 };
 pub use time::{
     AudioCadenceAccumulator, FrameRate, Tick, TimeError, TICKS_PER_MS, TICKS_PER_SEC, TICKS_PER_US,

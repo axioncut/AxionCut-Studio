@@ -3,7 +3,8 @@
 use crate::dag::{DagError, EffectDag};
 use crate::schema::{
     AssetRecord, AudioBusId, AudioBusSettings, BlendMode, BrandKit, Clip, ClipAudioSpec, Marker,
-    ProjectDocument, SidechainDuckConfig, Track, TrackKind, Transform2D, TransitionSpec,
+    MasterBusDsp, ProjectDocument, SidechainDuckConfig, Track, TrackKind, Transform2D,
+    TransitionSpec,
 };
 use crate::time::Tick;
 use schemars::JsonSchema;
@@ -140,6 +141,9 @@ pub enum IrOp {
     SetAudioBusDucking {
         bus: AudioBusId,
         sidechain_duck: Option<SidechainDuckConfig>,
+    },
+    SetMasterAudioDsp {
+        master_audio: Box<MasterBusDsp>,
     },
     SetBrandKit {
         brand_kit: BrandKit,
@@ -636,6 +640,44 @@ pub fn apply_op(doc: &mut ProjectDocument, op: IrOp) -> Result<(), IrError> {
                 }
             let entry = doc.audio_buses.entry(bus).or_default();
             entry.sidechain_duck = sidechain_duck;
+            Ok(())
+        }
+        IrOp::SetMasterAudioDsp { master_audio } => {
+            let m = *master_audio;
+            if !m.target_lufs.is_finite() || !(-30.0..=-6.0).contains(&m.target_lufs) {
+                return Err(IrError::InvalidRange(
+                    "master target_lufs must be finite within [-30.0, -6.0]".into(),
+                ));
+            }
+            if !m.ceiling_dbtp.is_finite() || !(-6.0..=-0.1).contains(&m.ceiling_dbtp) {
+                return Err(IrError::InvalidRange(
+                    "master ceiling_dbtp must be finite within [-6.0, -0.1]".into(),
+                ));
+            }
+            if !m.stereo_width.is_finite() || !(0.0..=2.0).contains(&m.stereo_width) {
+                return Err(IrError::InvalidRange(
+                    "master stereo_width must be finite within [0.0, 2.0]".into(),
+                ));
+            }
+            if m.eq_bands.len() > 12 {
+                return Err(IrError::InvalidRange(
+                    "master eq_bands cannot exceed 12 bands".into(),
+                ));
+            }
+            for b in &m.eq_bands {
+                if !b.freq_hz.is_finite()
+                    || !(20.0..=20_000.0).contains(&b.freq_hz)
+                    || !b.gain_db.is_finite()
+                    || !(-18.0..=18.0).contains(&b.gain_db)
+                    || !b.q.is_finite()
+                    || !(0.2..=20.0).contains(&b.q)
+                {
+                    return Err(IrError::InvalidRange(
+                        "invalid master eq band parameters".into(),
+                    ));
+                }
+            }
+            doc.master_audio = m;
             Ok(())
         }
         IrOp::SetBrandKit { brand_kit } => {

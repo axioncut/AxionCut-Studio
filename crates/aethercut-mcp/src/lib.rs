@@ -776,4 +776,103 @@ mod gate1_e2e_test {
 
         let _ = std::fs::remove_dir_all(&work_dir);
     }
+
+    #[test]
+    fn pro_ai_auto_master_timeline_ab_and_undo_work() {
+        let mic_wav = fixture("sync_ext_mic.wav");
+        if !mic_wav.exists() {
+            return;
+        }
+
+        let engine = AetherEngine::new(None).unwrap();
+        dispatch_tool(
+            &engine,
+            "project.create",
+            json!({
+                "name": "AiMasterE2E",
+                "width": 960,
+                "height": 540,
+                "fps_num": 30,
+                "fps_den": 1
+            }),
+        )
+        .unwrap();
+
+        let _imp = dispatch_tool(
+            &engine,
+            "media.import",
+            json!({
+                "asset_id": "a_voice",
+                "path": mic_wav.to_string_lossy(),
+                "color_branch": "camera"
+            }),
+        )
+        .unwrap();
+        let snap_after_imp = engine.project_snapshot();
+        let dur_ticks = snap_after_imp.assets.get("a_voice").unwrap().duration_ticks;
+        let rev_after_imp = snap_after_imp.revision_id;
+
+        dispatch_tool(
+            &engine,
+            "project.apply_patch",
+            json!({
+                "transaction": {
+                    "base_revision_id": rev_after_imp,
+                    "reason": "place voice clip",
+                    "ops": [
+                        { "op": "add_track", "id": "a1", "name": "Voice", "kind": "audio" },
+                        {
+                            "op": "place_clip",
+                            "track_id": "a1",
+                            "clip": {
+                                "id": "c_voice",
+                                "asset_id": "a_voice",
+                                "timeline_start": 0,
+                                "duration": dur_ticks,
+                                "source_in": 0
+                            }
+                        }
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+
+        // Pre-master state: master_audio disabled by default
+        assert!(!engine.project_snapshot().master_audio.enabled);
+
+        // Run Pro AI Auto-Master for YouTube (-14 LUFS)
+        let res = dispatch_tool(
+            &engine,
+            "audio.ai_auto_master",
+            json!({ "profile": "youtube" }),
+        )
+        .unwrap();
+        assert_eq!(res["applied"], true);
+        assert_eq!(res["profile"], "youtube");
+        let after_lufs = res["after_lufs"].as_f64().unwrap();
+        let after_tp = res["after_true_peak_dbtp"].as_f64().unwrap();
+        assert!(
+            (after_lufs - (-14.0)).abs() <= 0.6,
+            "expected YouTube -14 LUFS ±0.6, got {after_lufs:.2}"
+        );
+        assert!(
+            after_tp <= -0.95,
+            "expected True Peak <= -1.0 dBTP, got {after_tp:.2}"
+        );
+        assert!(!res["diagnostics"].as_array().unwrap().is_empty());
+        assert!(engine.project_snapshot().master_audio.enabled);
+
+        // Verify loudness-matched A/B WAV rendering produces valid stereo WAVs for both A and B
+        let (_rev_a, _rep_a, wav_a) = engine.render_timeline_audio_wav_ab(false).unwrap();
+        let (_rev_b, _rep_b, wav_b) = engine.render_timeline_audio_wav_ab(true).unwrap();
+        assert_eq!(&wav_a[..4], b"RIFF");
+        assert_eq!(&wav_b[..4], b"RIFF");
+        assert_eq!(wav_a.len(), wav_b.len());
+        assert_ne!(wav_a, wav_b, "mastered A and unmastered B WAVs must differ");
+
+        // Undo cleanly restores disabled master_audio
+        engine.project_undo().unwrap();
+        assert!(!engine.project_snapshot().master_audio.enabled);
+    }
 }

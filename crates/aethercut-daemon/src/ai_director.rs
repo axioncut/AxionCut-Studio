@@ -92,6 +92,8 @@ enum PlannedAction {
     MasterAudioLufs {
         #[serde(default)]
         target_lufs: Option<f32>,
+        #[serde(default)]
+        profile: Option<String>,
     },
     AddTrack {
         kind: String,
@@ -341,7 +343,7 @@ Erlaubte Action-Objekte in "actions":
 - {"type":"set_blend_mode","clip_id":null,"mode":"normal"|"screen"|"add"|"multiply"|"overlay"}
 - {"type":"set_color_preset","clip_id":null,"preset":"warm"|"cinema"|"cool"|"vivid"|"bw"|"reset"}
 - {"type":"set_audio_bus","bus":"voice"|"screencast"|"music"|"sfx"|"ambience","gain_db":-6.0,"muted":false}
-- {"type":"master_audio_lufs","target_lufs":-16.0}
+- {"type":"master_audio_lufs","profile":"youtube"|"podcast"|"broadcast_ebu"|"reels"|"cinema"|"music","target_lufs":-16.0}
 - {"type":"add_track","kind":"video"|"audio","name":"Video Neu"}
 - {"type":"add_marker","label":"Kapitelname","is_chapter":true}
 - {"type":"create_lower_third","title":"Titel","subtitle":"Untertitel","accent_hex":"#F59E0B","duration_ms":4500}
@@ -686,15 +688,38 @@ fn parse_offline_director_plan(
         notes.push("Color-Grading zurückgesetzt".into());
     }
 
-    // Broadcast EBU R128 Audio Mastering
-    if low.contains("lufs") || low.contains("master") || low.contains("lautheit") || low.contains("normalisier") {
-        let target = extract_signed_number(&low)
-            .filter(|v| (-24.0..=-10.0).contains(v))
-            .unwrap_or(default_lufs);
+    // Pro AI Broadcast / EBU R128 Audio Mastering
+    if low.contains("lufs")
+        || low.contains("master")
+        || low.contains("lautheit")
+        || low.contains("normalisier")
+        || low.contains("entrausch")
+        || low.contains("denoise")
+        || low.contains("profi audio")
+    {
+        let profile = if low.contains("youtube") || low.contains("yt") {
+            Some("youtube".to_string())
+        } else if low.contains("podcast") || low.contains("stimme") || low.contains("voice") {
+            Some("podcast".to_string())
+        } else if low.contains("broadcast") || low.contains("ebu") || low.contains("tv") || low.contains("radio") {
+            Some("broadcast_ebu".to_string())
+        } else if low.contains("reel") || low.contains("short") || low.contains("tiktok") || low.contains("social") {
+            Some("reels".to_string())
+        } else if low.contains("kino") || low.contains("cinema") || low.contains("doku") || low.contains("film") {
+            Some("cinema".to_string())
+        } else if low.contains("musik") || low.contains("music") || low.contains("soundtrack") {
+            Some("music".to_string())
+        } else {
+            None
+        };
+        let explicit_lufs = extract_signed_number(&low).filter(|v| (-24.0..=-10.0).contains(v));
+        let target = explicit_lufs.or_else(|| if profile.is_some() { None } else { Some(default_lufs) });
         actions.push(PlannedAction::MasterAudioLufs {
-            target_lufs: Some(target),
+            target_lufs: target,
+            profile: profile.clone(),
         });
-        notes.push(format!("Fairlight EBU R128 Auto-Mastering ({target:.1} LUFS)"));
+        let label = profile.as_deref().unwrap_or("EBU R128");
+        notes.push(format!("Fairlight KI Profi-Auto-Mastering ({label})"));
     } else if (low.contains("musik") || low.contains("music") || low.contains("stimme") || low.contains("voice") || low.contains("atmo"))
         && let Some(db) = extract_signed_number(&low) {
             let bus = if low.contains("musik") || low.contains("music") {
@@ -1061,15 +1086,22 @@ fn execute_planned_action(
                 },
             }
         }
-        PlannedAction::MasterAudioLufs { target_lufs } => {
-            let target = target_lufs.unwrap_or(cfg.broadcast.target_lufs);
-            match engine.audio_master_timeline_to_lufs(target) {
+        PlannedAction::MasterAudioLufs {
+            target_lufs,
+            profile,
+        } => {
+            let target = if profile.is_some() {
+                target_lufs
+            } else {
+                Some(target_lufs.unwrap_or(cfg.broadcast.target_lufs))
+            };
+            match engine.audio_ai_auto_master(profile.as_deref(), target, None) {
                 Ok(val) => AiActionExecution {
                     action: "master_audio_lufs".into(),
                     ok: true,
                     summary: val["message"]
                         .as_str()
-                        .unwrap_or("Broadcast-Mastering abgeschlossen.")
+                        .unwrap_or("KI Profi-Mastering abgeschlossen.")
                         .to_string(),
                 },
                 Err(e) => AiActionExecution {

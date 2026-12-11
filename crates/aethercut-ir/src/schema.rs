@@ -502,6 +502,121 @@ impl Default for AudioBusSettings {
     }
 }
 
+fn default_master_eq_q() -> f32 {
+    1.0
+}
+fn default_master_eq_kind() -> String {
+    "peak".into()
+}
+fn default_master_profile() -> String {
+    "podcast".into()
+}
+fn default_true_peak_ceiling() -> f32 {
+    -1.0
+}
+fn default_stereo_width() -> f32 {
+    1.0
+}
+fn default_true() -> bool {
+    true
+}
+
+/// Parametric / shelving / notch band inside the non-destructive master mastering EQ.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MasterEqBand {
+    /// Center / corner frequency in Hz (`20.0..=20000.0`).
+    pub freq_hz: f32,
+    /// Gain in dB (`-12.0..=+12.0`, ignored for `"notch"`).
+    pub gain_db: f32,
+    /// Quality factor / slope (`0.3..=16.0`).
+    #[serde(default = "default_master_eq_q")]
+    pub q: f32,
+    /// Filter topology: `"low_shelf"` | `"peak"` | `"high_shelf"` | `"notch"`.
+    #[serde(default = "default_master_eq_kind")]
+    pub kind: String,
+}
+
+/// Non-destructive Pro AI Master Bus DSP chain evaluated identically for live preview and MP4 export.
+/// Defaults to `enabled: false` for 100% backwards compatibility with existing projects.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MasterBusDsp {
+    /// Master chain active flag (`false` = bit-exact bypass).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Mastering profile id (`"youtube"`, `"podcast"`, `"broadcast_ebu"`, `"reels"`, `"cinema"`, `"music"`, `"custom"`).
+    #[serde(default = "default_master_profile")]
+    pub profile: String,
+    /// Target EBU R128 Integrated Loudness in LUFS (`-24.0..=-10.0`).
+    #[serde(default = "default_loudness_lufs")]
+    pub target_lufs: f32,
+    /// 4x-oversampled True-Peak ceiling in dBTP (`-3.0..=-0.1`).
+    #[serde(default = "default_true_peak_ceiling")]
+    pub ceiling_dbtp: f32,
+    /// Sub-sonic 24 dB/oct Butterworth HPF cutoff in Hz (`0.0` = off, typical `28–35 Hz`).
+    #[serde(default)]
+    pub hpf_hz: f32,
+    /// Mains hum notch fundamental in Hz (`0.0` = off, `50.0` or `60.0` Hz + 2nd/3rd harmonics).
+    #[serde(default)]
+    pub dehum_hz: f32,
+    /// STFT spectral Wiener denoiser strength (`0.0..=1.0`, 0 MB VRAM).
+    #[serde(default)]
+    pub denoise_strength: f32,
+    /// Program Auto-Leveler / Vocal Rider strength (`0.0..=1.0`).
+    #[serde(default)]
+    pub auto_leveler_strength: f32,
+    /// AI-matched or user-edited multi-band parametric mastering EQ (up to 8 bands).
+    #[serde(default)]
+    pub eq_bands: Vec<MasterEqBand>,
+    /// Phase-coherent 3-band Linkwitz-Riley LR4 multiband compressor enabled.
+    #[serde(default)]
+    pub multiband_enabled: bool,
+    /// Multiband dynamics intensity (`0.0..=1.0`).
+    #[serde(default)]
+    pub multiband_amount: f32,
+    /// Adaptive split-band 6.5 kHz de-esser strength (`0.0..=1.0`).
+    #[serde(default)]
+    pub deesser_strength: f32,
+    /// Mid/Side stereo width (`0.0` = mono, `1.0` = neutral, `1.5` = wide).
+    #[serde(default = "default_stereo_width")]
+    pub stereo_width: f32,
+    /// Bass Mono Maker crossover frequency in Hz (`0.0` = off, typical `120 Hz`).
+    #[serde(default)]
+    pub bass_mono_hz: f32,
+    /// Subtle analog tape warmth / soft-clipping before limiter (`0.0..=1.0`).
+    #[serde(default)]
+    pub warmth: f32,
+    /// Voice-Carve dynamic sidechain EQ on Music bus at 1–4 kHz when Voice speaks (`-12.0..=0.0` dB).
+    #[serde(default)]
+    pub voice_carve_db: f32,
+    /// 2-Pass EBU R128 loudness matching + 4x-oversampled lookahead brickwall True-Peak limiter.
+    #[serde(default = "default_true")]
+    pub limiter_enabled: bool,
+}
+
+impl Default for MasterBusDsp {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            profile: default_master_profile(),
+            target_lufs: default_loudness_lufs(),
+            ceiling_dbtp: default_true_peak_ceiling(),
+            hpf_hz: 0.0,
+            dehum_hz: 0.0,
+            denoise_strength: 0.0,
+            auto_leveler_strength: 0.0,
+            eq_bands: Vec::new(),
+            multiband_enabled: false,
+            multiband_amount: 0.0,
+            deesser_strength: 0.0,
+            stereo_width: default_stereo_width(),
+            bass_mono_hz: 0.0,
+            warmth: 0.0,
+            voice_carve_db: 0.0,
+            limiter_enabled: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectDocument {
     pub schema_version: String,
@@ -518,6 +633,8 @@ pub struct ProjectDocument {
     pub tracks: Vec<Track>,
     #[serde(default)]
     pub audio_buses: IndexMap<AudioBusId, AudioBusSettings>,
+    #[serde(default)]
+    pub master_audio: MasterBusDsp,
     #[serde(default)]
     pub markers: Vec<Marker>,
     #[serde(default)]
@@ -559,6 +676,7 @@ impl ProjectDocument {
             assets: IndexMap::new(),
             tracks: Vec::new(),
             audio_buses,
+            master_audio: MasterBusDsp::default(),
             markers: Vec::new(),
             i18n_strings: IndexMap::new(),
         }

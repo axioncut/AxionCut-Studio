@@ -2,10 +2,11 @@
 //! Inspection (Frame & Contact Sheet), and Async Export Jobs.
 
 use aethercut_audio::{
-    AudioMixReport, BroadcastChainConfig, LoudnessReport, SourceAudio, apply_sidechain_ducking,
-    detect_silence_regions, master_broadcast_ebu_r128, measure_ebu_r128_lufs,
-    measure_true_peak_dbtp, process_clip_dsp, process_voice_chain, render_timeline_audio,
-    resample_stereo_f32,
+    AudioMixReport, BroadcastChainConfig, LoudnessReport, MasteringProfile, SourceAudio,
+    analyze_master_audio, apply_sidechain_ducking, detect_silence_regions,
+    master_broadcast_ebu_r128, measure_ebu_r128_lufs, measure_true_peak_dbtp, plan_ai_mastering,
+    process_clip_dsp, process_voice_chain, render_timeline_audio,
+    render_timeline_audio_with_options, resample_stereo_f32,
 };
 use aethercut_gfx_native::{NativeGfxEngine, NativeOverlayTemplate};
 use aethercut_gfx_web::{OfflineSandboxConfig, WebGfxBridge, WebTemplateSpec};
@@ -36,9 +37,10 @@ use aethercut_io::{
 };
 use aethercut_ir::{
     AetherLockManifest, Animatable, CanvasSpec, ChapterEntry, ClipAudioDsp, ColorBranch, FrameRate,
-    I18nCatalog, IrOp, IrStore, IrTransaction, Keyframe, ProjectDocument, SidechainDuckConfig,
-    SubtitleCue, TICKS_PER_MS, TICKS_PER_SEC, Tick, collect_project_archive, export_chapters,
-    export_srt, export_webvtt, format_timecode, load_project, save_atomic, ticks_to_samples_floor,
+    I18nCatalog, IrOp, IrStore, IrTransaction, Keyframe, MasterBusDsp, ProjectDocument,
+    SidechainDuckConfig, SubtitleCue, TICKS_PER_MS, TICKS_PER_SEC, Tick, collect_project_archive,
+    export_chapters, export_srt, export_webvtt, format_timecode, load_project, save_atomic,
+    ticks_to_samples_floor,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1052,6 +1054,15 @@ impl AetherEngine {
 
     /// Render the active timeline mix into stereo f32 and measure EBU R128 loudness & true peak.
     pub fn render_timeline_audio_f32(&self) -> anyhow::Result<(u64, AudioMixReport, Vec<f32>)> {
+        self.render_timeline_audio_f32_opt(false)
+    }
+
+    /// Render the active timeline mix into stereo f32 with optional master-bus bypass
+    /// (used for clean pre-master AI spectral analysis & loudness-matched A/B listening).
+    pub fn render_timeline_audio_f32_opt(
+        &self,
+        bypass_master: bool,
+    ) -> anyhow::Result<(u64, AudioMixReport, Vec<f32>)> {
         let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
         let mut sources: HashMap<String, SourceAudio> = HashMap::new();
         let mut needed_ids: Vec<String> = Vec::new();
@@ -1084,7 +1095,7 @@ impl AetherEngine {
             let cached = self
                 .audio_source_cache
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .get(&cache_key)
                 .cloned();
             if let Some(src) = cached {
@@ -1106,116 +1117,236 @@ impl AetherEngine {
                 sources.insert(aid, src);
             }
         }
-        let (mixed, report) = render_timeline_audio(&doc, &sources)?;
+        let (mixed, report) = render_timeline_audio_with_options(&doc, &sources, bypass_master)?;
         Ok((doc.revision_id, report, mixed))
     }
 
-    /// Measure real EBU R128 Integrated Loudness (LUFS) & True Peak (dBTP) of the timeline mix.
-    pub fn audio_measure_timeline_ebu_r128(&self) -> anyhow::Result<serde_json::Value> {
-        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
-        let (_rev, report, mixed) = self.render_timeline_audio_f32()?;
-        let integrated_lufs = measure_ebu_r128_lufs(&mixed) as f32;
-        let true_peak_dbtp = measure_true_peak_dbtp(&mixed) as f32;
-        Ok(serde_json::json!({
-            "revision_id": doc.revision_id,
-            "target_lufs": doc.canvas.loudness_target_lufs,
-            "integrated_lufs": integrated_lufs,
-            "true_peak_dbtp": true_peak_dbtp,
-            "peak_dbfs": report.peak_dbfs,
-            "clipped_samples": report.clipped_samples,
-            "total_frames": report.total_frames,
-            "sample_rate": report.sample_rate,
-            "audio_buses": doc.audio_buses,
-        }))
-    }
-
-    /// 1-Click Fairlight EBU R128 Auto-Mastering: adjusts active audio buses toward `target_lufs`
-    /// while respecting `-1.0 dBTP` true-peak ceiling in 1 atomic Undo-able OCC patch.
-    pub fn audio_master_timeline_to_lufs(&self, target_lufs: f32) -> anyhow::Result<serde_json::Value> {
-        let target = target_lufs.clamp(-24.0, -10.0);
-        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
-        let (_rev, report, mixed) = self.render_timeline_audio_f32()?;
-        let before_lufs = measure_ebu_r128_lufs(&mixed) as f32;
-        let before_tp = measure_true_peak_dbtp(&mixed) as f32;
-
-        if before_lufs <= -65.0 || report.total_frames == 0 {
-            return Ok(serde_json::json!({
-                "applied": false,
-                "message": "Keine hörbare Audio-Spur auf der Timeline vorhanden.",
-                "before_lufs": before_lufs,
-                "after_lufs": before_lufs,
-                "before_true_peak_dbtp": before_tp,
-                "after_true_peak_dbtp": before_tp,
-                "delta_db": 0.0,
-            }));
-        }
-
-        // Desired gain shift clamped to protect -1.0 dBTP true-peak ceiling
-        let raw_delta = target - before_lufs;
-        let max_safe_boost = (-1.0 - before_tp).max(-24.0);
-        let delta_db = raw_delta.min(max_safe_boost).clamp(-18.0, 18.0);
-
-        // Apply delta to all unmuted buses that have active clips on the timeline
-        let mut active_buses: Vec<aethercut_ir::AudioBusId> = Vec::new();
+    fn detect_active_voice_music_buses(doc: &ProjectDocument) -> (bool, bool) {
+        let mut has_voice = false;
+        let mut has_music = false;
         for track in &doc.tracks {
             if track.muted {
                 continue;
             }
             for clip in &track.clips {
-                if !clip.audio.muted && !active_buses.contains(&clip.audio.bus) {
-                    active_buses.push(clip.audio.bus);
+                if clip.audio.muted {
+                    continue;
+                }
+                let bus_muted = doc.audio_buses.get(&clip.audio.bus).is_some_and(|b| b.muted);
+                if bus_muted {
+                    continue;
+                }
+                match clip.audio.bus {
+                    aethercut_ir::AudioBusId::Voice => has_voice = true,
+                    aethercut_ir::AudioBusId::Music => has_music = true,
+                    _ => {}
                 }
             }
         }
-        if active_buses.is_empty() {
-            active_buses.push(aethercut_ir::AudioBusId::Voice);
-            active_buses.push(aethercut_ir::AudioBusId::Music);
+        (has_voice, has_music)
+    }
+
+    fn extract_reference_clip_bands(&self, doc: &ProjectDocument, clip_id: &str) -> Option<Vec<f32>> {
+        let clip = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == clip_id)?;
+        let asset = doc.assets.get(&clip.asset_id)?;
+        let buf = decode_audio_pcm_f32(&asset.path).ok()?;
+        let pcm_48k = resample_stereo_f32(&buf.samples, buf.sample_rate, 48_000, 0.0).ok()?;
+        let rep = analyze_master_audio(&pcm_48k);
+        Some(rep.ref_bands_db)
+    }
+
+    /// Measure real EBU R128 Integrated Loudness (LUFS), True Peak (dBTP), LRA, RTA & Master DSP state.
+    pub fn audio_measure_timeline_ebu_r128(&self) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
+        let (_rev, report, mixed) = self.render_timeline_audio_f32()?;
+        let analysis = analyze_master_audio(&mixed);
+        let active_target = if doc.master_audio.enabled {
+            doc.master_audio.target_lufs
+        } else {
+            doc.canvas.loudness_target_lufs
+        };
+        Ok(serde_json::json!({
+            "revision_id": doc.revision_id,
+            "target_lufs": active_target,
+            "integrated_lufs": analysis.integrated_lufs,
+            "true_peak_dbtp": analysis.true_peak_dbtp,
+            "lra_lu": analysis.lra_lu,
+            "short_term_max_lufs": analysis.short_term_max_lufs,
+            "momentary_max_lufs": analysis.momentary_max_lufs,
+            "crest_factor_db": analysis.crest_factor_db,
+            "noise_floor_dbfs": analysis.noise_floor_dbfs,
+            "snr_db": analysis.snr_db,
+            "phase_correlation": analysis.phase_correlation,
+            "hum_detected_hz": analysis.hum_detected_hz,
+            "rta_bins_db": analysis.rta_bins_db,
+            "peak_dbfs": report.peak_dbfs,
+            "clipped_samples": report.clipped_samples,
+            "total_frames": report.total_frames,
+            "sample_rate": report.sample_rate,
+            "audio_buses": doc.audio_buses,
+            "master_audio": doc.master_audio,
+        }))
+    }
+
+    /// Non-mutating AI spectral & dynamic analysis + suggested Pro Mastering plan.
+    pub fn audio_master_analyze(
+        &self,
+        profile_str: Option<&str>,
+        target_lufs: Option<f32>,
+        reference_clip_id: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
+        let (_rev, report, raw_mix) = self.render_timeline_audio_f32_opt(true)?;
+        let analysis = analyze_master_audio(&raw_mix);
+        let (has_voice, has_music) = Self::detect_active_voice_music_buses(&doc);
+        let profile = MasteringProfile::parse(profile_str.unwrap_or(&doc.master_audio.profile));
+        let ref_bands = reference_clip_id.and_then(|cid| self.extract_reference_clip_bands(&doc, cid));
+        let plan = plan_ai_mastering(
+            &analysis,
+            profile,
+            target_lufs,
+            has_voice,
+            has_music,
+            ref_bands.as_deref(),
+        );
+        Ok(serde_json::json!({
+            "total_frames": report.total_frames,
+            "has_voice_bus": has_voice,
+            "has_music_bus": has_music,
+            "analysis": analysis,
+            "plan": plan,
+            "current_master_audio": doc.master_audio,
+        }))
+    }
+
+    /// 1-Click Pro AI Automatic Mastering: analyzes raw pre-master timeline audio (STFT spectrum,
+    /// SNR, 50/60 Hz hum, sibilance, LRA, phase, voice/music masking), synthesizes a studio-grade
+    /// `MasterBusDsp` chain (HPF, De-Hum, Wiener Denoiser, Vocal Rider, Match EQ, 3-Band LR4 Multiband,
+    /// De-Esser, M/S Imager, Tape Warmth, Voice-Carve, 4x True-Peak Lookahead Limiter), and commits
+    /// it in 1 atomic Undo-able OCC patch.
+    pub fn audio_ai_auto_master(
+        &self,
+        profile_str: Option<&str>,
+        target_lufs: Option<f32>,
+        reference_clip_id: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
+        let (_rev, report, raw_mix) = self.render_timeline_audio_f32_opt(true)?;
+        let pre_analysis = analyze_master_audio(&raw_mix);
+
+        if pre_analysis.integrated_lufs <= -65.0 || report.total_frames == 0 {
+            return Ok(serde_json::json!({
+                "applied": false,
+                "message": "Keine hörbare Audio-Spur auf der Timeline vorhanden.",
+                "before_lufs": pre_analysis.integrated_lufs,
+                "after_lufs": pre_analysis.integrated_lufs,
+                "before_true_peak_dbtp": pre_analysis.true_peak_dbtp,
+                "after_true_peak_dbtp": pre_analysis.true_peak_dbtp,
+                "delta_db": 0.0,
+                "diagnostics": [],
+            }));
         }
 
-        let mut ops = Vec::new();
-        for bus in active_buses {
-            let cur = doc.audio_buses.get(&bus);
-            let cur_muted = cur.is_some_and(|b| b.muted);
-            if cur_muted {
-                continue;
+        let (has_voice, has_music) = Self::detect_active_voice_music_buses(&doc);
+        let profile = if let Some(p) = profile_str {
+            MasteringProfile::parse(p)
+        } else if let Some(t) = target_lufs {
+            if t <= -21.0 {
+                MasteringProfile::BroadcastEbu
+            } else if t <= -17.0 {
+                MasteringProfile::Cinema
+            } else if t <= -15.0 {
+                MasteringProfile::Podcast
+            } else if t >= -13.5 {
+                MasteringProfile::Reels
+            } else {
+                MasteringProfile::Youtube
             }
-            let cur_gain = cur.map_or(0.0, |b| b.gain_db);
-            let next_gain = (cur_gain + delta_db).clamp(-60.0, 24.0);
-            ops.push(IrOp::SetAudioBus {
-                bus,
-                gain_db: (next_gain * 10.0).round() / 10.0,
-                muted: false,
-            });
-        }
+        } else {
+            MasteringProfile::parse(&doc.master_audio.profile)
+        };
+        let ref_bands = reference_clip_id.and_then(|cid| self.extract_reference_clip_bands(&doc, cid));
+        let plan = plan_ai_mastering(
+            &pre_analysis,
+            profile,
+            target_lufs,
+            has_voice,
+            has_music,
+            ref_bands.as_deref(),
+        );
 
-        if !ops.is_empty() {
-            self.project_apply_patch(
-                IrTransaction {
-                    base_revision_id: doc.revision_id,
-                    reason: format!("fairlight.ebu_r128_master target={target:.1} LUFS ({delta_db:+.1} dB)"),
-                    ops,
-                },
-                false,
-            )?;
-        }
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!(
+                    "fairlight.ai_pro_master profile={} target={:.1} LUFS",
+                    plan.profile, plan.master_dsp.target_lufs
+                ),
+                ops: vec![IrOp::SetMasterAudioDsp {
+                    master_audio: Box::new(plan.master_dsp.clone()),
+                }],
+            },
+            false,
+        )?;
 
-        let (_rev2, _rep2, mix2) = self.render_timeline_audio_f32()?;
-        let after_lufs = measure_ebu_r128_lufs(&mix2) as f32;
-        let after_tp = measure_true_peak_dbtp(&mix2) as f32;
+        let (_rev2, _rep2, post_mix) = self.render_timeline_audio_f32_opt(false)?;
+        let post_analysis = analyze_master_audio(&post_mix);
+        let delta_db = ((post_analysis.integrated_lufs - pre_analysis.integrated_lufs) * 10.0).round() / 10.0;
 
         Ok(serde_json::json!({
             "applied": true,
-            "target_lufs": target,
-            "delta_db": (delta_db * 10.0).round() / 10.0,
-            "before_lufs": before_lufs,
-            "after_lufs": after_lufs,
-            "before_true_peak_dbtp": before_tp,
-            "after_true_peak_dbtp": after_tp,
+            "profile": plan.profile,
+            "profile_label": plan.profile_label,
+            "target_lufs": plan.master_dsp.target_lufs,
+            "delta_db": delta_db,
+            "before_lufs": pre_analysis.integrated_lufs,
+            "after_lufs": post_analysis.integrated_lufs,
+            "before_true_peak_dbtp": pre_analysis.true_peak_dbtp,
+            "after_true_peak_dbtp": post_analysis.true_peak_dbtp,
+            "before_lra_lu": pre_analysis.lra_lu,
+            "after_lra_lu": post_analysis.lra_lu,
+            "master_audio": plan.master_dsp,
+            "diagnostics": plan.diagnostics,
+            "analysis_before": pre_analysis,
+            "analysis_after": post_analysis,
             "message": format!(
-                "Broadcast-Mastering angewendet ({:+.1} dB): {:.1} → {:.1} LUFS (True Peak {:.1} dBTP).",
-                delta_db, before_lufs, after_lufs, after_tp
+                "KI Profi-Mastering ({}): {:.1} → {:.1} LUFS · True Peak {:.1} dBTP · LRA {:.1} LU.",
+                plan.profile_label,
+                pre_analysis.integrated_lufs,
+                post_analysis.integrated_lufs,
+                post_analysis.true_peak_dbtp,
+                post_analysis.lra_lu,
             ),
         }))
+    }
+
+    /// Manually update or reset the non-destructive `MasterBusDsp` in 1 atomic Undo-able OCC patch.
+    pub fn audio_set_master_dsp(&self, master_audio: MasterBusDsp) -> anyhow::Result<serde_json::Value> {
+        let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
+        self.project_apply_patch(
+            IrTransaction {
+                base_revision_id: doc.revision_id,
+                reason: format!(
+                    "fairlight.set_master_dsp enabled={} profile={}",
+                    master_audio.enabled, master_audio.profile
+                ),
+                ops: vec![IrOp::SetMasterAudioDsp {
+                    master_audio: Box::new(master_audio),
+                }],
+            },
+            false,
+        )?;
+        self.audio_measure_timeline_ebu_r128()
+    }
+
+    /// 1-Click Fairlight EBU R128 Auto-Mastering (backwards-compatible entry point upgraded to
+    /// full non-destructive Pro AI Master Chain with 4x True-Peak Lookahead Limiter).
+    pub fn audio_master_timeline_to_lufs(&self, target_lufs: f32) -> anyhow::Result<serde_json::Value> {
+        self.audio_ai_auto_master(None, Some(target_lufs.clamp(-24.0, -10.0)), None)
     }
 
     pub fn project_apply_patch(
@@ -2098,67 +2229,39 @@ impl AetherEngine {
     /// Mix all active (unmuted) audio clips on the timeline to 48 kHz stereo 16-bit PCM WAV
     /// for live WebAudio playback in the Studio Web-Inspector.
     pub fn render_timeline_audio_wav(&self) -> anyhow::Result<(u64, AudioMixReport, Vec<u8>)> {
+        self.render_timeline_audio_wav_ab(false)
+    }
+
+    /// Mix timeline audio to WAV with optional loudness-matched A/B master bypass (`bypass_master = true`).
+    pub fn render_timeline_audio_wav_ab(
+        &self,
+        bypass_master: bool,
+    ) -> anyhow::Result<(u64, AudioMixReport, Vec<u8>)> {
         let doc = self.store.lock().unwrap_or_else(|e| e.into_inner()).snapshot_cow();
-        let mut sources: HashMap<String, SourceAudio> = HashMap::new();
+        let (rev, mut report, mut mixed) = self.render_timeline_audio_f32_opt(bypass_master)?;
 
-        // Collect unique asset_ids referenced by active unmuted clips
-        let mut needed_ids: Vec<String> = Vec::new();
-        for track in &doc.tracks {
-            if track.muted {
-                continue;
-            }
-            for clip in &track.clips {
-                if clip.audio.muted {
-                    continue;
+        // For objective A/B listening, match unmastered B loudness to mastered A target LUFS
+        // (strictly headroom-safe, without altering tonal balance or dynamics!).
+        if bypass_master && doc.master_audio.enabled && !mixed.is_empty() {
+            let raw_lufs = measure_ebu_r128_lufs(&mixed);
+            let raw_tp = measure_true_peak_dbtp(&mixed);
+            if raw_lufs > -65.0 {
+                let desired = (doc.master_audio.target_lufs as f64) - raw_lufs;
+                let max_safe = (-0.3 - raw_tp).max(-24.0);
+                let gain_db = desired.min(max_safe).clamp(-18.0, 18.0);
+                let g = 10.0f64.powf(gain_db / 20.0) as f32;
+                let mut peak = 0.0f32;
+                for s in &mut mixed {
+                    *s = (*s * g).clamp(-1.0, 1.0);
+                    peak = peak.max(s.abs());
                 }
-                if !needed_ids.contains(&clip.asset_id) {
-                    needed_ids.push(clip.asset_id.clone());
-                }
+                report.peak_linear = peak;
+                report.peak_dbfs = if peak > 1e-9 { 20.0 * peak.log10() } else { -120.0 };
             }
         }
 
-        for aid in needed_ids {
-            let Some(asset) = doc.assets.get(&aid) else {
-                continue;
-            };
-            let may_have_audio = asset.audio_sample_rate.is_some()
-                || matches!(
-                    asset.kind,
-                    aethercut_ir::AssetKind::Audio | aethercut_ir::AssetKind::Video
-                );
-            if !may_have_audio {
-                continue;
-            }
-            let cache_key = format!("{}:{}", asset.sha256, asset.path);
-            let cached = self
-                .audio_source_cache
-                .lock()
-                .unwrap()
-                .get(&cache_key)
-                .cloned();
-            if let Some(src) = cached {
-                sources.insert(aid, src);
-                continue;
-            }
-            if let Ok(buf) = decode_audio_pcm_f32(&asset.path) {
-                let src = SourceAudio {
-                    sample_rate: buf.sample_rate,
-                    stereo_f32: buf.samples,
-                };
-                {
-                    let mut cache = self.audio_source_cache.lock().unwrap_or_else(|e| e.into_inner());
-                    if cache.len() > 32 {
-                        cache.clear();
-                    }
-                    cache.insert(cache_key, src.clone());
-                }
-                sources.insert(aid, src);
-            }
-        }
-
-        let (mixed, report) = render_timeline_audio(&doc, &sources)?;
         let wav = encode_wav_pcm16_stereo(&mixed, report.sample_rate);
-        Ok((doc.revision_id, report, wav))
+        Ok((rev, report, wav))
     }
 
     /// Atomically toggle solo on a track within its Video or Audio group (single Undo step).

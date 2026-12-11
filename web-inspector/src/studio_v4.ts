@@ -36,6 +36,8 @@ export interface StudioV4Callbacks {
   fetchJson: <T>(url: string, init?: RequestInit) => Promise<T>;
   refreshState: () => Promise<void>;
   refreshAudioMix: () => Promise<void>;
+  setAudioMasterBypass?: (bypass: boolean) => Promise<void>;
+  getAvailableAudioClips?: () => Array<{ id: string; label: string }>;
   onProjectChanged?: () => void;
   getPlayheadTick: () => number;
   getSelectedClipId: () => string | null;
@@ -146,26 +148,74 @@ interface ProjectListResp {
   defaults: { fps: number; target_lufs: number; output_colorspace: string };
 }
 
+interface MasterEqBand {
+  freq_hz: number;
+  gain_db: number;
+  q: number;
+  kind: string;
+}
+
+interface MasterBusDsp {
+  enabled: boolean;
+  profile: string;
+  target_lufs: number;
+  ceiling_dbtp: number;
+  hpf_hz: number;
+  dehum_hz: number;
+  denoise_strength: number;
+  auto_leveler_strength: number;
+  eq_bands: MasterEqBand[];
+  multiband_enabled: boolean;
+  multiband_amount: number;
+  deesser_strength: number;
+  stereo_width: number;
+  bass_mono_hz: number;
+  warmth: number;
+  voice_carve_db: number;
+  limiter_enabled: boolean;
+}
+
+interface AiMasterDiagnostic {
+  severity: "ok" | "info" | "fix" | string;
+  category: string;
+  finding: string;
+  action: string;
+}
+
 interface AudioMixerResp {
   revision_id: number;
   target_lufs: number;
   integrated_lufs: number;
   true_peak_dbtp: number;
+  lra_lu?: number;
+  short_term_max_lufs?: number;
+  crest_factor_db?: number;
+  snr_db?: number;
+  phase_correlation?: number;
+  hum_detected_hz?: number;
+  rta_bins_db?: number[];
   peak_dbfs: number;
   clipped_samples: number;
   total_frames: number;
   sample_rate: number;
   audio_buses: Record<string, { gain_db: number; muted: boolean }>;
+  master_audio?: MasterBusDsp;
 }
 
 interface AudioMasterResp {
   applied: boolean;
+  profile?: string;
+  profile_label?: string;
   target_lufs?: number;
   delta_db: number;
   before_lufs: number;
   after_lufs: number;
   before_true_peak_dbtp: number;
   after_true_peak_dbtp: number;
+  before_lra_lu?: number;
+  after_lra_lu?: number;
+  master_audio?: MasterBusDsp;
+  diagnostics?: AiMasterDiagnostic[];
   message: string;
 }
 
@@ -1168,17 +1218,241 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
   }
 
   // =========================================================================
-  // 3. FAIRLIGHT AUDIO-MIXER & EBU R128 BROADCAST MASTERING
+  // 3. FAIRLIGHT AUDIO-MIXER & PRO KI-AUDIOMASTERING (EBU R128 + RTA + A/B)
   // =========================================================================
   const flLufsEl = document.getElementById("fl-lufs-val") as HTMLElement;
   const flTpEl = document.getElementById("fl-tp-val") as HTMLElement;
   const flTargetEl = document.getElementById("fl-target-val") as HTMLElement;
   const flClipEl = document.getElementById("fl-clip-val") as HTMLElement;
   const flLufsBar = document.getElementById("fl-lufs-bar") as HTMLElement;
+  const flTargetMark = document.getElementById("fl-lufs-target-mark") as HTMLElement | null;
   const flStatusEl = document.getElementById("fl-master-status") as HTMLElement;
   const flBusRack = document.getElementById("fl-bus-rack") as HTMLElement;
   const btnFlMeasure = document.getElementById("btn-fl-measure") as HTMLButtonElement;
   const btnFlMaster = document.getElementById("btn-fl-master") as HTMLButtonElement;
+  const chkFlMasterEnabled = document.getElementById("chk-fl-master-enabled") as HTMLInputElement | null;
+  const selFlProfile = document.getElementById("fl-master-profile") as HTMLSelectElement | null;
+  const selFlRefClip = document.getElementById("fl-master-ref-clip") as HTMLSelectElement | null;
+  const btnFlAb = document.getElementById("btn-fl-ab") as HTMLButtonElement | null;
+  const btnFlReset = document.getElementById("btn-fl-master-reset") as HTMLButtonElement | null;
+  const flPhaseEl = document.getElementById("fl-phase-val") as HTMLElement | null;
+  const flRtaCanvas = document.getElementById("fl-rta-canvas") as HTMLCanvasElement | null;
+  const flDiagList = document.getElementById("fl-diag-list") as HTMLElement | null;
+  const flEqPills = document.getElementById("fl-eq-pills") as HTMLElement | null;
+
+  // Fine-tuning sliders
+  const slFmLufs = document.getElementById("sl-fm-lufs") as HTMLInputElement | null;
+  const slFmCeiling = document.getElementById("sl-fm-ceiling") as HTMLInputElement | null;
+  const slFmDenoise = document.getElementById("sl-fm-denoise") as HTMLInputElement | null;
+  const slFmLeveler = document.getElementById("sl-fm-leveler") as HTMLInputElement | null;
+  const slFmMultiband = document.getElementById("sl-fm-multiband") as HTMLInputElement | null;
+  const slFmDeess = document.getElementById("sl-fm-deess") as HTMLInputElement | null;
+  const slFmWarmth = document.getElementById("sl-fm-warmth") as HTMLInputElement | null;
+  const slFmWidth = document.getElementById("sl-fm-width") as HTMLInputElement | null;
+  const slFmBassMono = document.getElementById("sl-fm-bassmono") as HTMLInputElement | null;
+  const slFmCarve = document.getElementById("sl-fm-carve") as HTMLInputElement | null;
+
+  const valFmLufs = document.getElementById("val-fm-lufs");
+  const valFmCeiling = document.getElementById("val-fm-ceiling");
+  const valFmDenoise = document.getElementById("val-fm-denoise");
+  const valFmLeveler = document.getElementById("val-fm-leveler");
+  const valFmMultiband = document.getElementById("val-fm-multiband");
+  const valFmDeess = document.getElementById("val-fm-deess");
+  const valFmWarmth = document.getElementById("val-fm-warmth");
+  const valFmWidth = document.getElementById("val-fm-width");
+  const valFmBassMono = document.getElementById("val-fm-bassmono");
+  const valFmCarve = document.getElementById("val-fm-carve");
+
+  function defaultMasterDsp(): MasterBusDsp {
+    return {
+      enabled: false,
+      profile: "podcast",
+      target_lufs: -16.0,
+      ceiling_dbtp: -1.0,
+      hpf_hz: 0.0,
+      dehum_hz: 0.0,
+      denoise_strength: 0.0,
+      auto_leveler_strength: 0.0,
+      eq_bands: [],
+      multiband_enabled: false,
+      multiband_amount: 0.0,
+      deesser_strength: 0.0,
+      stereo_width: 1.0,
+      bass_mono_hz: 0.0,
+      warmth: 0.0,
+      voice_carve_db: 0.0,
+      limiter_enabled: true,
+    };
+  }
+
+  let currentMasterDsp: MasterBusDsp = defaultMasterDsp();
+  let abBypassActive = false;
+  let syncingMasterUi = false;
+
+  function drawRtaCanvas(bins: number[], phaseCorr: number) {
+    if (!flRtaCanvas) return;
+    const ctx = flRtaCanvas.getContext("2d");
+    if (!ctx) return;
+    const w = flRtaCanvas.width;
+    const h = flRtaCanvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    // Dark studio backdrop + horizontal dB grid lines
+    ctx.fillStyle = "#0c0f14";
+    ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = "rgba(148,163,184,0.12)";
+    ctx.lineWidth = 1;
+    const specH = h - 10;
+    for (const frac of [0.25, 0.5, 0.75]) {
+      const y = Math.round(specH * frac) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    }
+
+    // 32-band RTA bars (-72..0 dBFS)
+    const n = bins.length || 32;
+    const gap = 1.5;
+    const bw = Math.max(2, (w - (n + 1) * gap) / n);
+    const grad = ctx.createLinearGradient(0, specH, 0, 0);
+    grad.addColorStop(0, "#1d4ed8");
+    grad.addColorStop(0.55, "#22c55e");
+    grad.addColorStop(0.82, "#f59e0b");
+    grad.addColorStop(1, "#ef4444");
+    ctx.fillStyle = grad;
+
+    for (let i = 0; i < n; i++) {
+      const db = bins[i] ?? -80;
+      const norm = Math.max(0.02, Math.min(1, (db + 72) / 72));
+      const barH = norm * (specH - 4);
+      const x = gap + i * (bw + gap);
+      ctx.fillRect(x, specH - barH, bw, barH);
+    }
+
+    // Stereo phase correlation bar along bottom (-1..+1)
+    const barY = specH + 3;
+    ctx.fillStyle = "#161b24";
+    ctx.fillRect(0, barY, w, 5);
+    const midX = w * 0.5;
+    const clampedCorr = Math.max(-1, Math.min(1, phaseCorr));
+    const corrX = midX + clampedCorr * (w * 0.48);
+    ctx.fillStyle = clampedCorr < 0 ? "#ef4444" : clampedCorr < 0.35 ? "#f59e0b" : "#22c55e";
+    ctx.fillRect(Math.min(midX, corrX), barY, Math.max(2, Math.abs(corrX - midX)), 5);
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillRect(midX - 0.5, barY - 1, 1, 7);
+  }
+
+  function renderDiagnostics(diags: AiMasterDiagnostic[]) {
+    if (!flDiagList) return;
+    if (!diags || diags.length === 0) {
+      flDiagList.classList.add("hidden");
+      flDiagList.innerHTML = "";
+      return;
+    }
+    flDiagList.classList.remove("hidden");
+    flDiagList.innerHTML = diags
+      .map((d) => {
+        const cls = d.severity === "fix" ? "fix" : d.severity === "ok" ? "ok" : "info";
+        const icon = d.severity === "fix" ? "⚡" : d.severity === "ok" ? "✓" : "•";
+        return `
+          <div class="fl-diag-item ${cls}">
+            <div class="fl-diag-top"><span class="fl-diag-ic">${icon}</span><strong>${escapeHtml(d.category)}</strong></div>
+            <div class="fl-diag-msg">${escapeHtml(d.finding)}</div>
+            <div class="fl-diag-act">${escapeHtml(d.action)}</div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function syncMasterControlsFromDsp(dsp: MasterBusDsp) {
+    syncingMasterUi = true;
+    currentMasterDsp = { ...dsp, eq_bands: [...(dsp.eq_bands ?? [])] };
+    if (chkFlMasterEnabled) chkFlMasterEnabled.checked = Boolean(dsp.enabled);
+    if (selFlProfile && ["youtube", "podcast", "broadcast_ebu", "reels", "cinema", "music"].includes(dsp.profile)) {
+      selFlProfile.value = dsp.profile;
+    }
+    if (btnFlAb) {
+      btnFlAb.disabled = !dsp.enabled;
+      if (!dsp.enabled && abBypassActive) {
+        abBypassActive = false;
+        void cb.setAudioMasterBypass?.(false);
+      }
+      btnFlAb.classList.toggle("bypass", abBypassActive);
+      btnFlAb.textContent = abBypassActive ? "A/B: ORIGINAL (B)" : "A/B: MASTER (A)";
+    }
+
+    if (slFmLufs) slFmLufs.value = dsp.target_lufs.toFixed(1);
+    if (valFmLufs) valFmLufs.textContent = `${dsp.target_lufs.toFixed(1)}`;
+    if (slFmCeiling) slFmCeiling.value = dsp.ceiling_dbtp.toFixed(1);
+    if (valFmCeiling) valFmCeiling.textContent = `${dsp.ceiling_dbtp.toFixed(1)}`;
+    if (slFmDenoise) slFmDenoise.value = dsp.denoise_strength.toFixed(2);
+    if (valFmDenoise) valFmDenoise.textContent = `${Math.round(dsp.denoise_strength * 100)}%`;
+    if (slFmLeveler) slFmLeveler.value = dsp.auto_leveler_strength.toFixed(2);
+    if (valFmLeveler) valFmLeveler.textContent = `${Math.round(dsp.auto_leveler_strength * 100)}%`;
+    const mbVal = dsp.multiband_enabled ? dsp.multiband_amount : 0;
+    if (slFmMultiband) slFmMultiband.value = mbVal.toFixed(2);
+    if (valFmMultiband) valFmMultiband.textContent = `${Math.round(mbVal * 100)}%`;
+    if (slFmDeess) slFmDeess.value = dsp.deesser_strength.toFixed(2);
+    if (valFmDeess) valFmDeess.textContent = `${Math.round(dsp.deesser_strength * 100)}%`;
+    if (slFmWarmth) slFmWarmth.value = dsp.warmth.toFixed(2);
+    if (valFmWarmth) valFmWarmth.textContent = `${Math.round(dsp.warmth * 100)}%`;
+    if (slFmWidth) slFmWidth.value = dsp.stereo_width.toFixed(2);
+    if (valFmWidth) valFmWidth.textContent = `${Math.round(dsp.stereo_width * 100)}%`;
+    if (slFmBassMono) slFmBassMono.value = String(Math.round(dsp.bass_mono_hz));
+    if (valFmBassMono) valFmBassMono.textContent = dsp.bass_mono_hz >= 40 ? `${Math.round(dsp.bass_mono_hz)} Hz` : "Aus";
+    if (slFmCarve) slFmCarve.value = dsp.voice_carve_db.toFixed(1);
+    if (valFmCarve) valFmCarve.textContent = `${dsp.voice_carve_db.toFixed(1)} dB`;
+
+    if (flEqPills) {
+      const chips: string[] = [];
+      if (dsp.hpf_hz >= 20) chips.push(`HPF ${Math.round(dsp.hpf_hz)}Hz`);
+      if (dsp.dehum_hz >= 45) chips.push(`De-Hum ${Math.round(dsp.dehum_hz)}Hz`);
+      for (const b of dsp.eq_bands ?? []) {
+        const fLbl = b.freq_hz >= 1000 ? `${(b.freq_hz / 1000).toFixed(1)}k` : `${Math.round(b.freq_hz)}`;
+        chips.push(`${fLbl}Hz ${b.gain_db >= 0 ? "+" : ""}${b.gain_db.toFixed(1)}dB`);
+      }
+      flEqPills.innerHTML = chips.length
+        ? chips.map((c) => `<span class="fl-eq-chip">${escapeHtml(c)}</span>`).join("")
+        : `<span class="fl-eq-chip muted">Neutral / keine EQ-Korrektur</span>`;
+    }
+    syncingMasterUi = false;
+  }
+
+  function populateRefClipSelect() {
+    if (!selFlRefClip || !cb.getAvailableAudioClips) return;
+    const prev = selFlRefClip.value;
+    const clips = cb.getAvailableAudioClips();
+    selFlRefClip.innerHTML = `<option value="">EQ-Ziel: Profil-Referenzkurve (Auto)</option>`;
+    for (const c of clips) {
+      const opt = document.createElement("option");
+      opt.value = c.id;
+      opt.textContent = `Referenz-EQ Match: ${c.label}`;
+      selFlRefClip.appendChild(opt);
+    }
+    if (prev && clips.some((c) => c.id === prev)) {
+      selFlRefClip.value = prev;
+    }
+  }
+
+  async function commitMasterConfig(nextDsp: MasterBusDsp, hintMsg?: string) {
+    try {
+      await cb.fetchJson<AudioMixerResp>("/api/audio/master/config", {
+        method: "POST",
+        body: JSON.stringify({ master_audio: nextDsp }),
+      });
+      await cb.refreshState();
+      await cb.refreshAudioMix();
+      await refreshFairlight();
+      if (hintMsg) {
+        flStatusEl.textContent = hintMsg;
+        cb.setStatusHint(hintMsg);
+      }
+    } catch (err) {
+      flStatusEl.textContent = `Master-Update fehlgeschlagen: ${String(err)}`;
+    }
+  }
 
   const BUS_DEFS: Array<{ id: string; label: string; color: string }> = [
     { id: "voice", label: "VOICE", color: "#3b82f6" },
@@ -1190,22 +1464,41 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
 
   async function refreshFairlight() {
     try {
+      populateRefClipSelect();
       const data = await cb.fetchJson<AudioMixerResp>("/api/audio/mixer");
       const lufsStr = data.integrated_lufs <= -65 ? "-∞ LUFS" : `${data.integrated_lufs.toFixed(1)} LUFS`;
       const tpStr = data.true_peak_dbtp <= -65 ? "-∞ dBTP" : `${data.true_peak_dbtp.toFixed(1)} dBTP`;
+      const lraStr = typeof data.lra_lu === "number" ? `${data.lra_lu.toFixed(1)} LU` : "--";
+      const snrStr = typeof data.snr_db === "number" ? `${Math.round(data.snr_db)} dB` : "--";
       flLufsEl.textContent = lufsStr;
       flTpEl.textContent = tpStr;
-      flTargetEl.textContent = `${data.target_lufs.toFixed(1)} LUFS`;
-      flClipEl.textContent = String(data.clipped_samples);
+      flTargetEl.textContent = `${data.target_lufs.toFixed(1)} / ${lraStr}`;
+      flClipEl.textContent = `${snrStr} · ${data.clipped_samples}`;
 
       const lufsDiff = Math.abs(data.integrated_lufs - data.target_lufs);
-      flLufsEl.className = `tele-val ${data.integrated_lufs <= -65 ? "" : lufsDiff <= 1.5 ? "good" : "warn"}`;
-      flTpEl.className = `tele-val ${data.true_peak_dbtp > -1.0 ? "bad" : "good"}`;
+      flLufsEl.className = `tele-val ${data.integrated_lufs <= -65 ? "" : lufsDiff <= 1.2 ? "good" : "warn"}`;
+      flTpEl.className = `tele-val ${data.true_peak_dbtp > -0.95 ? "bad" : "good"}`;
       flClipEl.className = `tele-val ${data.clipped_samples > 0 ? "bad" : "good"}`;
 
-      // Map -48..0 LUFS to 0..100% bar width
+      // Map -48..0 LUFS to 0..100% bar width & move target marker dynamically
       const pct = Math.max(0, Math.min(100, ((data.integrated_lufs + 48) / 48) * 100));
       flLufsBar.style.width = `${pct.toFixed(1)}%`;
+      if (flTargetMark) {
+        const tgtPct = Math.max(2, Math.min(98, ((data.target_lufs + 48) / 48) * 100));
+        flTargetMark.style.left = `${tgtPct.toFixed(1)}%`;
+        flTargetMark.title = `Ziel: ${data.target_lufs.toFixed(1)} LUFS`;
+      }
+
+      const phaseCorr = typeof data.phase_correlation === "number" ? data.phase_correlation : 1.0;
+      if (flPhaseEl) {
+        flPhaseEl.textContent = `Phase ${phaseCorr >= 0 ? "+" : ""}${phaseCorr.toFixed(2)}`;
+        flPhaseEl.className = `mono ${phaseCorr < 0 ? "bad" : phaseCorr < 0.35 ? "warn" : "good"}`;
+      }
+      drawRtaCanvas(data.rta_bins_db ?? [], phaseCorr);
+
+      if (data.master_audio) {
+        syncMasterControlsFromDsp(data.master_audio);
+      }
 
       // Render 5-Channel Fairlight Bus Rack
       flBusRack.innerHTML = "";
@@ -1264,23 +1557,178 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
   btnFlMeasure.addEventListener("click", () => void refreshFairlight());
   btnFlMaster.addEventListener("click", async () => {
     btnFlMaster.disabled = true;
-    flStatusEl.textContent = "Analysiere & mastere nach EBU R128…";
+    const profile = selFlProfile?.value || "podcast";
+    const refClip = selFlRefClip?.value || undefined;
+    flStatusEl.textContent = "KI analysiert Spektrum, Rauschen, 50/60 Hz Brummen, LRA & True Peak…";
     try {
-      const res = await cb.fetchJson<AudioMasterResp>("/api/audio/master", {
+      // Ensure playback returns to Mastered A after fresh auto-master
+      if (abBypassActive) {
+        abBypassActive = false;
+        await cb.setAudioMasterBypass?.(false);
+      }
+      const res = await cb.fetchJson<AudioMasterResp>("/api/audio/master/auto", {
         method: "POST",
-        body: JSON.stringify({}),
+        body: JSON.stringify({ profile, reference_clip_id: refClip }),
       });
       flStatusEl.textContent = res.message;
+      renderDiagnostics(res.diagnostics ?? []);
+      if (res.master_audio) {
+        syncMasterControlsFromDsp(res.master_audio);
+      }
       await cb.refreshState();
       await cb.refreshAudioMix();
       await refreshFairlight();
       cb.setStatusHint(res.message);
     } catch (err) {
-      flStatusEl.textContent = `Mastering fehlgeschlagen: ${String(err)}`;
+      flStatusEl.textContent = `KI-Mastering fehlgeschlagen: ${String(err)}`;
     } finally {
       btnFlMaster.disabled = false;
     }
   });
+
+  chkFlMasterEnabled?.addEventListener("change", () => {
+    if (syncingMasterUi) return;
+    const next = { ...currentMasterDsp, enabled: chkFlMasterEnabled.checked };
+    void commitMasterConfig(
+      next,
+      next.enabled ? "Master-Bus DSP aktiviert." : "Master-Bus DSP umgangen (Bypass).",
+    );
+  });
+
+  btnFlAb?.addEventListener("click", async () => {
+    if (!currentMasterDsp.enabled) return;
+    abBypassActive = !abBypassActive;
+    btnFlAb.classList.toggle("bypass", abBypassActive);
+    btnFlAb.textContent = abBypassActive ? "A/B: ORIGINAL (B)" : "A/B: MASTER (A)";
+    const msg = abBypassActive
+      ? "A/B Vergleich: ORIGINAL (B) — lautheits-gematcht ohne Master-Chain"
+      : "A/B Vergleich: MASTER (A) — volle KI Profi-Mastering-Kette aktiv";
+    flStatusEl.textContent = msg;
+    cb.setStatusHint(msg);
+    await cb.setAudioMasterBypass?.(abBypassActive);
+  });
+
+  btnFlReset?.addEventListener("click", async () => {
+    if (abBypassActive) {
+      abBypassActive = false;
+      await cb.setAudioMasterBypass?.(false);
+    }
+    renderDiagnostics([]);
+    await commitMasterConfig(defaultMasterDsp(), "Master-Bus DSP zurückgesetzt (Neutral / Bypass).");
+  });
+
+  const wireMasterSlider = (
+    el: HTMLInputElement | null,
+    onInput: (v: number) => void,
+    applyToDsp: (dsp: MasterBusDsp, v: number) => void,
+  ) => {
+    if (!el) return;
+    el.addEventListener("input", () => onInput(Number(el.value)));
+    el.addEventListener("change", () => {
+      if (syncingMasterUi) return;
+      const v = Number(el.value);
+      const next: MasterBusDsp = {
+        ...currentMasterDsp,
+        enabled: true,
+        profile: "custom",
+        eq_bands: [...currentMasterDsp.eq_bands],
+      };
+      applyToDsp(next, v);
+      void commitMasterConfig(next, "Master-Chain Feintuning übernommen (Undo-fähig).");
+    });
+  };
+
+  wireMasterSlider(
+    slFmLufs,
+    (v) => {
+      if (valFmLufs) valFmLufs.textContent = v.toFixed(1);
+    },
+    (d, v) => {
+      d.target_lufs = v;
+    },
+  );
+  wireMasterSlider(
+    slFmCeiling,
+    (v) => {
+      if (valFmCeiling) valFmCeiling.textContent = v.toFixed(1);
+    },
+    (d, v) => {
+      d.ceiling_dbtp = v;
+    },
+  );
+  wireMasterSlider(
+    slFmDenoise,
+    (v) => {
+      if (valFmDenoise) valFmDenoise.textContent = `${Math.round(v * 100)}%`;
+    },
+    (d, v) => {
+      d.denoise_strength = v;
+    },
+  );
+  wireMasterSlider(
+    slFmLeveler,
+    (v) => {
+      if (valFmLeveler) valFmLeveler.textContent = `${Math.round(v * 100)}%`;
+    },
+    (d, v) => {
+      d.auto_leveler_strength = v;
+    },
+  );
+  wireMasterSlider(
+    slFmMultiband,
+    (v) => {
+      if (valFmMultiband) valFmMultiband.textContent = `${Math.round(v * 100)}%`;
+    },
+    (d, v) => {
+      d.multiband_enabled = v >= 0.01;
+      d.multiband_amount = v;
+    },
+  );
+  wireMasterSlider(
+    slFmDeess,
+    (v) => {
+      if (valFmDeess) valFmDeess.textContent = `${Math.round(v * 100)}%`;
+    },
+    (d, v) => {
+      d.deesser_strength = v;
+    },
+  );
+  wireMasterSlider(
+    slFmWarmth,
+    (v) => {
+      if (valFmWarmth) valFmWarmth.textContent = `${Math.round(v * 100)}%`;
+    },
+    (d, v) => {
+      d.warmth = v;
+    },
+  );
+  wireMasterSlider(
+    slFmWidth,
+    (v) => {
+      if (valFmWidth) valFmWidth.textContent = `${Math.round(v * 100)}%`;
+    },
+    (d, v) => {
+      d.stereo_width = v;
+    },
+  );
+  wireMasterSlider(
+    slFmBassMono,
+    (v) => {
+      if (valFmBassMono) valFmBassMono.textContent = v >= 40 ? `${Math.round(v)} Hz` : "Aus";
+    },
+    (d, v) => {
+      d.bass_mono_hz = v >= 40 ? v : 0;
+    },
+  );
+  wireMasterSlider(
+    slFmCarve,
+    (v) => {
+      if (valFmCarve) valFmCarve.textContent = `${v.toFixed(1)} dB`;
+    },
+    (d, v) => {
+      d.voice_carve_db = v;
+    },
+  );
 
   // =========================================================================
   // 4. LIVE KI-REGIE-ASSISTENT (ADMIN-ROUTING + OFFLINE ENGINE)

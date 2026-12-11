@@ -415,6 +415,12 @@ pub fn dispatch_tool(engine: &AetherEngine, name: &str, args: Value) -> anyhow::
                 engine.audio_master_broadcast(v_id, m_id, &cfg)?,
             )?)
         }
+        "audio.ai_auto_master" => {
+            let profile = args["profile"].as_str();
+            let target_lufs = args["target_lufs"].as_f64().map(|v| v as f32);
+            let ref_clip = args["reference_clip_id"].as_str();
+            engine.audio_ai_auto_master(profile, target_lufs, ref_clip)
+        }
         "fx.smart_zoom_roi" => {
             let cid = args["clip_id"]
                 .as_str()
@@ -502,6 +508,7 @@ pub fn tool_catalog() -> Vec<Value> {
         json!({ "name": "gfx.render_native_overlay", "description": "Render native SIMD vello_cpu explainer template (lower_third, chapter_card, callout_box, word_subtitle, trim_path_arrow, highlight_box, shortcut_badge, click_ripple, progress_bar).", "inputSchema": { "type": "object", "required": ["template", "out_path"], "properties": { "template": { "type": "object" }, "width": { "type": "integer" }, "height": { "type": "integer" }, "out_path": { "type": "string" }, "register_asset_id": { "type": "string" } } } }),
         json!({ "name": "gfx.render_web_template", "description": "Render offline-isolated deterministic HTML/SVG/Canvas template (katex_formula, code_diff, chart_bars, data_table) with SHA-256 state-hash cache.", "inputSchema": { "type": "object", "required": ["spec", "out_path"], "properties": { "spec": { "type": "object" }, "width": { "type": "integer" }, "height": { "type": "integer" }, "out_path": { "type": "string" } } } }),
         json!({ "name": "audio.master_broadcast", "description": "Run Broadcast Voice Chain (HPF 80 Hz, CPU denoise, 4-band EQ, Comp, De-Esser), optional Music Sidechain Auto-Ducking, and 2-Pass EBU R128 (-16 LUFS / -1.0 dBTP) mastering.", "inputSchema": { "type": "object", "required": ["voice_asset_id"], "properties": { "voice_asset_id": { "type": "string" }, "music_asset_id": { "type": "string" }, "config": { "type": "object" } } } }),
+        json!({ "name": "audio.ai_auto_master", "description": "Analyze timeline audio (STFT spectrum, SNR, 50/60 Hz hum, LRA, sibilance, phase, voice/music masking) and apply non-destructive Pro AI Master Chain (HPF, De-Hum, Wiener Denoiser, Vocal Rider, Match EQ, 3-Band LR4 Multiband, De-Esser, M/S Imager, Tape Warmth, Voice-Carve, 4x True-Peak Limiter) in 1 atomic Undo patch.", "inputSchema": { "type": "object", "properties": { "profile": { "type": "string", "enum": ["youtube", "podcast", "broadcast_ebu", "reels", "cinema", "music"] }, "target_lufs": { "type": "number" }, "reference_clip_id": { "type": "string" } } } }),
         json!({ "name": "fx.smart_zoom_roi", "description": "Generate smooth eased Smart-Zoom & Pan Transform2D keyframes clamped to canvas edges for screencast ROIs.", "inputSchema": { "type": "object", "required": ["clip_id", "rois"], "properties": { "clip_id": { "type": "string" }, "rois": { "type": "array" } } } }),
         json!({ "name": "inspect.scan_pii", "description": "Scan screencast OCR boxes for API keys/emails/JWTs/IBANs and arm the mandatory Human-Signoff Gate in the linter.", "inputSchema": { "type": "object", "required": ["ocr_boxes"], "properties": { "tick": { "type": "integer" }, "ocr_boxes": { "type": "array" } } } }),
         json!({ "name": "review.signoff_pii", "description": "Human reviewer approves redacted PII boxes to unblock final export.", "inputSchema": { "type": "object", "properties": { "pii_ids": { "type": "array", "items": { "type": "string" } } } } }),

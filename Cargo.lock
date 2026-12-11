@@ -21,6 +21,7 @@ dependencies = [
  "aethercut-ir",
  "audioadapter-buffers",
  "rubato",
+ "rustfft",
  "serde",
  "thiserror",
 ]

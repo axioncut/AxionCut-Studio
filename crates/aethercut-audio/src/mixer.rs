@@ -3,6 +3,7 @@
 
 use crate::INTERNAL_SAMPLE_RATE;
 use crate::broadcast::{apply_sidechain_ducking, process_clip_dsp};
+use crate::mastering::{apply_voice_carve_eq, process_master_chain};
 use crate::resampler::{AudioError, resample_stereo_f32};
 use aethercut_ir::{
     AudioBusId, ProjectDocument, TICKS_PER_SEC, Tick, ticks_to_samples_floor,
@@ -44,6 +45,16 @@ pub fn db_to_linear(db: f32) -> f32 {
 pub fn render_timeline_audio(
     doc: &ProjectDocument,
     sources: &HashMap<String, SourceAudio>,
+) -> Result<(Vec<f32>, AudioMixReport), AudioError> {
+    render_timeline_audio_with_options(doc, sources, false)
+}
+
+/// Same as `render_timeline_audio`, with optional `bypass_master` flag for pre-master AI analysis
+/// and loudness-matched A/B comparison playback.
+pub fn render_timeline_audio_with_options(
+    doc: &ProjectDocument,
+    sources: &HashMap<String, SourceAudio>,
+    bypass_master: bool,
 ) -> Result<(Vec<f32>, AudioMixReport), AudioError> {
     let total_ticks = doc.total_duration_ticks();
     let total_frames = ticks_to_samples_floor(total_ticks, INTERNAL_SAMPLE_RATE)
@@ -231,6 +242,18 @@ pub fn render_timeline_audio(
             }
     }
 
+    // Apply Voice-Carve Dynamic Sidechain EQ (1–4 kHz pocket on Music bus when Voice speaks)
+    if !bypass_master
+        && doc.master_audio.enabled
+        && doc.master_audio.voice_carve_db < -0.05
+        && bus_buffers.contains_key(&AudioBusId::Voice)
+        && bus_buffers.contains_key(&AudioBusId::Music)
+        && let Some(voice_copy) = bus_buffers.get(&AudioBusId::Voice).cloned()
+        && let Some(music_buf) = bus_buffers.get_mut(&AudioBusId::Music)
+    {
+        apply_voice_carve_eq(&voice_copy, music_buf, doc.master_audio.voice_carve_db, 80);
+    }
+
     // Sum active buses with per-bus gain into master stereo mix
     let mut master = vec![0.0f32; total_frames * 2];
     for (bus_id, bus_buf) in &bus_buffers {
@@ -242,6 +265,11 @@ pub fn render_timeline_audio(
         for (m, &s) in master.iter_mut().zip(bus_buf.iter()) {
             *m += s * bus_gain;
         }
+    }
+
+    // Apply non-destructive Pro Master Bus DSP Chain (identical for live preview & MP4 export!)
+    if !bypass_master && doc.master_audio.enabled {
+        let _ = process_master_chain(&mut master, &doc.master_audio);
     }
 
     // Measure peak & clip statistics

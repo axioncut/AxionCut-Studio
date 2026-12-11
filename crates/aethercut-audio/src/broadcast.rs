@@ -50,6 +50,42 @@ impl Biquad {
         )
     }
 
+    pub fn low_pass(sr: f64, freq: f64, q: f64) -> Self {
+        let w0 = 2.0 * PI * freq / sr;
+        let cos_w = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        Self::from_coeffs(
+            (1.0 - cos_w) * 0.5,
+            1.0 - cos_w,
+            (1.0 - cos_w) * 0.5,
+            1.0 + alpha,
+            -2.0 * cos_w,
+            1.0 - alpha,
+        )
+    }
+
+    pub fn notch(sr: f64, freq: f64, q: f64) -> Self {
+        let w0 = 2.0 * PI * freq / sr;
+        let cos_w = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        Self::from_coeffs(1.0, -2.0 * cos_w, 1.0, 1.0 + alpha, -2.0 * cos_w, 1.0 - alpha)
+    }
+
+    /// 2nd-order all-pass filter (phase alignment for Linkwitz-Riley LR4 3-band crossover).
+    pub fn all_pass(sr: f64, freq: f64, q: f64) -> Self {
+        let w0 = 2.0 * PI * freq / sr;
+        let cos_w = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        Self::from_coeffs(
+            1.0 - alpha,
+            -2.0 * cos_w,
+            1.0 + alpha,
+            1.0 + alpha,
+            -2.0 * cos_w,
+            1.0 - alpha,
+        )
+    }
+
     pub fn band_pass(sr: f64, freq: f64, q: f64) -> Self {
         let w0 = 2.0 * PI * freq / sr;
         let cos_w = w0.cos();

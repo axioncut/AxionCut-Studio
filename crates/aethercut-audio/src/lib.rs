@@ -3,6 +3,7 @@
 //! 5 ms equal-power cut crossfades, and J-/L-cut resolution.
 
 pub mod broadcast;
+pub mod mastering;
 pub mod mixer;
 pub mod resampler;
 
@@ -14,5 +15,14 @@ pub use broadcast::{
     detect_silence_regions, master_broadcast_ebu_r128, measure_ebu_r128_lufs,
     measure_true_peak_dbtp, process_clip_dsp, process_voice_chain,
 };
-pub use mixer::{AudioMixReport, SourceAudio, db_to_linear, render_timeline_audio};
+pub use mastering::{
+    AiMasterDiagnostic, AiMasterPlan, AudioAnalysisReport, MasterProcessReport, MasteringProfile,
+    analyze_master_audio, apply_auto_leveler, apply_voice_carve_eq, master_true_peak_limiter,
+    measure_loudness_dynamics, plan_ai_mastering, process_master_chain,
+    spectral_denoise_stereo_48k,
+};
+pub use mixer::{
+    AudioMixReport, SourceAudio, db_to_linear, render_timeline_audio,
+    render_timeline_audio_with_options,
+};
 pub use resampler::{AudioError, resample_stereo_f32};
