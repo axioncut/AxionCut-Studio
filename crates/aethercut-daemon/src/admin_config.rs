@@ -953,80 +953,106 @@ pub fn test_provider_connection(cfg: &AdminConfig, profile: &AiModelProfile) -> 
     } else {
         8
     };
-    let mut cfg_stdin = String::new();
-    cfg_stdin.push_str(&format!("url = \"{}\"\n", escape_curl_val(&probe_url)));
-    cfg_stdin.push_str(&format!("max-time = {timeout_sec}\n"));
-    cfg_stdin.push_str("silent\nshow-error\n");
-    cfg_stdin.push_str("write-out = \"\\n__HTTP_STATUS__:%{http_code}\"\n");
-    for h in &extra_headers {
-        cfg_stdin.push_str(&format!("header = \"{}\"\n", escape_curl_val(h)));
-    }
 
-    let child = Command::new(crate::app_paths::curl_binary())
-        .args(["--config", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+    let run_probe = |url: &str, headers: &[String]| -> Result<(u16, String, String), String> {
+        let mut cfg_stdin = String::new();
+        cfg_stdin.push_str(&format!("url = \"{}\"\n", escape_curl_val(url)));
+        cfg_stdin.push_str(&format!("max-time = {timeout_sec}\n"));
+        cfg_stdin.push_str("silent\nshow-error\n");
+        cfg_stdin.push_str("write-out = \"\\n__HTTP_STATUS__:%{http_code}\"\n");
+        for h in headers {
+            cfg_stdin.push_str(&format!("header = \"{}\"\n", escape_curl_val(h)));
+        }
+        let mut child = Command::new(crate::app_paths::curl_binary())
+            .args(["--config", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("curl konnte nicht gestartet werden: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cfg_stdin.as_bytes());
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("Verbindungstest fehlgeschlagen: {e}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let (body, status_code) = match stdout.rsplit_once("__HTTP_STATUS__:") {
+            Some((b, code_str)) => (b.trim().to_string(), code_str.trim().parse::<u16>().unwrap_or(0)),
+            None => (stdout.trim().to_string(), 0),
+        };
+        if !output.status.success() && status_code == 0 {
+            let msg = if profile.location == ModelLocation::Local {
+                format!("Lokaler Server nicht erreichbar unter {base} ({stderr}). Läuft der Dienst?")
+            } else {
+                format!("Netzwerkfehler: {stderr}")
+            };
+            return Err(msg);
+        }
+        Ok((status_code, body, stderr))
+    };
 
-    let mut child = match child {
-        Ok(c) => c,
-        Err(e) => {
+    let (mut code, mut body, _stderr) = match run_probe(&probe_url, &extra_headers) {
+        Ok(res) => res,
+        Err(msg) => {
             return ProviderTestResult {
                 ok: false,
                 latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 status_code: None,
-                message: format!("curl konnte nicht gestartet werden: {e}"),
+                message: msg,
                 discovered_models: Vec::new(),
             };
         }
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(cfg_stdin.as_bytes());
-    }
-    let output = match child.wait_with_output() {
-        Ok(o) => o,
-        Err(e) => {
+    // ElevenLabs scoped API keys often omit `models_read` and return 401 `missing_permissions`
+    // on `/v1/models` even though the key is valid for `/v1/voices`, `/v1/user`, or TTS!
+    let mut scoped_key_verified_note: Option<String> = None;
+    if profile.provider == AiProviderKind::ElevenLabs
+        && (code == 401 || code == 403)
+        && is_elevenlabs_missing_permissions(&body)
+    {
+        let mut verified = false;
+        for (alt_path, label) in [("/voices", "Stimmen"), ("/user", "Konto")] {
+            let alt_url = format!("{base}{alt_path}");
+            if let Ok((alt_code, alt_body, _)) = run_probe(&alt_url, &extra_headers)
+                && (200..300).contains(&alt_code)
+            {
+                code = alt_code;
+                body = alt_body;
+                scoped_key_verified_note = Some(format!(
+                    "Verbunden (HTTP {alt_code}) — Scoped ElevenLabs API-Key gültig ({label}-Zugriff aktiv)."
+                ));
+                verified = true;
+                break;
+            }
+        }
+        // ElevenLabs only returns `missing_permissions` AFTER validating the API key itself
+        // (invalid keys return `invalid_api_key`). Treat write-only TTS keys as authenticated!
+        if !verified {
+            let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let detail = extract_provider_error_detail(&body).unwrap_or_default();
             return ProviderTestResult {
-                ok: false,
-                latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                status_code: None,
-                message: format!("Verbindungstest fehlgeschlagen: {e}"),
-                discovered_models: Vec::new(),
+                ok: true,
+                latency_ms,
+                status_code: Some(code),
+                message: format!(
+                    "ElevenLabs API-Key authentifiziert (eingeschränkte Scopes — {latency_ms:.0} ms). Hinweis: {detail}"
+                ),
+                discovered_models: vec![profile.model_name.clone()],
             };
         }
-    };
+    }
 
     let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-    let (body, status_code) = match stdout.rsplit_once("__HTTP_STATUS__:") {
-        Some((b, code_str)) => (b.trim(), code_str.trim().parse::<u16>().ok()),
-        None => (stdout.trim(), None),
-    };
-
-    if !output.status.success() && status_code.unwrap_or(0) == 0 {
-        let msg = if profile.location == ModelLocation::Local {
-            format!("Lokaler Server nicht erreichbar unter {base} ({stderr}). Läuft der Dienst?")
-        } else {
-            format!("Netzwerkfehler: {stderr}")
-        };
-        return ProviderTestResult {
-            ok: false,
-            latency_ms,
-            status_code: None,
-            message: msg,
-            discovered_models: Vec::new(),
-        };
-    }
-
-    let code = status_code.unwrap_or(0);
     let ok = (200..300).contains(&code);
-    let discovered = extract_model_names(body);
+    let discovered = extract_model_names(&body);
+    let err_detail = extract_provider_error_detail(&body);
 
-    let message = if ok {
+    let message = if let Some(note) = scoped_key_verified_note {
+        format!("{note} ({latency_ms:.0} ms)")
+    } else if ok {
         if discovered.is_empty() {
             format!("Verbindung erfolgreich (HTTP {code}, {latency_ms:.0} ms).")
         } else {
@@ -1036,7 +1062,13 @@ pub fn test_provider_connection(cfg: &AdminConfig, profile: &AiModelProfile) -> 
             )
         }
     } else if code == 401 || code == 403 {
-        format!("Authentifizierung fehlgeschlagen (HTTP {code}) — bitte API-Key prüfen.")
+        if let Some(detail) = err_detail {
+            format!("Authentifizierung fehlgeschlagen (HTTP {code}): {detail}")
+        } else {
+            format!("Authentifizierung fehlgeschlagen (HTTP {code}) — bitte API-Key prüfen.")
+        }
+    } else if let Some(detail) = err_detail {
+        format!("Server antwortete mit HTTP {code}: {detail}")
     } else {
         format!("Server antwortete mit HTTP {code}.")
     };
@@ -1048,6 +1080,31 @@ pub fn test_provider_connection(cfg: &AdminConfig, profile: &AiModelProfile) -> 
         message,
         discovered_models: discovered.into_iter().take(24).collect(),
     }
+}
+
+fn is_elevenlabs_missing_permissions(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    v.pointer("/detail/status")
+        .and_then(|s| s.as_str())
+        .is_some_and(|s| s == "missing_permissions")
+        || v.pointer("/detail/message")
+            .and_then(|s| s.as_str())
+            .is_some_and(|m| m.to_ascii_lowercase().contains("missing the permission"))
+}
+
+fn extract_provider_error_detail(body: &str) -> Option<String> {
+    let v = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    for ptr in ["/detail/message", "/error/message", "/detail", "/message", "/error"] {
+        if let Some(s) = v.pointer(ptr).and_then(|x| x.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.chars().take(180).collect());
+            }
+        }
+    }
+    None
 }
 
 pub fn validate_http_url(url: &str) -> Result<(), String> {
@@ -1084,6 +1141,13 @@ fn extract_model_names(body: &str) -> Vec<String> {
         for item in arr {
             if let Some(id) = item.get("id").and_then(|s| s.as_str()) {
                 out.push(id.to_string());
+            }
+        }
+    }
+    if let Some(arr) = v.get("voices").and_then(|m| m.as_array()) {
+        for item in arr {
+            if let Some(name) = item.get("name").and_then(|s| s.as_str()) {
+                out.push(name.to_string());
             }
         }
     }
