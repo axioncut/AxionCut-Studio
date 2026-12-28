@@ -1,0 +1,15 @@
+[package]
+name = "axioncut-linter"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+axioncut-ir = { path = "../axioncut-ir" }
+axioncut-keyer = { path = "../axioncut-keyer" }
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+
+[lints]
+workspace = true

@@ -3,7 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AetherCut Studio — Pro NLE Web-Inspector</title>
+  <title>AxionCut Studio — Pro NLE Web-Inspector</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="stylesheet" href="/src/styles.css" />
 </head>
 <body>
@@ -11,13 +12,32 @@
   <header class="studio-topbar">
     <div class="topbar-left">
       <div class="studio-logo">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-          <circle cx="12" cy="12" r="9" stroke="#e0483e"/>
-          <circle cx="12" cy="8.5" r="2.2" fill="#3b82f6" stroke="none"/>
-          <circle cx="8.8" cy="14" r="2.2" fill="#22c55e" stroke="none"/>
-          <circle cx="15.2" cy="14" r="2.2" fill="#e0483e" stroke="none"/>
+        <svg viewBox="0 0 1024 1024" width="18" height="18" aria-hidden="true">
+          <defs>
+            <linearGradient id="tb-bg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#182235"/>
+              <stop offset="100%" stop-color="#0b1120"/>
+            </linearGradient>
+            <linearGradient id="tb-a-top" x1="0.1" y1="0" x2="0.8" y2="1">
+              <stop offset="0%" stop-color="#22d3ee"/>
+              <stop offset="100%" stop-color="#3b82f6"/>
+            </linearGradient>
+            <linearGradient id="tb-a-low" x1="0.5" y1="0" x2="0.5" y2="1">
+              <stop offset="0%" stop-color="#38bdf8"/>
+              <stop offset="100%" stop-color="#2563eb"/>
+            </linearGradient>
+            <linearGradient id="tb-blade" x1="0" y1="0.5" x2="1" y2="0.5">
+              <stop offset="0%" stop-color="#f59e0b"/>
+              <stop offset="100%" stop-color="#fde047"/>
+            </linearGradient>
+          </defs>
+          <rect x="48" y="48" width="928" height="928" rx="224" fill="url(#tb-bg)" stroke="#2c3e5a" stroke-width="28"/>
+          <polygon points="452,178 562,178 686,444 562,498 506,366 360,720 314,830 184,830" fill="url(#tb-a-top)"/>
+          <polygon points="616,588 742,534 856,830 714,830" fill="url(#tb-a-low)"/>
+          <polygon points="254,682 828,434 846,464 298,704" fill="#0c1221" stroke="#0c1221" stroke-width="28" stroke-linejoin="round"/>
+          <polygon points="254,682 828,434 846,464 298,704" fill="url(#tb-blade)"/>
         </svg>
-        <span class="logo-title">AetherCut</span>
+        <span class="logo-title">AxionCut</span>
         <span class="logo-studio">STUDIO</span>
       </div>
       <div class="sep-v"></div>
@@ -107,7 +127,7 @@
       <!-- DRAGGABLE VERTICAL SPLITTER: LEFT DOCK <-> VIEWER -->
       <div id="split-left" class="panel-splitter col-splitter" title="Media-Pool-Breite ziehen · Doppelklick = Standard"></div>
 
-      <!-- CENTER STAGE: CINEMA VIEWER + RESOLVE TRANSPORT -->
+      <!-- CENTER STAGE: CINEMA VIEWER + STUDIO TRANSPORT -->
       <section class="viewer-deck">
         <div class="viewer-bar">
           <div class="viewer-bar-left">
@@ -159,10 +179,10 @@
           </div>
         </div>
 
-        <!-- VIEWER JOG SCRUBBER + RESOLVE TRANSPORT CONTROLS -->
+        <!-- VIEWER JOG SCRUBBER + STUDIO TRANSPORT CONTROLS -->
         <div class="viewer-footer">
           <div class="jog-wrap">
-            <input type="range" id="scrubber" class="resolve-jog" min="0" max="299" step="1" value="0" />
+            <input type="range" id="scrubber" class="studio-jog" min="0" max="299" step="1" value="0" />
           </div>
           <div class="transport-bar">
             <div class="transport-left">
@@ -221,15 +241,15 @@
       <!-- DRAGGABLE VERTICAL SPLITTER: VIEWER <-> RIGHT INSPECTOR -->
       <div id="split-right" class="panel-splitter col-splitter" title="Inspector-Breite ziehen · Doppelklick = Standard"></div>
 
-      <!-- RIGHT DOCK: PRO RESOLVE INSPECTOR -->
+      <!-- RIGHT DOCK: PRO STUDIO INSPECTOR -->
       <aside class="dock-panel right-dock" id="right-dock">
         <div class="panel-header">
           <div class="panel-tabs">
             <button class="panel-tab active" data-tab="video">Video</button>
             <button class="panel-tab" data-tab="keyframes">Keyframes</button>
-            <button class="panel-tab" data-tab="chroma">Fusion</button>
+            <button class="panel-tab" data-tab="chroma">FX / Keyer</button>
             <button class="panel-tab" data-tab="scopes">Color</button>
-            <button class="panel-tab" data-tab="fairlight">Fairlight</button>
+            <button class="panel-tab" data-tab="audio">Audio</button>
             <button class="panel-tab" data-tab="captions">Untertitel</button>
             <button class="panel-tab" data-tab="sync">Sync</button>
             <button class="panel-tab" data-tab="ai">KI-Regie</button>
@@ -399,7 +419,7 @@
               </div>
 
               <div id="kf-spring-box" class="kf-sub-box hidden">
-                <div class="resolve-sliders compact-sliders">
+                <div class="studio-sliders compact-sliders">
                   <div class="r-slider-row">
                     <div class="r-slider-head"><span>Mass</span><span id="val-kf-mass" class="num-val">1.00</span></div>
                     <input type="range" id="sl-kf-mass" class="r-range" min="0.2" max="4.0" step="0.05" value="1.0" />
@@ -434,11 +454,11 @@
           </div>
         </div>
 
-        <!-- TAB: FUSION NODE-GRAPH & 3D CHROMA KEYER -->
+        <!-- TAB: FX NODE-GRAPH & 3D CHROMA KEYER -->
         <div id="tab-chroma" class="inspector-panel hidden">
           <div class="insp-section">
             <div class="insp-section-hdr">
-              <span>FUSION FX NODE-GRAPH (DAG)</span>
+              <span>FX NODE-GRAPH (DAG)</span>
               <div class="node-add-group">
                 <button id="btn-node-add-keyer" class="mini-btn" title="8-Pass GPU Chroma-Keyer Node hinzufügen">+ Keyer</button>
                 <button id="btn-node-add-color" class="mini-btn" title="Primary Color-Grade Node hinzufügen">+ Color</button>
@@ -475,7 +495,7 @@
 
           <div class="insp-section">
             <div class="insp-section-hdr">MATTE FINESSE &amp; DESPILL</div>
-            <div class="resolve-sliders">
+            <div class="studio-sliders">
               <div class="r-slider-row">
                 <div class="r-slider-head"><span>Clip Black</span><span id="val-clip-black" class="num-val">0.08</span></div>
                 <input type="range" id="sl-clip-black" class="r-range" min="0" max="0.8" step="0.01" value="0.08" />
@@ -545,7 +565,7 @@
                 <div id="read-gain" class="wheel-readout">1.00 · 1.00 · 1.00</div>
               </div>
             </div>
-            <div class="resolve-sliders compact-sliders">
+            <div class="studio-sliders compact-sliders">
               <div class="r-slider-row">
                 <div class="r-slider-head"><span>Exposure (EV)</span><span id="val-cg-exp" class="num-val">0.00</span></div>
                 <input type="range" id="sl-cg-exp" class="r-range" min="-2.0" max="2.0" step="0.05" value="0" />
@@ -596,8 +616,8 @@
           </div>
         </div>
 
-        <!-- TAB: FAIRLIGHT BROADCAST MIXER & AUDIO-EDITOR LAUNCHER -->
-        <div id="tab-fairlight" class="inspector-panel hidden">
+        <!-- TAB: STUDIO BROADCAST MIXER & AUDIO-EDITOR LAUNCHER -->
+        <div id="tab-audio" class="inspector-panel hidden">
           <div class="insp-section">
             <div class="insp-section-hdr">
               <span>AUDIO-EDITOR (POPUP-FENSTER)</span>
@@ -674,7 +694,7 @@
 
             <details id="fl-pro-drawer" class="fl-pro-drawer">
               <summary class="fl-pro-summary">Master-Chain Feintuning (EQ · Multiband · Limiter)</summary>
-              <div class="resolve-sliders compact-sliders fl-pro-sliders">
+              <div class="studio-sliders compact-sliders fl-pro-sliders">
                 <div class="r-slider-row">
                   <div class="r-slider-head"><span>Ziel-Lautheit (LUFS)</span><span id="val-fm-lufs" class="num-val">-16.0</span></div>
                   <input type="range" id="sl-fm-lufs" class="r-range" min="-24" max="-10" step="0.5" value="-16" />
@@ -721,7 +741,7 @@
           </div>
 
           <div class="insp-section">
-            <div class="insp-section-hdr"><span>FAIRLIGHT BUS-MIXER (48 KHZ / 32F)</span></div>
+            <div class="insp-section-hdr"><span>STUDIO BUS-MIXER (48 KHZ / 32F)</span></div>
             <div id="fl-bus-rack" class="fl-bus-rack"></div>
             <div class="micro-status">Doppelklick auf einen Fader = Reset auf 0.0 dB · Änderungen sofort hörbar.</div>
           </div>
@@ -836,7 +856,7 @@
             <div class="ai-quick-chips">
               <button class="ai-quick-chip" data-prompt="Setze 1s CrossDissolve auf den gewählten Clip">1s CrossDissolve</button>
               <button class="ai-quick-chip" data-prompt="Mach den Clip wärmer im Kino-Look">Warmes Grading</button>
-              <button class="ai-quick-chip" data-prompt="Erstelle Bauchbinde 'Kapitel 01' · 'AetherCut Studio'">+ Bauchbinde</button>
+              <button class="ai-quick-chip" data-prompt="Erstelle Bauchbinde 'Kapitel 01' · 'AxionCut Studio'">+ Bauchbinde</button>
               <button class="ai-quick-chip" data-prompt="Mastere Audio auf -16 LUFS">EBU R128 Master</button>
               <button class="ai-quick-chip" data-prompt="Füge Kapitelmarker 'Höhepunkt' ein">+ Marker</button>
               <button class="ai-quick-chip" data-prompt="Prüfe die Broadcast QC Qualität">QC-Check</button>
@@ -879,7 +899,7 @@
               </select>
 
               <label class="t-lbl">Dateiname (.mp4)</label>
-              <input type="text" id="exp-filename" class="studio-text-input" value="aethercut_export.mp4" />
+              <input type="text" id="exp-filename" class="studio-text-input" value="axioncut_export.mp4" />
 
               <label class="t-lbl">Video-Qualität (Bitrate)</label>
               <select id="exp-bitrate" class="studio-select full">
@@ -984,7 +1004,7 @@
     <!-- DRAGGABLE HORIZONTAL SPLITTER: VIEWER DECK <-> TIMELINE DECK -->
     <div id="split-timeline" class="panel-splitter row-splitter" title="Timeline-Höhe ziehen (Videospuren vergrößern) · Doppelklick = Standard"></div>
 
-    <!-- LOWER DECK: DAVINCI MULTI-TRACK EDIT TIMELINE -->
+    <!-- LOWER DECK: MULTI-TRACK EDIT TIMELINE -->
     <section class="timeline-deck" id="timeline-deck">
       <div class="timeline-toolbar">
         <div class="tl-tools-left">
@@ -1187,7 +1207,7 @@
             </select>
             <label class="t-lbl">Speicherort (optional)</label>
             <div class="pm-inline-form">
-              <input type="text" id="pm-new-path" class="studio-text-input" placeholder="projects/mein_projekt.aethercut.json" />
+              <input type="text" id="pm-new-path" class="studio-text-input" placeholder="projects/mein_projekt.axioncut.json" />
               <button id="btn-pm-new-browse" class="studio-btn" title="Speicherort im Windows-Dateimanager wählen">📂</button>
             </div>
             <button id="btn-pm-create" class="studio-btn accent full-btn">Neues Projekt anlegen</button>
@@ -1206,7 +1226,7 @@
       </div>
       <div class="studio-modal-ftr">
         <span id="pm-status" class="micro-status">Bereit</span>
-        <span class="micro-lbl">Atomare JSON-Speicherung · Verlauf in aethercut.recent.json</span>
+        <span class="micro-lbl">Atomare JSON-Speicherung · Verlauf in axioncut.recent.json</span>
       </div>
     </div>
   </div>
@@ -1265,7 +1285,7 @@
       <div class="fs-footer">
         <div id="fs-save-row" class="fs-save-row hidden">
           <label class="t-lbl" for="fs-filename-input">Dateiname</label>
-          <input type="text" id="fs-filename-input" class="studio-text-input mono" placeholder="mein_projekt.aethercut.json" />
+          <input type="text" id="fs-filename-input" class="studio-text-input mono" placeholder="mein_projekt.axioncut.json" />
         </div>
         <div class="fs-footer-bottom">
           <span id="fs-status" class="micro-status mono">Bereit</span>
@@ -1344,7 +1364,7 @@
                   <label class="switch-inline"><input type="checkbox" id="chk-ae-mute" /><span>Mute</span></label>
                 </div>
               </div>
-              <div class="resolve-sliders compact-sliders">
+              <div class="studio-sliders compact-sliders">
                 <div class="r-slider-row">
                   <div class="r-slider-head"><span>Clip Gain (Doppelklick = 0 dB)</span><span id="val-ae-gain" class="num-val">+0.0 dB</span></div>
                   <input type="range" id="sl-ae-gain" class="r-range" min="-36" max="12" step="0.5" value="0" />
@@ -1406,7 +1426,7 @@
                   <label class="switch-inline"><input type="checkbox" id="chk-ae-denoise" /><span>Noise Gate</span></label>
                 </div>
               </div>
-              <div class="resolve-sliders compact-sliders">
+              <div class="studio-sliders compact-sliders">
                 <div class="r-slider-row">
                   <div class="r-slider-head"><span>Compressor Threshold</span><span id="val-ae-comp-thresh" class="num-val">-18 dB</span></div>
                   <input type="range" id="sl-ae-comp-thresh" class="r-range" min="-40" max="0" step="1" value="-18" />
@@ -1431,7 +1451,7 @@
                 <span>SIDECHAIN AUTO-DUCKING (MUSIC ← VOICE)</span>
                 <label class="switch-inline"><input type="checkbox" id="chk-fl-duck" checked /><span>Aktiv</span></label>
               </div>
-              <div class="resolve-sliders compact-sliders">
+              <div class="studio-sliders compact-sliders">
                 <div class="r-slider-row">
                   <div class="r-slider-head"><span>Absenkung bei Sprache (Duck Depth)</span><span id="val-fl-duck-depth" class="num-val">-16 dB</span></div>
                   <input type="range" id="sl-fl-duck-depth" class="r-range" min="-30" max="0" step="1" value="-16" />
@@ -1465,8 +1485,8 @@
   <!-- FLOATING TIMELINE DRAG HUD -->
   <div id="drag-hud" class="drag-hud hidden"></div>
 
-  <!-- BOTTOM DAVINCI RESOLVE STUDIO PAGE SWITCHER BAR -->
-  <footer class="resolve-page-bar">
+  <!-- BOTTOM STUDIO PAGE SWITCHER BAR -->
+  <footer class="studio-page-bar">
     <button class="page-btn" data-page="media">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
         <rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/>
@@ -1483,7 +1503,7 @@
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
         <circle cx="12" cy="12" r="4"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8"/>
       </svg>
-      <span>Fusion / Keyer</span>
+      <span>FX / Keyer</span>
     </button>
     <button class="page-btn" data-page="color">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -1491,13 +1511,13 @@
       </svg>
       <span>Color &amp; Scopes</span>
     </button>
-    <button class="page-btn" data-page="fairlight">
+    <button class="page-btn" data-page="audio">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
         <line x1="6" y1="4" x2="6" y2="20"/><rect x="4" y="8" width="4" height="3" fill="currentColor"/>
         <line x1="12" y1="4" x2="12" y2="20"/><rect x="10" y="13" width="4" height="3" fill="currentColor"/>
         <line x1="18" y1="4" x2="18" y2="20"/><rect x="16" y="6" width="4" height="3" fill="currentColor"/>
       </svg>
-      <span>Fairlight</span>
+      <span>Audio</span>
     </button>
     <button class="page-btn" data-page="ai">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">

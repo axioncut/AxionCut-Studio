@@ -1,4 +1,4 @@
-// AetherCut Studio — Full-Workspace Admin & KI-Configuration Center
+// AxionCut Studio — Full-Workspace Admin & KI-Configuration Center
 // Manages Local & Cloud AI Models, Task Routing, Hardware/GPU, Broadcast Standards, Security & Paths.
 
 const KEEP_SECRET_SENTINEL = "__KEEP_EXISTING_KEY__";
@@ -205,7 +205,7 @@ const PROVIDER_DEFAULTS: Record<
 const SECTION_META: Record<AdminSection, { title: string; desc: string }> = {
   models: {
     title: "1. KI-Modelle & Provider (Lokal & Cloud)",
-    desc: "Verwalte lokale KI-Modelle (Whisper, Silero, DeepFilterNet, Ollama, LM Studio) und Cloud-APIs (Gemini, OpenAI, Anthropic, OpenRouter). API-Keys werden maskiert, ausschließlich lokal in aethercut.admin.json gespeichert und niemals ins Projekt-JSON geschrieben.",
+    desc: "Verwalte lokale KI-Modelle (Whisper, Silero, DeepFilterNet, Ollama, LM Studio) und Cloud-APIs (Gemini, OpenAI, Anthropic, OpenRouter). API-Keys werden maskiert, ausschließlich lokal in axioncut.admin.json gespeichert und niemals ins Projekt-JSON geschrieben.",
   },
   routing: {
     title: "2. Aufgaben-Routing (Welche KI macht was?)",
@@ -252,7 +252,7 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
   let dirty = false;
   let visible = false;
 
-  let configPath = "aethercut.admin.json";
+  let configPath = "axioncut.admin.json";
   let schemaVersion = 1;
   let models: EditableModelProfile[] = [];
   let routing: TaskRoutingConfig | null = null;
@@ -275,7 +275,7 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
       ...init,
       headers: {
         "Content-Type": "application/json",
-        ...(token ? { "X-AetherCut-Token": token } : {}),
+        ...(token ? { "X-AxionCut-Token": token } : {}),
       },
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
@@ -401,7 +401,7 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "aethercut-admin-config-ohne-keys.json";
+    a.download = "axioncut-admin-config-ohne-keys.json";
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -1485,7 +1485,7 @@ export function initAdminCenter(hooks: AdminHooks): AdminController {
     cVid.className = "admin-card";
     cVid.innerHTML = `
       <div class="admin-card-title">Video-Format &amp; Farbraum (Neue Projekte)</div>
-      <div class="admin-card-desc">AetherCut rendert intern immer in Linear Rec.709 (Rgba16Float) mit getrenntem Grafik-Pfad, damit weiße Folien exakt #FFFFFF bleiben.</div>
+      <div class="admin-card-desc">AxionCut rendert intern immer in Linear Rec.709 (Rgba16Float) mit getrenntem Grafik-Pfad, damit weiße Folien exakt #FFFFFF bleiben.</div>
     `;
     cVid.appendChild(
       mkSelectField(

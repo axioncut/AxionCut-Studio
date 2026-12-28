@@ -1,4 +1,4 @@
-﻿# AetherCut Studio — Windows Self-Contained Installer (.exe) & Portable (.zip) Packager
+﻿# AxionCut Studio — Windows Self-Contained Installer (.exe) & Portable (.zip) Packager
 # Builds Release binary, bundles LGPL FFmpeg DLLs + MSVC CRT DLLs + Web-Inspector UI,
 # verifies DLL closure via llvm-objdump, generates .ico, and packages Portable ZIP + Inno Setup 6 Wizard + SHA256SUMS.txt.
 param(
@@ -25,7 +25,7 @@ if ($Version -notmatch '^[0-9A-Za-z._-]+$') {
     throw "Ungueltige Versionsnummer: '$Version' (erlaubt: 0-9, A-Z, a-z, ., _, -)"
 }
 
-Write-Host "=== AetherCut Studio Windows Packager v$Version ===" -ForegroundColor Cyan
+Write-Host "=== AxionCut Studio Windows Packager v$Version ===" -ForegroundColor Cyan
 
 # 1. LGPL License Audit (blocks GPL/nonfree FFmpeg builds!)
 Write-Host "`n[1/7] LGPL-Audit..." -ForegroundColor Cyan
@@ -47,13 +47,13 @@ if (-not $SkipBuild) {
 
     # 4. Rust Release Binary
     Write-Host "`n[4/7] Baue optimiertes Rust Release-Binary..." -ForegroundColor Cyan
-    cargo build --release --bin aethercut
+    cargo build --release --bin axioncut
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } else {
     Write-Host "`n[3-4/7] Ueberspringe Build (-SkipBuild aktiv)." -ForegroundColor Yellow
 }
 
-$ReleaseExe = Join-Path $RepoRoot "target\release\aethercut.exe"
+$ReleaseExe = Join-Path $RepoRoot "target\release\axioncut.exe"
 $WebDistSrc = Join-Path $RepoRoot "web-inspector\dist"
 $FfmpegBinDir = Join-Path $RepoRoot "third_party\ffmpeg-lgpl\current\bin"
 
@@ -63,13 +63,13 @@ if (-not (Test-Path (Join-Path $WebDistSrc "index.html"))) { throw "Web-Inspecto
 # 5. Stage Self-Contained Windows Distribution Folder
 Write-Host "`n[5/7] Erstelle Self-Contained Staging-Ordner..." -ForegroundColor Cyan
 $DistRoot = Join-Path $RepoRoot "dist"
-$StageDir = Join-Path $DistRoot "AetherCut-win64"
+$StageDir = Join-Path $DistRoot "AxionCut-win64"
 if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "web-inspector\dist") | Out-Null
 
-Copy-Item $ReleaseExe (Join-Path $StageDir "aethercut.exe") -Force
-Copy-Item (Join-Path $IconWorkDir "aethercut.ico") (Join-Path $StageDir "aethercut.ico") -Force
+Copy-Item $ReleaseExe (Join-Path $StageDir "axioncut.exe") -Force
+Copy-Item (Join-Path $IconWorkDir "axioncut.ico") (Join-Path $StageDir "axioncut.ico") -Force
 Copy-Item (Join-Path $RepoRoot "packaging\LICENSE.txt") (Join-Path $StageDir "LICENSE.txt") -Force
 Copy-Item (Join-Path $RepoRoot "packaging\THIRD_PARTY_LICENSES.txt") (Join-Path $StageDir "THIRD_PARTY_LICENSES.txt") -Force
 $InstallScriptText = (Get-Content (Join-Path $RepoRoot "packaging\windows\install-portable.ps1") -Raw).Replace("__VERSION__", $Version)
@@ -123,7 +123,7 @@ foreach ($crtDll in @("vcruntime140.dll", "vcruntime140_1.dll")) {
 }
 Write-Host "  Gebundelte MSVC CRT aus: $CrtDir" -ForegroundColor DarkGray
 
-# Verify DLL dependency closure of staged aethercut.exe via llvm-objdump (if installed)
+# Verify DLL dependency closure of staged axioncut.exe via llvm-objdump (if installed)
 $Objdump = Get-Command "llvm-objdump.exe" -ErrorAction SilentlyContinue
 if ($Objdump) {
     $SystemDllAllow = @(
@@ -135,7 +135,7 @@ if ($Objdump) {
         "powrprof.dll","version.dll","psapi.dll","ncrypt.dll","winhttp.dll","wininet.dll","dnsapi.dll",
         "msvcrt.dll","ucrtbase.dll"
     )
-    $Imports = & $Objdump.Source -p (Join-Path $StageDir "aethercut.exe") |
+    $Imports = & $Objdump.Source -p (Join-Path $StageDir "axioncut.exe") |
         Select-String -Pattern 'DLL Name:\s+(\S+)' |
         ForEach-Object { $_.Matches[0].Groups[1].Value.ToLowerInvariant() } |
         Sort-Object -Unique
@@ -156,20 +156,20 @@ if ($Objdump) {
 # Diagnostic launcher batch file
 $CmdLauncher = @"
 @echo off
-title AetherCut Studio
+title AxionCut Studio
 cd /d "%~dp0"
-"%~dp0aethercut.exe" launch %*
+"%~dp0axioncut.exe" launch %*
 if errorlevel 1 (
   echo.
-  echo [AetherCut] Beendet mit Fehlercode %errorlevel%.
+  echo [AxionCut] Beendet mit Fehlercode %errorlevel%.
   pause
 )
 "@
-Set-Content -Path (Join-Path $StageDir "AetherCut Studio.cmd") -Value $CmdLauncher -Encoding ASCII
+Set-Content -Path (Join-Path $StageDir "AxionCut Studio.cmd") -Value $CmdLauncher -Encoding ASCII
 
 # 6. Build Portable ZIP
 Write-Host "`n[6/7] Erstelle Portable ZIP..." -ForegroundColor Cyan
-$PortableZip = Join-Path $DistRoot "AetherCut-$Version-win64-portable.zip"
+$PortableZip = Join-Path $DistRoot "AxionCut-$Version-win64-portable.zip"
 if (Test-Path $PortableZip) { Remove-Item -Force $PortableZip }
 Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $PortableZip -CompressionLevel Optimal
 
@@ -185,9 +185,9 @@ if (-not $Iscc) {
     $IsccCmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
     if ($IsccCmd) { $Iscc = $IsccCmd.Source }
 }
-$SetupExe = Join-Path $DistRoot "AetherCut-Setup-$Version-win64.exe"
+$SetupExe = Join-Path $DistRoot "AxionCut-Setup-$Version-win64.exe"
 if ($Iscc) {
-    & $Iscc "/DMyAppVersion=$Version" "/DStagingDir=$StageDir" "/DOutputDir=$DistRoot" (Join-Path $RepoRoot "packaging\windows\aethercut.iss")
+    & $Iscc "/DMyAppVersion=$Version" "/DStagingDir=$StageDir" "/DOutputDir=$DistRoot" (Join-Path $RepoRoot "packaging\windows\axioncut.iss")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } elseif ($RequireInstaller) {
     throw "Inno Setup (ISCC.exe) nicht gefunden, aber -RequireInstaller wurde verlangt."

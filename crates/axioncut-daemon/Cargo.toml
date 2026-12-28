@@ -1,0 +1,36 @@
+[package]
+name = "axioncut-daemon"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[[bin]]
+name = "axioncut"
+path = "src/main.rs"
+
+[dependencies]
+axioncut-audio = { path = "../axioncut-audio" }
+axioncut-gpu = { path = "../axioncut-gpu" }
+axioncut-inference = { path = "../axioncut-inference" }
+axioncut-ingest = { path = "../axioncut-ingest" }
+axioncut-ir = { path = "../axioncut-ir" }
+axioncut-keyer = { path = "../axioncut-keyer" }
+axioncut-mcp = { path = "../axioncut-mcp" }
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+
+[features]
+default = []
+whisper = ["axioncut-mcp/whisper", "axioncut-inference/whisper"]
+
+[lints]
+workspace = true

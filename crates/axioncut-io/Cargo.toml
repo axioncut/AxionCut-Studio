@@ -1,0 +1,24 @@
+[package]
+name = "axioncut-io"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+axioncut-ir = { path = "../axioncut-ir" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+lru.workspace = true
+sha2.workspace = true
+hex.workspace = true
+png.workspace = true
+ffmpeg-next = { workspace = true, optional = true }
+
+[features]
+default = ["ffmpeg"]
+ffmpeg = ["dep:ffmpeg-next"]
+
+[lints]
+workspace = true

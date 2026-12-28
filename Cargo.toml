@@ -1,24 +1,24 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/aethercut-ir",
-    "crates/aethercut-io",
-    "crates/aethercut-gpu",
-    "crates/aethercut-keyer",
-    "crates/aethercut-audio",
-    "crates/aethercut-inference",
-    "crates/aethercut-ingest",
-    "crates/aethercut-linter",
-    "crates/aethercut-gfx-native",
-    "crates/aethercut-gfx-web",
-    "crates/aethercut-mcp",
-    "crates/aethercut-daemon",
+    "crates/axioncut-ir",
+    "crates/axioncut-io",
+    "crates/axioncut-gpu",
+    "crates/axioncut-keyer",
+    "crates/axioncut-audio",
+    "crates/axioncut-inference",
+    "crates/axioncut-ingest",
+    "crates/axioncut-linter",
+    "crates/axioncut-gfx-native",
+    "crates/axioncut-gfx-web",
+    "crates/axioncut-mcp",
+    "crates/axioncut-daemon",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license-file = "LICENSE"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

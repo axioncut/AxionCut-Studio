@@ -14,14 +14,14 @@ $ZipName = "ffmpeg-$VersionTag-latest-win64-lgpl-shared-$VerNum.zip"
 $DownloadUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$ZipName"
 $ZipPath = Join-Path $TargetDir $ZipName
 
-Write-Host "[AetherCut] Downloading BtbN LGPL-Shared FFmpeg ($VersionTag)..." -ForegroundColor Cyan
+Write-Host "[AxionCut] Downloading BtbN LGPL-Shared FFmpeg ($VersionTag)..." -ForegroundColor Cyan
 Write-Host "  URL: $DownloadUrl"
 
 try {
     Invoke-WebRequest -Uri $DownloadUrl -OutFile $ZipPath -UseBasicParsing
 } catch {
     Write-Warning "Direct latest URL failed, querying GitHub Releases API..."
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest" -Headers @{ "User-Agent" = "AetherCut-Setup" }
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest" -Headers @{ "User-Agent" = "AxionCut-Setup" }
     $asset = $release.assets | Where-Object { $_.name -like "ffmpeg-$VersionTag*win64-lgpl-shared*.zip" } | Select-Object -First 1
     if (-not $asset) {
         $asset = $release.assets | Where-Object { $_.name -like "ffmpeg-n*win64-lgpl-shared*.zip" } | Sort-Object name -Descending | Select-Object -First 1
@@ -36,7 +36,7 @@ try {
 
 $ExtractRoot = Join-Path $TargetDir "extracted"
 if (Test-Path $ExtractRoot) { Remove-Item -Recurse -Force $ExtractRoot }
-Write-Host "[AetherCut] Extracting archive..." -ForegroundColor Cyan
+Write-Host "[AxionCut] Extracting archive..." -ForegroundColor Cyan
 Expand-Archive -Path $ZipPath -DestinationPath $ExtractRoot -Force
 
 $InnerDir = Get-ChildItem -Path $ExtractRoot -Directory | Select-Object -First 1
@@ -68,9 +68,9 @@ $CargoConfig = @"
 [env]
 FFMPEG_DIR = "$FfmpegDirEsc"
 LIBCLANG_PATH = "$LlvmBin"
-AETHERCUT_FFMPEG_BIN = "$FfmpegBinEsc"
+AXIONCUT_FFMPEG_BIN = "$FfmpegBinEsc"
 "@
 
 Set-Content -Path (Join-Path $CargoDir "config.toml") -Value $CargoConfig -Encoding UTF8
-Write-Host "[AetherCut] LGPL-Shared FFmpeg ready at: $CurrentDir" -ForegroundColor Green
-Write-Host "[AetherCut] Wrote local .cargo/config.toml" -ForegroundColor Green
+Write-Host "[AxionCut] LGPL-Shared FFmpeg ready at: $CurrentDir" -ForegroundColor Green
+Write-Host "[AxionCut] Wrote local .cargo/config.toml" -ForegroundColor Green

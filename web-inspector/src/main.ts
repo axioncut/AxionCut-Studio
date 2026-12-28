@@ -305,7 +305,7 @@ const lintListEl = document.getElementById("lint-list")!;
 const scopeHistCanvas = document.getElementById("scope-hist-canvas") as HTMLCanvasElement;
 const scopeRgbCanvas = document.getElementById("scope-rgb-canvas") as HTMLCanvasElement;
 
-// Fusion Node-Graph, 3-Way Color Wheels & Deliver Page elements
+// FX Node-Graph, 3-Way Color Wheels & Deliver Page elements
 const fxNodeGraphEl = document.getElementById("fx-node-graph")!;
 const btnNodeAddKeyer = document.getElementById("btn-node-add-keyer")!;
 const btnNodeAddColor = document.getElementById("btn-node-add-color")!;
@@ -412,7 +412,7 @@ let colorPreviewDirty = false;
 let activeExportJobId: string | null = null;
 let exportPollTimer: number | null = null;
 let completedExportJobId: string | null = null;
-let completedExportFilename = "aethercut_export.mp4";
+let completedExportFilename = "axioncut_export.mp4";
 
 // Caches for zero-flicker timeline thumbnails & audio waveforms (bounded + revoked!)
 const MAX_THUMB_CACHE = 300;
@@ -506,7 +506,7 @@ function basenameOf(path: string): string {
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
-    ...(sessionToken ? { "X-AetherCut-Token": sessionToken } : {}),
+    ...(sessionToken ? { "X-AxionCut-Token": sessionToken } : {}),
   };
   const res = await fetch(url, { ...init, headers });
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
@@ -528,7 +528,7 @@ function loadThumbnailUrl(assetId: string, tick: number, w = 160, h = 90): Promi
   const bucket = Math.floor(Math.max(0, tick) / (50 * TICKS_PER_MS)) * (50 * TICKS_PER_MS);
   const url = `/api/thumbnail?asset_id=${encodeURIComponent(assetId)}&tick=${bucket}&w=${w}&h=${h}`;
   const promise = fetch(url, {
-    headers: sessionToken ? { "X-AetherCut-Token": sessionToken } : {},
+    headers: sessionToken ? { "X-AxionCut-Token": sessionToken } : {},
   })
     .then(async (res) => {
       if (!res.ok) return null;
@@ -785,7 +785,7 @@ async function preloadAudioMixBytes(rev: number): Promise<ArrayBuffer | null> {
 
   const abParam = audioMasterBypassAb ? "&bypass_master=1" : "";
   const p = fetch(`/api/audio/mix?rev=${rev}${abParam}`, {
-    headers: sessionToken ? { "X-AetherCut-Token": sessionToken } : {},
+    headers: sessionToken ? { "X-AxionCut-Token": sessionToken } : {},
   })
     .then(async (res) => {
       if (!res.ok) return null;
@@ -963,7 +963,7 @@ function renderMediaPool() {
       item.classList.add("dragging-asset");
       if (e.dataTransfer) {
         e.dataTransfer.effectAllowed = "copy";
-        e.dataTransfer.setData("application/x-aethercut-asset", asset.id);
+        e.dataTransfer.setData("application/x-axioncut-asset", asset.id);
         e.dataTransfer.setData("text/plain", asset.id);
       }
       setStatusHint(`„${fname}“ auf eine ${k === "audio" ? "Audio-Spur (A)" : "Video-Spur (V)"} ziehen`);
@@ -1137,7 +1137,7 @@ async function uploadMediaFiles(
         "X-File-Name": encodeURIComponent(file.name),
         "X-Auto-Place": autoPlace ? "true" : "false",
         "X-Timeline-Start": String(opts?.timelineStart ?? currentTick),
-        ...(sessionToken ? { "X-AetherCut-Token": sessionToken } : {}),
+        ...(sessionToken ? { "X-AxionCut-Token": sessionToken } : {}),
       };
       if (opts?.targetTrackId) {
         headers["X-Target-Track"] = opts.targetTrackId;
@@ -1340,7 +1340,7 @@ function renderTimeline() {
       rulerFrag.appendChild(flag);
     }
 
-  // Order tracks like DaVinci Resolve: Video Vn..V1 top-to-bottom, then Audio A1..An
+  // Order tracks: Video Vn..V1 top-to-bottom, then Audio A1..An
   const videoTracks = details.tracks
     .filter((t) => t.kind !== "audio")
     .map((t, idx) => ({ track: t, badge: `V${idx + 1}`, isAudio: false }))
@@ -1483,7 +1483,7 @@ function renderTimeline() {
         });
         return;
       }
-      const assetId = e.dataTransfer?.getData("application/x-aethercut-asset") || draggedPoolAsset?.id;
+      const assetId = e.dataTransfer?.getData("application/x-axioncut-asset") || draggedPoolAsset?.id;
       if (!assetId || !details) return;
       const asset = details.assets.find((a) => a.id === assetId);
       if (!asset) return;
@@ -2251,7 +2251,7 @@ async function requestChromaPreview() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-AetherCut-Token": sessionToken,
+        "X-AxionCut-Token": sessionToken,
       },
       body: JSON.stringify({
         fg_asset_id: target.assetId,
@@ -2261,7 +2261,7 @@ async function requestChromaPreview() {
       }),
     });
     if (res.ok) {
-      const mHeader = res.headers.get("X-AetherCut-Chroma-Metrics");
+      const mHeader = res.headers.get("X-AxionCut-Chroma-Metrics");
       if (mHeader) {
         const m = JSON.parse(mHeader) as ChromaMetrics;
         const setMetric = (id: string, text: string, status: "ok" | "warn" | "err") => {
@@ -2304,7 +2304,7 @@ async function commitChromaParams() {
 }
 
 // ============================================================================
-// STUDIO UI v3: FUSION FX NODE-GRAPH, 3-WAY COLOR WHEELS & DELIVER EXPORT
+// STUDIO UI v3: FX NODE-GRAPH, 3-WAY COLOR WHEELS & DELIVER EXPORT
 // ============================================================================
 
 function resolveActiveFxClip(): FullClip | null {
@@ -2633,7 +2633,7 @@ async function requestColorPreview() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-AetherCut-Token": sessionToken,
+        "X-AxionCut-Token": sessionToken,
       },
       body: JSON.stringify({
         tick: currentTick,
@@ -2643,7 +2643,7 @@ async function requestColorPreview() {
       }),
     });
     if (res.ok) {
-      const scHdr = res.headers.get("X-AetherCut-Scopes");
+      const scHdr = res.headers.get("X-AxionCut-Scopes");
       if (scHdr) {
         try {
           applyScopesReportToUi(JSON.parse(scHdr) as ColorScopesReport);
@@ -2773,7 +2773,7 @@ function updateExportUi(info: ExportJobInfo) {
 
   if (info.state === "working") {
     expStateBadge.textContent = "RENDERT…";
-    expStateBadge.style.color = "var(--resolve-gold)";
+    expStateBadge.style.color = "var(--studio-gold)";
     expDetailLog.textContent = `GPU Compositing + Rec.709 H.264 Encoding läuft (${sec}s)…`;
     btnExportStart.disabled = true;
     btnExportCancel.classList.remove("hidden");
@@ -2818,7 +2818,7 @@ async function startMp4Export() {
   expStateBadge.textContent = "STARTET…";
   try {
     const exportPayload = deliverSync.getExportStartPayload(
-      expFilenameIn.value.trim() || "aethercut_export.mp4",
+      expFilenameIn.value.trim() || "axioncut_export.mp4",
       Number(expBitrateSel.value) || 8,
       Number(expAudioBitrateSel.value) || 192,
     );
@@ -2848,7 +2848,7 @@ async function startMp4Export() {
   }
 }
 
-// LIVE COLOR SCOPES RENDERER (DaVinci Resolve Style)
+// LIVE COLOR SCOPES RENDERER (Pro-NLE Style)
 async function refreshScopes() {
   try {
     const sc = await fetchJson<ColorScopesReport>(`/api/scopes?tick=${currentTick}`);
@@ -3075,7 +3075,7 @@ async function fetchFrameHttp(tick: number, draft = false) {
         ? `/api/frame?tick=${tick}&max_w=${scrubPreviewWidth}`
         : `/api/frame?tick=${tick}`;
     const res = await fetch(q, {
-      headers: { "X-AetherCut-Token": sessionToken },
+      headers: { "X-AxionCut-Token": sessionToken },
     });
     if (res.ok && !chromaActiveToggle.checked) {
       drawQoiToCanvas(new Uint8Array(await res.arrayBuffer()));
@@ -3174,8 +3174,8 @@ function switchRightTab(tab: string) {
     if (found) keyframeEditor.syncClip(found.clip, found.track.kind === "audio");
     keyframeEditor.updatePlayhead(currentTick);
   }
-  if (tab === "fairlight") {
-    void studioV4.refreshFairlight();
+  if (tab === "audio") {
+    void studioV4.refreshAudioMixer();
     syncAudioEditorClips();
     void audioEditor.refreshActiveAnalysis();
   }
@@ -3205,7 +3205,7 @@ document.querySelectorAll<HTMLButtonElement>("[data-left-tab]").forEach((btn) =>
   });
 });
 
-// Bottom DaVinci Resolve Studio Page Switcher Bar
+// Bottom Studio Page Switcher Bar
 document.querySelectorAll<HTMLButtonElement>(".page-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     const page = btn.dataset.page!;
@@ -3238,10 +3238,10 @@ document.querySelectorAll<HTMLButtonElement>(".page-btn").forEach((btn) => {
       setChromaLive(false);
       switchRightTab("scopes");
       void refreshScopes();
-    } else if (page === "fairlight") {
+    } else if (page === "audio") {
       upperDeck.classList.add("hide-left");
       setChromaLive(false);
-      switchRightTab("fairlight");
+      switchRightTab("audio");
     } else if (page === "ai") {
       upperDeck.classList.remove("hide-left");
       setChromaLive(false);
@@ -3666,7 +3666,7 @@ for (const dropEl of [mediaDropBar, mediaPoolList]) {
   });
 }
 
-// Keyboard Shortcuts (DaVinci Resolve Studio conventions)
+// Keyboard Shortcuts (Pro-NLE conventions)
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && adminCtrl.isOpen()) {
     adminCtrl.close();
@@ -3747,7 +3747,7 @@ updateSliderLabels();
 drawVuMeter(0);
 updateAudioUiIndicators(false);
 
-// Bind 3-Way Color Wheels, Primary Sliders, Fusion Node-Graph Buttons & Deliver Export
+// Bind 3-Way Color Wheels, Primary Sliders, FX Node-Graph Buttons & Deliver Export
 bindColorWheel(wheelLiftCanvas, "lift", slLiftY, 0);
 bindColorWheel(wheelGammaCanvas, "gamma", slGammaY, 1);
 bindColorWheel(wheelGainCanvas, "gain", slGainY, 1);
@@ -3847,7 +3847,7 @@ btnExportDownload.addEventListener("click", async () => {
   if (!completedExportJobId) return;
   try {
     const res = await fetch(`/api/export/download/${completedExportJobId}`, {
-      headers: { "X-AetherCut-Token": sessionToken },
+      headers: { "X-AxionCut-Token": sessionToken },
     });
     if (!res.ok) throw new Error(await res.text());
     const blob = await res.blob();
@@ -3941,7 +3941,7 @@ const audioEditor = initAudioEditor({
   fetchJson,
   refreshState,
   refreshAudioMix: refreshAudioMixNow,
-  refreshFairlight: () => studioV4.refreshFairlight(),
+  refreshAudioMixer: () => studioV4.refreshAudioMixer(),
   getPlayheadTick: () => currentTick,
   seekPlayhead: (tick: number) => {
     stopPlayback();
@@ -3997,7 +3997,7 @@ const deliverSync = initDeliverAndSync({
   setStatusHint,
 });
 
-// Wire all Audio-Editor Popup Launcher buttons (Topbar, Timeline Toolbar, Fairlight Tab)
+// Wire all Audio-Editor Popup Launcher buttons (Topbar, Timeline Toolbar, Audio Tab)
 for (const btnId of ["btn-open-audio-editor", "btn-tl-audio-editor", "btn-fl-open-popup"]) {
   document.getElementById(btnId)?.addEventListener("click", () => {
     syncAudioEditorClips();

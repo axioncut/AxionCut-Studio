@@ -1,10 +1,10 @@
 /**
- * AetherCut Studio — Visueller Keyframe-Kurven-Editor (Bezier & Spring Spline Editor)
+ * AxionCut Studio — Visueller Keyframe-Kurven-Editor (Bezier & Spring Spline Editor)
  *
  * Unterstützt alle animierbaren Clip-Kanäle:
  *   pos_x, pos_y, scale_x, scale_y, rotation_deg, opacity, gain_db
  *
- * Exakte deterministische Auswertung identisch zu `crates/aethercut-ir/src/anim.rs`:
+ * Exakte deterministische Auswertung identisch zu `crates/axioncut-ir/src/anim.rs`:
  *   - Hold, Linear, CubicBezier(x1, y1, x2, y2), Spring(mass, stiffness, damping)
  * Interaktiver Canvas mit:
  *   - Ziehbaren Keyframe-Diamonds (Zeit + Wert)
@@ -181,7 +181,7 @@ function getChannelMeta(id: KfChannelId): ChannelMeta {
 }
 
 // =========================================================================
-// DETERMINISTIC CURVE MATH (mirrors crates/aethercut-ir/src/anim.rs 1:1)
+// DETERMINISTIC CURVE MATH (mirrors crates/axioncut-ir/src/anim.rs 1:1)
 // =========================================================================
 
 export function evalCubicBezier(x: number, x1: number, y1: number, x2: number, y2: number): number {

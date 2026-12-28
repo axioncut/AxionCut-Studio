@@ -1,0 +1,16 @@
+[package]
+name = "axioncut-audio"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+axioncut-ir = { path = "../axioncut-ir" }
+thiserror.workspace = true
+serde.workspace = true
+rubato.workspace = true
+rustfft.workspace = true
+audioadapter-buffers = "5.2"
+
+[lints]
+workspace = true

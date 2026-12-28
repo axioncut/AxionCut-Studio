@@ -1,0 +1,22 @@
+[package]
+name = "axioncut-inference"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+axioncut-ir = { path = "../axioncut-ir" }
+axioncut-gpu = { path = "../axioncut-gpu" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+whisper-rs = { workspace = true, optional = true }
+
+[features]
+default = []
+whisper = ["dep:whisper-rs"]
+
+[lints]
+workspace = true

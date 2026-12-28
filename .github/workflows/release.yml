@@ -45,11 +45,11 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: aethercut-windows-x64
+          name: axioncut-windows-x64
           if-no-files-found: error
           path: |
-            dist/AetherCut-Setup-*-win64.exe
-            dist/AetherCut-*-win64-portable.zip
+            dist/AxionCut-Setup-*-win64.exe
+            dist/AxionCut-*-win64-portable.zip
             dist/SHA256SUMS.txt
 
   package-macos:
@@ -106,8 +106,8 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: aethercut-macos-${{ matrix.arch }}
+          name: axioncut-macos-${{ matrix.arch }}
           if-no-files-found: error
           path: |
-            dist/AetherCut-*-macos-*.dmg
+            dist/AxionCut-*-macos-*.dmg
             dist/SHA256SUMS-macos-*.txt

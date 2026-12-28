@@ -1,4 +1,4 @@
-// AetherCut Studio — Live Transcription, Auto-Subtitles (SRT/WebVTT + Karaoke) & Retake/Silence Auto-Cut
+// AxionCut Studio — Live Transcription, Auto-Subtitles (SRT/WebVTT + Karaoke) & Retake/Silence Auto-Cut
 
 export interface TranscriptWord {
   id: string;
@@ -382,7 +382,7 @@ export function initCaptionsStudio(hooks: CaptionsStudioHooks): CaptionsStudioCo
       const token = hooks.getToken();
       const res = await fetch(
         `/api/transcript/download?asset_id=${encodeURIComponent(activeAssetId)}&format=${format}&max_words=${maxWords}`,
-        { headers: token ? { "X-AetherCut-Token": token } : {} },
+        { headers: token ? { "X-AxionCut-Token": token } : {} },
       );
       if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
       const text = await res.text();

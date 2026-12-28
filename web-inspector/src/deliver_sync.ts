@@ -1,4 +1,4 @@
-// AetherCut Studio — Deliver Export Presets (incl. 9:16 Reels/Shorts), Sidecar SRT/VTT/Chapters
+// AxionCut Studio — Deliver Export Presets (incl. 9:16 Reels/Shorts), Sidecar SRT/VTT/Chapters
 // & Multi-Cam Auto-Sync (VAD + GCC-PHAT + RANSAC) UI Controller.
 
 export interface DeliverPresetSpec {
@@ -194,7 +194,7 @@ export function initDeliverAndSync(hooks: DeliverSyncHooks): DeliverSyncControll
       }
     }
     if (filenameInp) {
-      const cur = filenameInp.value.trim() || "aethercut_export.mp4";
+      const cur = filenameInp.value.trim() || "axioncut_export.mp4";
       let stem = cur.replace(/\.mp4$/i, "");
       for (const spec of DELIVER_PRESETS) {
         if (spec.suffix && stem.endsWith(spec.suffix)) {
@@ -211,7 +211,7 @@ export function initDeliverAndSync(hooks: DeliverSyncHooks): DeliverSyncControll
     try {
       const token = hooks.getToken();
       const res = await fetch(url, {
-        headers: token ? { "X-AetherCut-Token": token } : {},
+        headers: token ? { "X-AxionCut-Token": token } : {},
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
       const text = await res.text();
@@ -268,7 +268,7 @@ export function initDeliverAndSync(hooks: DeliverSyncHooks): DeliverSyncControll
     if (!btnSidecarAll) return;
     btnSidecarAll.disabled = true;
     try {
-      const stem = (filenameInp?.value.trim() || "aethercut_export").replace(/\.mp4$/i, "");
+      const stem = (filenameInp?.value.trim() || "axioncut_export").replace(/\.mp4$/i, "");
       const aid = sidecarAssetSel?.value || null;
       const res = await hooks.fetchJson<{
         srt_path: string;
@@ -491,7 +491,7 @@ export function initDeliverAndSync(hooks: DeliverSyncHooks): DeliverSyncControll
     const p = activePreset();
     const reframe = reframeSel?.value || p.reframe;
     const payload: ExportStartPayload = {
-      filename: filename.trim() || "aethercut_export.mp4",
+      filename: filename.trim() || "axioncut_export.mp4",
       video_bitrate_mbps: videoMbps,
       audio_bitrate_kbps: audioKbps,
       preset: p.id,

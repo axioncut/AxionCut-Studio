@@ -5,17 +5,17 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>de</string>
     <key>CFBundleDisplayName</key>
-    <string>AetherCut Studio</string>
+    <string>AxionCut Studio</string>
     <key>CFBundleExecutable</key>
-    <string>aethercut</string>
+    <string>axioncut</string>
     <key>CFBundleIconFile</key>
-    <string>AetherCut.icns</string>
+    <string>AxionCut.icns</string>
     <key>CFBundleIdentifier</key>
-    <string>com.aethercut.studio</string>
+    <string>com.bitdynamo.axioncut</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>AetherCut Studio</string>
+    <string>AxionCut Studio</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

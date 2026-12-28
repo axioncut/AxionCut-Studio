@@ -26,12 +26,16 @@ Thumbs.db
 *.log
 
 demo_output/
+axioncut.admin.json
 aethercut.admin.json
 *.admin.json
+axioncut.recent.json
 aethercut.recent.json
 projects/
 archives/
 exports/
 imported_media/
 /dist/
-vfr_index.sqlite*
+vfr_index*.sqlite*
+*.sqlite-shm
+*.sqlite-wal

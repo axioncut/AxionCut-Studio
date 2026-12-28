@@ -21,7 +21,7 @@ def build_pdf(path: Path) -> None:
     c1 = (
         b"1 1 1 rg 0 0 960 540 re f "
         b"0.1176 0.2510 0.6863 rg 0 460 960 80 re f "
-        b"1 1 1 rg BT /F1 32 Tf 40 490 Td (AetherCut Slide 1 - Pure White Calibration) Tj ET "
+        b"1 1 1 rg BT /F1 32 Tf 40 490 Td (AxionCut Slide 1 - Pure White Calibration) Tj ET "
         b"0.1 0.1 0.1 rg BT /F1 20 Tf 40 380 Td (Corporate Blue: #1E40AF | Background: #FFFFFF) Tj ET\n"
     )
     objs.append(f"5 0 obj\n<< /Length {len(c1)} >>\nstream\n".encode() + c1 + b"endstream\nendobj\n")
@@ -34,7 +34,7 @@ def build_pdf(path: Path) -> None:
     c2 = (
         b"1 1 1 rg 0 0 960 540 re f "
         b"0.9608 0.6196 0.0431 rg 0 460 960 80 re f "
-        b"0.1 0.1 0.1 rg BT /F1 32 Tf 40 490 Td (AetherCut Slide 2 - Accent Amber #F59E0B) Tj ET\n"
+        b"0.1 0.1 0.1 rg BT /F1 32 Tf 40 490 Td (AxionCut Slide 2 - Accent Amber #F59E0B) Tj ET\n"
     )
     objs.append(f"7 0 obj\n<< /Length {len(c2)} >>\nstream\n".encode() + c2 + b"endstream\nendobj\n")
 

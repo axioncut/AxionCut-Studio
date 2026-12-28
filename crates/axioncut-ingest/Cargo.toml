@@ -1,0 +1,24 @@
+[package]
+name = "axioncut-ingest"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+axioncut-ir = { path = "../axioncut-ir" }
+axioncut-io = { path = "../axioncut-io" }
+axioncut-audio = { path = "../axioncut-audio" }
+axioncut-inference = { path = "../axioncut-inference" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+rustfft.workspace = true
+uuid.workspace = true
+png.workspace = true
+regex.workspace = true
+schemars.workspace = true
+hayro.workspace = true
+
+[lints]
+workspace = true

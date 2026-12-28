@@ -1,0 +1,29 @@
+[package]
+name = "axioncut-mcp"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+axioncut-ir = { path = "../axioncut-ir" }
+axioncut-io = { path = "../axioncut-io" }
+axioncut-gpu = { path = "../axioncut-gpu" }
+axioncut-keyer = { path = "../axioncut-keyer" }
+axioncut-audio = { path = "../axioncut-audio" }
+axioncut-inference = { path = "../axioncut-inference" }
+axioncut-ingest = { path = "../axioncut-ingest" }
+axioncut-linter = { path = "../axioncut-linter" }
+axioncut-gfx-native = { path = "../axioncut-gfx-native" }
+axioncut-gfx-web = { path = "../axioncut-gfx-web" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[features]
+default = []
+whisper = ["axioncut-inference/whisper"]
+
+[lints]
+workspace = true

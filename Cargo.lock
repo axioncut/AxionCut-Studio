@@ -15,204 +15,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "aethercut-audio"
-version = "0.1.0"
-dependencies = [
- "aethercut-ir",
- "audioadapter-buffers",
- "rubato",
- "rustfft",
- "serde",
- "thiserror",
-]
-
-[[package]]
-name = "aethercut-daemon"
-version = "0.1.0"
-dependencies = [
- "aethercut-audio",
- "aethercut-gpu",
- "aethercut-inference",
- "aethercut-ingest",
- "aethercut-ir",
- "aethercut-keyer",
- "aethercut-mcp",
- "anyhow",
- "axum",
- "clap",
- "hex",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tower-http",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "aethercut-gfx-native"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "hex",
- "png 0.17.16",
- "schemars",
- "serde",
- "serde_json",
- "sha2",
- "skrifa 0.49.0",
- "vello_cpu",
-]
-
-[[package]]
-name = "aethercut-gfx-web"
-version = "0.1.0"
-dependencies = [
- "aethercut-gfx-native",
- "anyhow",
- "hex",
- "regex",
- "schemars",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "vello_cpu",
-]
-
-[[package]]
-name = "aethercut-gpu"
-version = "0.1.0"
-dependencies = [
- "aethercut-io",
- "aethercut-ir",
- "bytemuck",
- "naga",
- "png 0.17.16",
- "pollster",
- "qoi",
- "serde",
- "serde_json",
- "thiserror",
- "wgpu",
-]
-
-[[package]]
-name = "aethercut-inference"
-version = "0.1.0"
-dependencies = [
- "aethercut-gpu",
- "aethercut-ir",
- "hex",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "whisper-rs",
-]
-
-[[package]]
-name = "aethercut-ingest"
-version = "0.1.0"
-dependencies = [
- "aethercut-audio",
- "aethercut-inference",
- "aethercut-io",
- "aethercut-ir",
- "hayro",
- "png 0.17.16",
- "regex",
- "rusqlite",
- "rustfft",
- "schemars",
- "serde",
- "serde_json",
- "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "aethercut-io"
-version = "0.1.0"
-dependencies = [
- "aethercut-ir",
- "ffmpeg-next",
- "hex",
- "lru",
- "png 0.17.16",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
-]
-
-[[package]]
-name = "aethercut-ir"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "hex",
- "indexmap",
- "schemars",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "aethercut-keyer"
-version = "0.1.0"
-dependencies = [
- "aethercut-gpu",
- "aethercut-io",
- "aethercut-ir",
- "bytemuck",
- "naga",
- "qoi",
- "schemars",
- "serde",
- "serde_json",
- "thiserror",
- "wgpu",
-]
-
-[[package]]
-name = "aethercut-linter"
-version = "0.1.0"
-dependencies = [
- "aethercut-ir",
- "aethercut-keyer",
- "schemars",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "aethercut-mcp"
-version = "0.1.0"
-dependencies = [
- "aethercut-audio",
- "aethercut-gfx-native",
- "aethercut-gfx-web",
- "aethercut-gpu",
- "aethercut-inference",
- "aethercut-ingest",
- "aethercut-io",
- "aethercut-ir",
- "aethercut-keyer",
- "aethercut-linter",
- "anyhow",
- "serde",
- "serde_json",
- "thiserror",
- "uuid",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -366,6 +168,204 @@ name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+
+[[package]]
+name = "axioncut-audio"
+version = "0.1.0"
+dependencies = [
+ "audioadapter-buffers",
+ "axioncut-ir",
+ "rubato",
+ "rustfft",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "axioncut-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axioncut-audio",
+ "axioncut-gpu",
+ "axioncut-inference",
+ "axioncut-ingest",
+ "axioncut-ir",
+ "axioncut-keyer",
+ "axioncut-mcp",
+ "axum",
+ "clap",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tower-http",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "axioncut-gfx-native"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "png 0.17.16",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "skrifa 0.49.0",
+ "vello_cpu",
+]
+
+[[package]]
+name = "axioncut-gfx-web"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axioncut-gfx-native",
+ "hex",
+ "regex",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "vello_cpu",
+]
+
+[[package]]
+name = "axioncut-gpu"
+version = "0.1.0"
+dependencies = [
+ "axioncut-io",
+ "axioncut-ir",
+ "bytemuck",
+ "naga",
+ "png 0.17.16",
+ "pollster",
+ "qoi",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "wgpu",
+]
+
+[[package]]
+name = "axioncut-inference"
+version = "0.1.0"
+dependencies = [
+ "axioncut-gpu",
+ "axioncut-ir",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "whisper-rs",
+]
+
+[[package]]
+name = "axioncut-ingest"
+version = "0.1.0"
+dependencies = [
+ "axioncut-audio",
+ "axioncut-inference",
+ "axioncut-io",
+ "axioncut-ir",
+ "hayro",
+ "png 0.17.16",
+ "regex",
+ "rusqlite",
+ "rustfft",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "axioncut-io"
+version = "0.1.0"
+dependencies = [
+ "axioncut-ir",
+ "ffmpeg-next",
+ "hex",
+ "lru",
+ "png 0.17.16",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "axioncut-ir"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "indexmap",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "axioncut-keyer"
+version = "0.1.0"
+dependencies = [
+ "axioncut-gpu",
+ "axioncut-io",
+ "axioncut-ir",
+ "bytemuck",
+ "naga",
+ "qoi",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "wgpu",
+]
+
+[[package]]
+name = "axioncut-linter"
+version = "0.1.0"
+dependencies = [
+ "axioncut-ir",
+ "axioncut-keyer",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "axioncut-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axioncut-audio",
+ "axioncut-gfx-native",
+ "axioncut-gfx-web",
+ "axioncut-gpu",
+ "axioncut-inference",
+ "axioncut-ingest",
+ "axioncut-io",
+ "axioncut-ir",
+ "axioncut-keyer",
+ "axioncut-linter",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
 
 [[package]]
 name = "axum"

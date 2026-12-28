@@ -1,5 +1,5 @@
 /**
- * AetherCut Studio — Manuelle Panel-Splitter, Spur-Höhen-Verstellung &
+ * AxionCut Studio — Manuelle Panel-Splitter, Spur-Höhen-Verstellung &
  * Interaktive Volumenkurven direkt in Audio-Spuren auf der Timeline.
  */
 
@@ -16,7 +16,7 @@ import {
 // 1. PERSISTENTE PANEL-SPLITTER & SPUR-HÖHEN-VERWALTUNG
 // =========================================================================
 
-const STORAGE_KEY = "aethercut.studio.layout.v1";
+const STORAGE_KEY = "axioncut.studio.layout.v1";
 
 interface SavedLayout {
   leftW: number;
@@ -731,7 +731,7 @@ function transitionKindLabel(kind: string): string {
 
 /**
  * Renders and wires interactive Transition-In / Transition-Out ramps & top-corner
- * drag handles directly on non-audio timeline clips (DaVinci Resolve style).
+ * drag handles directly on non-audio timeline clips (Pro-NLE style).
  *
  * Interactions:
  *   - Drag the yellow diagonal ramp OR top corner handle horizontally: resizes transition duration live (ms)

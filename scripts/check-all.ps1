@@ -1,4 +1,4 @@
-﻿# AetherCut Studio — Unified Quality, Security, LGPL & Linting Gate (Windows PowerShell 5.1)
+﻿# AxionCut Studio — Unified Quality, Security, LGPL & Linting Gate (Windows PowerShell 5.1)
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")

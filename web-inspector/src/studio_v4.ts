@@ -1,8 +1,8 @@
 /**
- * AetherCut Studio UI v4 Modules:
+ * AxionCut Studio UI v4 Modules:
  * 1. Projekt-Manager Modal (Neu, Öffnen, Speichern unter + Admin-Broadcast-Defaults)
  * 2. Clip-Eigenschaften im Video-Inspector (BlendMode, Transition In/Out, Clip-Audio)
- * 3. Fairlight Audio-Mixer (5 Bus-Fader, Mute, Live-EBU-R128-LUFS & 1-Klick-Mastering)
+ * 3. Studio Audio-Mixer (5 Bus-Fader, Mute, Live-EBU-R128-LUFS & 1-Klick-Mastering)
  * 4. Live KI-Regie-Assistent (gekoppelt an Admin-KI-Routing + Offline-Regie-Engine)
  */
 
@@ -52,7 +52,7 @@ export interface StudioV4Controller {
   isModalOpen: () => boolean;
   quickSaveProject: () => Promise<void>;
   syncSelectedClip: (clip: V4ClipLike | null) => void;
-  refreshFairlight: () => Promise<void>;
+  refreshAudioMixer: () => Promise<void>;
   refreshAiStatus: () => Promise<void>;
 }
 
@@ -492,7 +492,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
       closeProjectModal();
       cb.onProjectChanged?.();
       await cb.refreshState();
-      await refreshFairlight();
+      await refreshAudioMixer();
       cb.setStatusHint(`Projekt geöffnet: ${res.name}`);
     } catch (err) {
       setPmStatus(`Öffnen fehlgeschlagen: ${String(err)}`, true);
@@ -609,7 +609,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
         const fps = pm.fps_den > 0 ? pm.fps_num / pm.fps_den : 30;
         metaHtml = `
           <div class="fs-row-sub">
-            <span class="fs-proj-badge">AETHERCUT</span>
+            <span class="fs-proj-badge">AXIONCUT</span>
             <span class="pm-meta-chip">${escapeHtml(pm.name)}</span>
             <span class="pm-meta-chip">${pm.width}×${pm.height} · ${fps.toFixed(fps % 1 === 0 ? 0 : 2)} fps</span>
             <span class="pm-meta-chip">${pm.clip_count} Clips · ${pm.duration_sec.toFixed(1)}s</span>
@@ -753,7 +753,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
       fsSaveRow.classList.remove("hidden");
       btnFsCopyPath.classList.add("hidden");
       chkFsShowAll.checked = false;
-      fsFilenameInput.value = opts.defaultFileName?.trim() || "projekt.aethercut.json";
+      fsFilenameInput.value = opts.defaultFileName?.trim() || "projekt.axioncut.json";
     } else {
       fsTitle.textContent = "Datei-Explorer — Projektordner";
       fsSubtitle.textContent = "Direkte Ordneransicht im Studio · Pfad kopieren oder Projekt direkt öffnen";
@@ -779,7 +779,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
         return;
       }
       if (!fn.toLowerCase().endsWith(".json")) {
-        fn = `${fn}.aethercut.json`;
+        fn = `${fn}.axioncut.json`;
       }
       const fullPath = joinWinPath(fsData.current_dir, fn);
       if (fsTargetInput) {
@@ -869,7 +869,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
         if (res.opened) {
           closeProjectModal();
           await cb.refreshState();
-          await refreshFairlight();
+          await refreshAudioMixer();
           cb.setStatusHint(`Projekt geöffnet: ${res.name ?? res.path}`);
         } else {
           await openProjectByPath(res.path);
@@ -1009,12 +1009,12 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
 
   btnNewBrowse.addEventListener("click", () => {
     const safe = (pmNewName.value.trim() || "projekt").toLowerCase().replace(/[^a-z0-9]+/g, "_");
-    void browseSaveNative(pmNewPath, `${safe}.aethercut.json`);
+    void browseSaveNative(pmNewPath, `${safe}.axioncut.json`);
   });
 
   btnSaveBrowse.addEventListener("click", () => {
     const safe = (pmActiveName.value.trim() || "projekt").toLowerCase().replace(/[^a-z0-9]+/g, "_");
-    void browseSaveNative(pmSavePath, `${safe}.aethercut.json`);
+    void browseSaveNative(pmSavePath, `${safe}.axioncut.json`);
   });
 
   btnPmRename.addEventListener("click", async () => {
@@ -1088,7 +1088,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
       closeProjectModal();
       cb.onProjectChanged?.();
       await cb.refreshState();
-      await refreshFairlight();
+      await refreshAudioMixer();
       cb.setStatusHint(`Neues Projekt „${name}“ erstellt (${w}×${h} @ ${fps} fps)`);
     } catch (err) {
       setPmStatus(`Erstellen fehlgeschlagen: ${String(err)}`, true);
@@ -1218,7 +1218,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
   }
 
   // =========================================================================
-  // 3. FAIRLIGHT AUDIO-MIXER & PRO KI-AUDIOMASTERING (EBU R128 + RTA + A/B)
+  // 3. STUDIO AUDIO-MIXER & PRO KI-AUDIOMASTERING (EBU R128 + RTA + A/B)
   // =========================================================================
   const flLufsEl = document.getElementById("fl-lufs-val") as HTMLElement;
   const flTpEl = document.getElementById("fl-tp-val") as HTMLElement;
@@ -1444,7 +1444,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
       });
       await cb.refreshState();
       await cb.refreshAudioMix();
-      await refreshFairlight();
+      await refreshAudioMixer();
       if (hintMsg) {
         flStatusEl.textContent = hintMsg;
         cb.setStatusHint(hintMsg);
@@ -1462,7 +1462,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
     { id: "ambience", label: "ATMO", color: "#22c55e" },
   ];
 
-  async function refreshFairlight() {
+  async function refreshAudioMixer() {
     try {
       populateRefClipSelect();
       const data = await cb.fetchJson<AudioMixerResp>("/api/audio/mixer");
@@ -1500,7 +1500,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
         syncMasterControlsFromDsp(data.master_audio);
       }
 
-      // Render 5-Channel Fairlight Bus Rack
+      // Render 5-Channel Studio Bus Rack
       flBusRack.innerHTML = "";
       for (const def of BUS_DEFS) {
         const st = data.audio_buses[def.id] ?? { gain_db: 0, muted: false };
@@ -1527,7 +1527,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
               body: JSON.stringify({ bus: def.id, gain_db: g, muted: isMuted }),
             });
             await cb.refreshAudioMix();
-            await refreshFairlight();
+            await refreshAudioMixer();
           } catch (err) {
             flStatusEl.textContent = `Bus-Update fehlgeschlagen: ${String(err)}`;
           }
@@ -1554,7 +1554,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
     }
   }
 
-  btnFlMeasure.addEventListener("click", () => void refreshFairlight());
+  btnFlMeasure.addEventListener("click", () => void refreshAudioMixer());
   btnFlMaster.addEventListener("click", async () => {
     btnFlMaster.disabled = true;
     const profile = selFlProfile?.value || "podcast";
@@ -1577,7 +1577,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
       }
       await cb.refreshState();
       await cb.refreshAudioMix();
-      await refreshFairlight();
+      await refreshAudioMixer();
       cb.setStatusHint(res.message);
     } catch (err) {
       flStatusEl.textContent = `KI-Mastering fehlgeschlagen: ${String(err)}`;
@@ -1801,7 +1801,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
         undoBtn.addEventListener("click", async () => {
           try {
             await cb.doUndo();
-            await refreshFairlight();
+            await refreshAudioMixer();
           } catch (err) {
             cb.setStatusHint(`Undo fehlgeschlagen: ${String(err)}`);
           }
@@ -1811,7 +1811,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
       if (res.project_changed) {
         await cb.refreshState();
         await cb.refreshAudioMix();
-        await refreshFairlight();
+        await refreshAudioMixer();
       }
     } catch (err) {
       appendChatBubble("assistant", `<div class="ai-msg-txt err">Fehler: ${escapeHtml(String(err))}</div>`);
@@ -1851,7 +1851,7 @@ export function initStudioV4(cb: StudioV4Callbacks): StudioV4Controller {
     isModalOpen,
     quickSaveProject,
     syncSelectedClip,
-    refreshFairlight,
+    refreshAudioMixer,
     refreshAiStatus,
   };
 }

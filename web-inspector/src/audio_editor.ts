@@ -1,5 +1,5 @@
 /**
- * AetherCut Studio — Essentieller Audio-Editor (Fairlight Clip DSP & Wellenform-Editor)
+ * AxionCut Studio — Essentieller Audio-Editor (Studio Clip DSP & Wellenform-Editor)
  *
  * Features:
  *   - Interaktiver Stereo-Wellenform-Canvas mit:
@@ -56,7 +56,7 @@ export interface AudioEditorCallbacks {
   fetchJson: <T>(url: string, init?: RequestInit) => Promise<T>;
   refreshState: () => Promise<void>;
   refreshAudioMix: () => Promise<void>;
-  refreshFairlight: () => Promise<void>;
+  refreshAudioMixer: () => Promise<void>;
   getPlayheadTick: () => number;
   seekPlayhead: (tick: number) => void;
   togglePlay: () => void;
@@ -210,7 +210,7 @@ const DSP_PRESETS: Array<{ id: string; label: string; dsp: ClipAudioDsp }> = [
 ];
 
 // =========================================================================
-// BIQUAD MAGNITUDE RESPONSE (matches aethercut-audio/src/broadcast.rs 1:1)
+// BIQUAD MAGNITUDE RESPONSE (matches axioncut-audio/src/broadcast.rs 1:1)
 // =========================================================================
 
 interface BiquadCoeff {
@@ -881,7 +881,7 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
       });
       await cb.refreshState();
       await cb.refreshAudioMix();
-      await cb.refreshFairlight();
+      await cb.refreshAudioMixer();
       await refreshActiveAnalysis();
       const msg = opts.hint ?? `Audio-DSP für ${activeClip.id} angewendet`;
       setStatus(msg);
@@ -906,7 +906,7 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
       });
       await cb.refreshState();
       await cb.refreshAudioMix();
-      await cb.refreshFairlight();
+      await cb.refreshAudioMixer();
       await refreshActiveAnalysis();
       const msg = hint ?? `Gain-Automation gespeichert (${list.length} Punkte)`;
       setStatus(msg);
@@ -1172,7 +1172,7 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
       if (res.applied) {
         await cb.refreshState();
         await cb.refreshAudioMix();
-        await cb.refreshFairlight();
+        await cb.refreshAudioMixer();
         await refreshActiveAnalysis();
         cb.setStatusHint(res.message);
       }
@@ -1319,7 +1319,7 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
       if (res.removed_count > 0) {
         await cb.refreshState();
         await cb.refreshAudioMix();
-        await cb.refreshFairlight();
+        await cb.refreshAudioMixer();
         await refreshActiveAnalysis();
         cb.setStatusHint(res.message);
       }
@@ -1345,7 +1345,7 @@ export function initAudioEditor(cb: AudioEditorCallbacks): AudioEditorController
         }),
       });
       await cb.refreshAudioMix();
-      await cb.refreshFairlight();
+      await cb.refreshAudioMixer();
       cb.setStatusHint(enabled ? `Auto-Ducking aktiv: Music ${depth} dB bei Sprache` : "Auto-Ducking deaktiviert");
     } catch (err) {
       setStatus(`Auto-Ducking Fehler: ${String(err)}`);
