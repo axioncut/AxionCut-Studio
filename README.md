@@ -86,7 +86,7 @@ Every timeline edit, keyframe curve, chroma key, color grade, audio DSP chain, a
 
 ### Windows (PowerShell 5.1+ / pwsh)
 ```powershell
-git clone https://github.com/bitdynamo/axioncut.git
+git clone https://github.com/bitdynamo-website/axioncut.git
 cd axioncut
 
 # 1. Fetch LGPL-only FFmpeg shared libraries
@@ -111,7 +111,7 @@ cargo test --workspace
 
 ### macOS
 ```bash
-git clone https://github.com/bitdynamo/axioncut.git
+git clone https://github.com/bitdynamo-website/axioncut.git
 cd axioncut
 
 # Build LGPL-only FFmpeg shared prefix (requires brew packages: pkg-config nasm yasm cmake)
